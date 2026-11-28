@@ -1,10 +1,21 @@
 import React, { useState } from 'react';
-import { Bookmark, Compass, Globe, Moon, Sun, SlidersHorizontal, Square } from 'lucide-react';
+import {
+  Bookmark,
+  Compass,
+  Globe,
+  LayoutGrid,
+  List,
+  Moon,
+  SlidersHorizontal,
+  Square,
+  Sun,
+} from 'lucide-react';
 import type { DevicePlatform, RealtimeSnapshot } from '../types.ts';
 import { formatDuration } from '../lib/format.ts';
 
 export type PlatformFilter = 'all' | DevicePlatform;
 export type ScaleMode = 'compact' | 'actual';
+export type LayoutMode = 'masonry' | 'list';
 
 interface WorkspaceToolbarProps {
   globalUrl: string;
@@ -14,6 +25,8 @@ interface WorkspaceToolbarProps {
   onPlatformFilterChange: (filter: PlatformFilter) => void;
   scaleMode: ScaleMode;
   onScaleModeChange: (mode: ScaleMode) => void;
+  layoutMode: LayoutMode;
+  onLayoutModeChange: (mode: LayoutMode) => void;
   isDark: boolean;
   onToggleTheme: () => void;
   deviceCount: number;
@@ -37,6 +50,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   onPlatformFilterChange,
   scaleMode,
   onScaleModeChange,
+  layoutMode,
+  onLayoutModeChange,
   isDark,
   onToggleTheme,
   deviceCount,
@@ -152,6 +167,41 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
                   {key === 'all' ? 'All' : key === 'android' ? 'Android' : 'iOS'}
                 </button>
               ))}
+            </div>
+
+            <div
+              role="group"
+              aria-label="Layout view"
+              className="inline-flex items-center p-1 bg-neutral-100 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+            >
+              <button
+                type="button"
+                onClick={() => onLayoutModeChange('masonry')}
+                aria-pressed={layoutMode === 'masonry'}
+                title="Masonry grid view"
+                className={`min-h-[34px] px-2.5 sm:px-3 py-1 inline-flex items-center gap-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  layoutMode === 'masonry'
+                    ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                    : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Masonry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onLayoutModeChange('list')}
+                aria-pressed={layoutMode === 'list'}
+                title="List view"
+                className={`min-h-[34px] px-2.5 sm:px-3 py-1 inline-flex items-center gap-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  layoutMode === 'list'
+                    ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                    : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>List</span>
+              </button>
             </div>
 
             <div

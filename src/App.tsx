@@ -17,6 +17,7 @@ import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
 import { Header, type ActiveSection } from './components/Header.tsx';
 import {
   WorkspaceToolbar,
+  type LayoutMode,
   type PlatformFilter,
   type ScaleMode,
 } from './components/WorkspaceToolbar.tsx';
@@ -44,6 +45,14 @@ export default function App() {
   const [globalUrl, setGlobalUrl] = useState('https://example.com');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
   const [scaleMode, setScaleMode] = useState<ScaleMode>('compact');
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>(() => {
+    try {
+      const saved = localStorage.getItem('phonefarm_layout_mode');
+      return saved === 'list' ? 'list' : 'masonry';
+    } catch {
+      return 'masonry';
+    }
+  });
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
 
   const [isAddOpen, setIsAddOpen] = useState(false);
@@ -189,6 +198,15 @@ export default function App() {
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
   }, [handleHeartbeat]);
+
+  const handleLayoutModeChange = (mode: LayoutMode) => {
+    setLayoutMode(mode);
+    try {
+      localStorage.setItem('phonefarm_layout_mode', mode);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const handleToggleTheme = () => {
     const next = !isDark;
@@ -537,6 +555,8 @@ export default function App() {
           }}
           scaleMode={scaleMode}
           onScaleModeChange={setScaleMode}
+          layoutMode={layoutMode}
+          onLayoutModeChange={handleLayoutModeChange}
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           deviceCount={devices.length}
@@ -608,30 +628,47 @@ export default function App() {
               className={
                 focusedDeviceId
                   ? 'flex justify-center'
-                  : 'flex flex-wrap justify-center gap-5 sm:gap-6 items-start'
+                  : layoutMode === 'list'
+                    ? 'flex flex-col gap-3.5 max-w-5xl mx-auto'
+                    : visibleDevices.length === 1
+                      ? 'max-w-[360px] mx-auto'
+                      : visibleDevices.length === 2
+                        ? 'columns-1 sm:columns-2 max-w-3xl mx-auto gap-5 sm:gap-6'
+                        : scaleMode === 'actual'
+                          ? 'columns-1 lg:columns-2 xl:columns-3 gap-5 sm:gap-6'
+                          : 'columns-1 sm:columns-2 lg:columns-3 gap-5 sm:gap-6'
               }
             >
               {visibleDevices.map((device) => (
-                <PhoneCard
+                <div
                   key={device.id}
-                  device={device}
-                  scaleMode={scaleMode}
-                  isFocused={focusedDeviceId === device.id}
-                  linkPresence={presenceByUrl.get(device.current_url)}
-                  liveSession={liveSessionById.get(device.id)}
-                  aiActive={aiActive}
-                  aiInstruction={aiInstruction}
-                  onAiError={handleAiError}
-                  onToggleFocus={(id) =>
-                    setFocusedDeviceId((cur) => (cur === id ? null : id))
+                  className={
+                    focusedDeviceId || layoutMode === 'list'
+                      ? 'w-full'
+                      : 'break-inside-avoid mb-5 sm:mb-6'
                   }
-                  onNavigate={handleNavigateDevice}
-                  onChangeLoadMode={handleChangeLoadMode}
-                  onInput={handleDeviceInput}
-                  onHeartbeat={handleHeartbeat}
-                  onScreenshot={setSnapshotDevice}
-                  onRemove={handleRemoveDevice}
-                />
+                >
+                  <PhoneCard
+                    device={device}
+                    scaleMode={scaleMode}
+                    layoutMode={layoutMode}
+                    isFocused={focusedDeviceId === device.id}
+                    linkPresence={presenceByUrl.get(device.current_url)}
+                    liveSession={liveSessionById.get(device.id)}
+                    aiActive={aiActive}
+                    aiInstruction={aiInstruction}
+                    onAiError={handleAiError}
+                    onToggleFocus={(id) =>
+                      setFocusedDeviceId((cur) => (cur === id ? null : id))
+                    }
+                    onNavigate={handleNavigateDevice}
+                    onChangeLoadMode={handleChangeLoadMode}
+                    onInput={handleDeviceInput}
+                    onHeartbeat={handleHeartbeat}
+                    onScreenshot={setSnapshotDevice}
+                    onRemove={handleRemoveDevice}
+                  />
+                </div>
               ))}
             </div>
           )}
