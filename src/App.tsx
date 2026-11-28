@@ -181,8 +181,11 @@ export default function App() {
       });
     }
     setDevices((prev) => [...prev, res.device]);
+    setPlatformFilter('all');
+    setFocusedDeviceId(null);
     setActiveSection('devices');
-    pushToast('success', `Added ${res.device.name}`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    pushToast('success', `Launched ${res.device.name}`);
   };
 
   const handleRemoveDevice = async (id: string) => {

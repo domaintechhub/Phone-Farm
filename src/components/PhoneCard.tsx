@@ -43,13 +43,14 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState(device.current_url);
   const [refreshNonce, setRefreshNonce] = useState(1);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setUrlInput(device.current_url);
+    setIsLoading(true);
   }, [device.current_url]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
@@ -269,6 +270,17 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                   className="w-full h-full border-0 bg-white pt-6"
                   sandbox="allow-scripts allow-forms allow-same-origin"
                 />
+              </div>
+            )}
+            {isLoading && device.kind === 'emulated' && (
+              <div
+                aria-live="polite"
+                className="absolute inset-0 bg-white/85 dark:bg-[#0b0e14]/85 flex flex-col items-center justify-center gap-2 pointer-events-none z-10"
+              >
+                <RotateCw className="w-4 h-4 text-blue-600 animate-spin" />
+                <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                  Loading page…
+                </span>
               </div>
             )}
           </div>

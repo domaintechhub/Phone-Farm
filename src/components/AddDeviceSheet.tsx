@@ -86,7 +86,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-md bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl">
+      <div className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl">
         {/* Mobile sheet drag handle */}
         <div
           aria-hidden="true"
@@ -269,7 +269,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               disabled={submitting}
               className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
             >
-              {submitting ? 'Launching…' : 'Launch device'}
+              {submitting ? 'Launching…' : 'Launch phone'}
             </button>
           </div>
         </form>

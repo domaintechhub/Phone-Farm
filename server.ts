@@ -338,8 +338,11 @@ async function dispatchToThirdPartyAnalytics(
       const mpUrl = `https://www.google-analytics.com/mp/collect?measurement_id=${encodeURIComponent(
         analyticsConfig.ga4.measurementId
       )}&api_secret=${encodeURIComponent(analyticsConfig.ga4.apiSecret)}`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3000);
       const res = await fetch(mpUrl, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           client_id: `${session.id}.${session.createdAt}`,
@@ -357,7 +360,7 @@ async function dispatchToThirdPartyAnalytics(
             },
           ],
         }),
-      });
+      }).finally(() => clearTimeout(timeout));
       if (res.ok) dispatched.push('GA4 Measurement Protocol');
     } catch {
       // ignore network failures on outbound analytics ping
@@ -857,8 +860,12 @@ async function startServer() {
       lastLoadedAt: Date.now(),
     };
     sessions.set(session.id, session);
-    const dispatched = await dispatchToThirdPartyAnalytics(session, url);
-    recordLinkVisit(session, url, [], dispatched);
+    recordLinkVisit(session, url, [], []);
+    void dispatchToThirdPartyAnalytics(session, url).then((dispatched) => {
+      if (dispatched.length > 0) {
+        recordLinkVisit(session, url, session.detectedTrackers || [], dispatched);
+      }
+    });
     res.status(201).json({ device: session });
   });
 
@@ -970,8 +977,12 @@ async function startServer() {
     session.current_url = url;
     session.lastLoadedAt = Date.now();
 
-    const dispatched = await dispatchToThirdPartyAnalytics(session, url);
-    recordLinkVisit(session, url, session.detectedTrackers || [], dispatched);
+    recordLinkVisit(session, url, session.detectedTrackers || [], []);
+    void dispatchToThirdPartyAnalytics(session, url).then((dispatched) => {
+      if (dispatched.length > 0) {
+        recordLinkVisit(session, url, session.detectedTrackers || [], dispatched);
+      }
+    });
     res.json({ ok: true, device: session });
   });
 
