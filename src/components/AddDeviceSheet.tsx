@@ -141,10 +141,11 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                 htmlFor="device-model-select"
                 className="text-xs font-medium text-neutral-600 dark:text-neutral-400"
               >
-                Model
+                Model &amp; OS version
               </label>
               {selectedSpec && (
                 <span className="text-xs font-mono tabular-nums text-neutral-400 dark:text-neutral-500">
+                  {selectedSpec.osVersion ? `${selectedSpec.osVersion} · ` : ''}
                   {Math.round(selectedSpec.screen.width / selectedSpec.screen.scale)}×
                   {Math.round(selectedSpec.screen.height / selectedSpec.screen.scale)} ·{' '}
                   {selectedSpec.screen.scale}x
@@ -159,7 +160,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
             >
               {platformModels.map((m) => (
                 <option key={m.model} value={m.model}>
-                  {m.model}
+                  {m.osVersion ? `${m.model} (${m.osVersion})` : m.model}
                 </option>
               ))}
             </select>

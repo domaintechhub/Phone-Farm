@@ -215,7 +215,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                   : `Idle ${formatDuration(liveDurationMs)}`}
             </span>
             <span aria-hidden="true">·</span>
-            <span>{device.platform === 'ios' ? 'iOS' : 'Android'}</span>
+            <span>{device.osVersion || (device.platform === 'ios' ? 'iOS' : 'Android')}</span>
             <span aria-hidden="true">·</span>
             <span>
               {cssWidth}×{cssHeight}

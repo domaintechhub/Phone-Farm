@@ -25,61 +25,216 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
 const DEVICE_MODELS: DeviceModel[] = [
-  {
-    platform: 'android',
-    model: 'Pixel 8',
-    screen: { width: 1080, height: 2400, scale: 2.625 },
-    userAgent:
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
-  },
+  // Android (Android 10 through Android 16)
   {
     platform: 'android',
     model: 'Pixel 9 Pro',
+    osVersion: 'Android 16',
     screen: { width: 1280, height: 2856, scale: 3.0 },
     userAgent:
-      'Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 16; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Pixel 9',
+    osVersion: 'Android 15',
+    screen: { width: 1080, height: 2424, scale: 2.625 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Galaxy S25 Ultra',
+    osVersion: 'Android 15',
+    screen: { width: 1440, height: 3120, scale: 3.5 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'OnePlus 13',
+    osVersion: 'Android 15',
+    screen: { width: 1440, height: 3168, scale: 3.5 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 15; CPH2653) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Pixel 8',
+    osVersion: 'Android 14',
+    screen: { width: 1080, height: 2400, scale: 2.625 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
   },
   {
     platform: 'android',
     model: 'Galaxy S24',
+    osVersion: 'Android 14',
     screen: { width: 1080, height: 2340, scale: 3.0 },
     userAgent:
-      'Mozilla/5.0 (Linux; Android 14; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 14; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Galaxy A55',
+    osVersion: 'Android 14',
+    screen: { width: 1080, height: 2340, scale: 2.8125 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 14; SM-A556B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Xiaomi 14',
+    osVersion: 'Android 14',
+    screen: { width: 1200, height: 2670, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 14; 23127PN0CG) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Pixel 7a',
+    osVersion: 'Android 13',
+    screen: { width: 1080, height: 2400, scale: 2.625 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7a) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
   },
   {
     platform: 'android',
     model: 'Galaxy A54',
+    osVersion: 'Android 13',
     screen: { width: 1080, height: 2340, scale: 2.8125 },
     userAgent:
-      'Mozilla/5.0 (Linux; Android 14; SM-A546B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 13; SM-A546B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'OnePlus 11',
+    osVersion: 'Android 13',
+    screen: { width: 1440, height: 3216, scale: 3.5 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 13; CPH2449) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Redmi Note 11',
+    osVersion: 'Android 12',
+    screen: { width: 1080, height: 2400, scale: 2.75 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 12; 2201117TG) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Moto G Power',
+    osVersion: 'Android 11',
+    screen: { width: 720, height: 1600, scale: 2.0 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 11; moto g power (2021)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Mobile Safari/537.36',
+  },
+  {
+    platform: 'android',
+    model: 'Galaxy S10',
+    osVersion: 'Android 10',
+    screen: { width: 1440, height: 3040, scale: 4.0 },
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/102.0.0.0 Mobile Safari/537.36',
+  },
+
+  // iOS (iOS 14 through iOS 18)
+  {
+    platform: 'ios',
+    model: 'iPhone 16 Pro Max',
+    osVersion: 'iOS 18.2',
+    screen: { width: 1320, height: 2868, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
   },
   {
     platform: 'ios',
-    model: 'iPhone 15',
-    screen: { width: 1179, height: 2556, scale: 3.0 },
+    model: 'iPhone 16 Pro',
+    osVersion: 'iOS 18.1',
+    screen: { width: 1206, height: 2622, scale: 3.0 },
     userAgent:
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
-  },
-  {
-    platform: 'ios',
-    model: 'iPhone 15 Pro Max',
-    screen: { width: 1290, height: 2796, scale: 3.0 },
-    userAgent:
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
   },
   {
     platform: 'ios',
     model: 'iPhone 16',
+    osVersion: 'iOS 18.0',
     screen: { width: 1179, height: 2556, scale: 3.0 },
     userAgent:
       'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
   },
   {
     platform: 'ios',
+    model: 'iPhone 15 Pro Max',
+    osVersion: 'iOS 17.6',
+    screen: { width: 1290, height: 2796, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 15',
+    osVersion: 'iOS 17.5',
+    screen: { width: 1179, height: 2556, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 14 Pro',
+    osVersion: 'iOS 17.2',
+    screen: { width: 1179, height: 2556, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 14',
+    osVersion: 'iOS 16.6',
+    screen: { width: 1170, height: 2532, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 13',
+    osVersion: 'iOS 16.5',
+    screen: { width: 1170, height: 2532, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
     model: 'iPhone SE (3rd gen)',
+    osVersion: 'iOS 17.5',
     screen: { width: 750, height: 1334, scale: 2.0 },
     userAgent:
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 12 mini',
+    osVersion: 'iOS 15.8',
+    screen: { width: 1080, height: 2340, scale: 3.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone 11',
+    osVersion: 'iOS 15.7',
+    screen: { width: 828, height: 1792, scale: 2.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1',
+  },
+  {
+    platform: 'ios',
+    model: 'iPhone XR',
+    osVersion: 'iOS 14.8',
+    screen: { width: 828, height: 1792, scale: 2.0 },
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 14_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.1.2 Mobile/15E148 Safari/604.1',
   },
 ];
 
@@ -834,6 +989,7 @@ async function startServer() {
       name: `${spec.model} #${count}`,
       platform,
       model: spec.model,
+      osVersion: spec.osVersion,
       kind: 'emulated',
       screen: spec.screen,
       current_url: url,
@@ -872,6 +1028,7 @@ async function startServer() {
       name: `${spec.model} (USB)`,
       platform: 'android',
       model: spec.model,
+      osVersion: spec.osVersion,
       kind: 'real',
       screen: spec.screen,
       current_url: url,
@@ -919,6 +1076,7 @@ async function startServer() {
       name: `${spec.model} (WDA)`,
       platform: 'ios',
       model: spec.model,
+      osVersion: spec.osVersion,
       kind: 'real',
       screen: spec.screen,
       current_url: url,

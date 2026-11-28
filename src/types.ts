@@ -12,6 +12,7 @@ export interface DeviceScreen {
 export interface DeviceModel {
   platform: DevicePlatform;
   model: string;
+  osVersion?: string;
   screen: DeviceScreen;
   userAgent: string;
 }
@@ -27,6 +28,7 @@ export interface DeviceSession {
   name: string;
   platform: DevicePlatform;
   model: string;
+  osVersion?: string;
   kind: DeviceKind;
   screen: DeviceScreen;
   current_url: string;
