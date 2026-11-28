@@ -4,11 +4,11 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  Compass,
   ExternalLink,
   Maximize2,
   Minimize2,
   RotateCw,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -101,6 +101,10 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     setUrlInput(device.current_url);
     setIsLoading(true);
     latestContextRef.current = null;
+    const fallback = window.setTimeout(() => {
+      setIsLoading(false);
+    }, 2500);
+    return () => window.clearTimeout(fallback);
   }, [device.current_url, loadMode]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
@@ -125,7 +129,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     return () => ro.disconnect();
   }, [desiredMaxWidth]);
 
-  // Capture live DOM context updates from this phone's proxied iframe
+  // Capture live DOM readiness & context updates from this phone's proxied iframe
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       const data = ev.data as {
@@ -134,16 +138,15 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
         type?: string;
         payload?: PageContextSnapshot;
       } | null;
-      if (
-        !data ||
-        data.source !== 'phonefarm-frame' ||
-        data.sessionId !== device.id ||
-        data.type !== 'context' ||
-        !data.payload
-      ) {
+      if (!data || data.source !== 'phonefarm-frame' || data.sessionId !== device.id) {
         return;
       }
-      latestContextRef.current = data.payload;
+      if (data.type === 'loaded') {
+        setIsLoading(false);
+      } else if (data.type === 'context' && data.payload) {
+        latestContextRef.current = data.payload;
+        setIsLoading(false);
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
@@ -244,64 +247,75 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 
     let cancelled = false;
 
+    const fetchNextPlan = () => {
+      if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+        iframeRef.current.contentWindow.postMessage(
+          { target: 'phonefarm-frame', type: 'request_context' },
+          '*'
+        );
+      }
+      const givenUrl = givenUrlRef.current || device.current_url;
+      const ctx = latestContextRef.current;
+      const meta = deviceMetaRef.current;
+      return api.aiBrowseStep({
+        sessionId: device.id,
+        instruction:
+          meta.aiInstruction.trim() ||
+          'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
+        deviceName: meta.name,
+        platform: meta.platform,
+        model: meta.model,
+        osVersion: meta.osVersion,
+        url: device.current_url,
+        givenUrl,
+        title: ctx?.title || meta.pageTitle || '',
+        scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
+        textSnippet: ctx?.textSnippet || '',
+        links: ctx?.links || [],
+        historyDepth: meta.historyIndex,
+        recentActions: recentAiActionsRef.current.slice(-5),
+      });
+    };
+
     const run = async () => {
-      setAiStatusText('Starting AI visitor…');
-      // Stagger startup slightly across phones so concurrent visitors spread out cleanly
-      await sleep(200 + Math.floor(Math.random() * 1100));
-      if (cancelled) return;
+      setAiStatusText('Starting auto browse…');
+      let nextPlanPromise = fetchNextPlan();
 
       while (!cancelled) {
-        if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
-          iframeRef.current.contentWindow.postMessage(
-            { target: 'phonefarm-frame', type: 'request_context' },
-            '*'
-          );
-          await sleep(250);
-          if (cancelled) return;
-        }
-
-        const givenUrl = givenUrlRef.current || device.current_url;
-
-        setAiStatusText('Planning next move…');
-        const ctx = latestContextRef.current;
-        const meta = deviceMetaRef.current;
-
         try {
-          const plan = await api.aiBrowseStep({
-            sessionId: device.id,
-            instruction:
-              meta.aiInstruction.trim() ||
-              'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
-            deviceName: meta.name,
-            platform: meta.platform,
-            model: meta.model,
-            osVersion: meta.osVersion,
-            url: device.current_url,
-            givenUrl,
-            title: ctx?.title || meta.pageTitle || '',
-            scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
-            textSnippet: ctx?.textSnippet || '',
-            links: ctx?.links || [],
-            historyDepth: meta.historyIndex,
-            recentActions: recentAiActionsRef.current.slice(-5),
-          });
+          const plan = await nextPlanPromise;
 
           if (cancelled) return;
-          setAiStatusText(`${plan.personaLabel}: ${plan.thought}`);
+          const actions = Array.isArray(plan?.actions) ? plan.actions : [];
+          if (actions.length === 0) {
+            throw new Error('Auto browse returned an empty plan.');
+          }
+          setAiStatusText(plan.thought || 'Browsing page');
 
+          const hasNavigation = actions.some(
+            (a) => a.type === 'click_link' || a.type === 'back'
+          );
+          let prefetched: ReturnType<typeof fetchNextPlan> | null = null;
           let navigated = false;
-          for (const action of plan.actions) {
+
+          for (let i = 0; i < actions.length; i++) {
+            const action = actions[i];
             if (cancelled) return;
             recentAiActionsRef.current = [
               ...recentAiActionsRef.current.slice(-4),
               `${action.type}: ${action.note}`,
             ];
-            setAiStatusText(`${plan.personaLabel}: ${action.note}`);
+            setAiStatusText(action.note);
             callbacksRef.current.onHeartbeat(device.id, {
               visible: true,
               scrollPercent: latestContextRef.current?.scrollPercent,
               title: latestContextRef.current?.title,
             });
+
+            const isLastAction = i === actions.length - 1;
+            if (isLastAction && !hasNavigation && !prefetched) {
+              prefetched = fetchNextPlan();
+            }
 
             if (action.type === 'scroll') {
               const dy = action.dy ?? 300;
@@ -312,9 +326,9 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 );
               }
               void callbacksRef.current.onInput(device.id, { type: 'scroll', dx: 0, dy });
-              await sleep(action.pauseMs ?? 1800);
+              await sleep(action.pauseMs ?? 1500);
             } else if (action.type === 'pause') {
-              await sleep(action.pauseMs ?? 2200);
+              await sleep(action.pauseMs ?? 1800);
             } else if (action.type === 'click_link' && action.targetUrl) {
               aiNavTargetRef.current = action.targetUrl;
               if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
@@ -326,9 +340,10 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 await callbacksRef.current.onNavigate(device.id, action.targetUrl);
               }
               navigated = true;
-              await sleep(1200);
+              await sleep(600);
               break;
             } else if (action.type === 'back') {
+              const givenUrl = givenUrlRef.current || device.current_url;
               if (deviceMetaRef.current.historyIndex > 0) {
                 aiNavTargetRef.current = '__BACK__';
                 await callbacksRef.current.onInput(device.id, { type: 'back' });
@@ -337,7 +352,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 await callbacksRef.current.onNavigate(device.id, givenUrl);
               }
               navigated = true;
-              await sleep(900);
+              await sleep(500);
               break;
             }
           }
@@ -345,10 +360,12 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
           if (navigated) {
             return;
           }
+
+          nextPlanPromise = prefetched ?? fetchNextPlan();
         } catch (err) {
           if (!cancelled) {
             callbacksRef.current.onAiError(
-              err instanceof Error ? err.message : 'AI browsing failed.'
+              err instanceof Error ? err.message : 'Auto browsing failed.'
             );
           }
           return;
@@ -512,10 +529,10 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
         </div>
       </div>
 
-      {/* Live AI human activity line */}
+      {/* Live auto-browse activity line */}
       {aiActive && aiStatusText && (
         <div className="flex items-center gap-1.5 text-[11px] font-mono text-blue-700 dark:text-blue-300 truncate">
-          <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+          <Compass className="w-3 h-3 shrink-0" aria-hidden="true" />
           <span className="truncate">{aiStatusText}</span>
         </div>
       )}

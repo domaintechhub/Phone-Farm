@@ -172,6 +172,45 @@ export interface AiBrowsePlanResponse {
   actions: AiBrowseAction[];
 }
 
+export interface AiStartDeviceTarget {
+  sessionId: string;
+  url: string;
+  givenUrl?: string;
+  deviceName?: string;
+  osVersion?: string;
+  title?: string;
+}
+
+export interface AiStartRequest {
+  instruction: string;
+  devices: AiStartDeviceTarget[];
+}
+
+export interface AiStartResponse {
+  ok: boolean;
+  active: boolean;
+  startedAt: number;
+}
+
+export interface SessionPresetDevice {
+  platform: DevicePlatform;
+  model: string;
+  kind: DeviceKind;
+  url: string;
+  loadMode?: LoadMode;
+  wdaBase?: string;
+}
+
+export interface SessionPreset {
+  id: string;
+  name: string;
+  createdAt: number;
+  globalUrl: string;
+  platformFilter?: 'all' | DevicePlatform;
+  scaleMode?: 'compact' | 'actual';
+  devices: SessionPresetDevice[];
+}
+
 export interface ToastMessage {
   id: string;
   type: 'info' | 'success' | 'error';

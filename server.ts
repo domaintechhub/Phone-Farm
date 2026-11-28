@@ -4,7 +4,6 @@ import * as cheerio from 'cheerio';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
 import type {
   ActiveBrowserSummary,
   AiBrowseAction,
@@ -794,6 +793,7 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       visible: document.visibilityState === 'visible',
       scrollPercent: getScrollPercent()
     });
+    notifyParent('context', extractPageContext());
     setTimeout(function() {
       notifyParent('context', extractPageContext());
     }, 500);
@@ -860,17 +860,51 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     pendingInteractions = 0;
   });
 
+  var activeScrollRaf = 0;
+
+  function smoothHumanScroll(dx, dy, durationMs, onDone) {
+    if (activeScrollRaf) {
+      cancelAnimationFrame(activeScrollRaf);
+      activeScrollRaf = 0;
+    }
+    var startX = window.pageXOffset || document.documentElement.scrollLeft || 0;
+    var startY = window.pageYOffset || document.documentElement.scrollTop || 0;
+    var startTime = null;
+
+    function step(ts) {
+      if (startTime === null) startTime = ts;
+      var elapsed = ts - startTime;
+      var t = durationMs > 0 ? Math.min(1, elapsed / durationMs) : 1;
+      var eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      var targetX = startX + (dx || 0) * eased;
+      var targetY = startY + (dy || 0) * eased;
+      try {
+        window.scrollTo({ left: targetX, top: targetY, behavior: 'instant' });
+      } catch (err) {
+        window.scrollTo(targetX, targetY);
+      }
+      if (t < 1) {
+        activeScrollRaf = requestAnimationFrame(step);
+      } else {
+        activeScrollRaf = 0;
+        if (onDone) onDone();
+      }
+    }
+
+    activeScrollRaf = requestAnimationFrame(step);
+  }
+
   window.addEventListener('message', function(ev) {
     var d = ev.data;
     if (!d || d.target !== 'phonefarm-frame') return;
     if (d.type === 'scroll' || d.type === 'ai_scroll') {
       dispatchHumanSignal();
-      window.scrollBy({ left: d.dx || 0, top: d.dy || 0, behavior: 'smooth' });
       pendingInteractions += 1;
-      setTimeout(function() {
+      var glideMs = d.type === 'ai_scroll' ? 1150 : 480;
+      smoothHumanScroll(d.dx || 0, d.dy || 0, glideMs, function() {
         sendHeartbeat();
         notifyParent('context', extractPageContext());
-      }, 450);
+      });
     } else if (d.type === 'request_context') {
       notifyParent('context', extractPageContext());
     } else if (d.type === 'ai_click_url' && d.url) {
@@ -1323,10 +1357,9 @@ async function startServer() {
       const fetched = await fetchTargetHtml(targetUrl, platform, model);
       const trackers = detectThirdPartyTrackers(fetched.html);
       const $title = cheerio.load(fetched.html)('title').first().text().trim();
-      recordSiteLinks(
-        fetched.finalUrl,
-        extractInternalLinksFromHtml(fetched.html, fetched.finalUrl)
-      );
+      const discoveredLinks = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
+      recordSiteLinks(targetUrl, discoveredLinks);
+      recordSiteLinks(fetched.finalUrl, discoveredLinks);
       if (session) {
         session.detectedTrackers = trackers;
         if ($title) session.pageTitle = $title;
@@ -1407,34 +1440,16 @@ async function startServer() {
     res.json({ results });
   });
 
-  interface CachedFleetPlan {
-    createdAt: number;
-    variations: AiBrowsePlanResponse[];
-    nextIndex: number;
-  }
-
-  const aiFleetCache = new Map<string, CachedFleetPlan>();
-  const aiInFlight = new Map<string, Promise<CachedFleetPlan>>();
   const siteKnownLinks = new Map<string, Map<string, string>>();
+  const siteLinksFetchedAt = new Map<string, number>();
   const aiClaimedUrls = new Map<string, { url: string; claimedAt: number }>();
   const sessionRecentUrls = new Map<string, string[]>();
-  const AI_CACHE_TTL_MS = 120_000;
-  const AI_CLAIM_TTL_MS = 20_000;
+  const sessionPageSteps = new Map<string, { url: string; steps: number }>();
+  const AI_CLAIM_TTL_MS = 25_000;
+  const SITE_LINKS_TTL_MS = 120_000;
 
-  let geminiQueue: Promise<unknown> = Promise.resolve();
-  let lastGeminiCallAt = 0;
-
-  function scheduleGeminiCall<T>(task: () => Promise<T>): Promise<T> {
-    const run = geminiQueue.then(async () => {
-      const waitMs = Math.max(0, 260 - (Date.now() - lastGeminiCallAt));
-      if (waitMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
-      }
-      lastGeminiCallAt = Date.now();
-      return task();
-    });
-    geminiQueue = run.catch(() => undefined);
-    return run;
+  function normalizeHost(hostname: string): string {
+    return hostname.toLowerCase().replace(/^www\./, '');
   }
 
   function canonicalUrl(raw: string): string {
@@ -1452,10 +1467,10 @@ async function startServer() {
     const out: PageLinkOption[] = [];
     const seen = new Set<string>();
     try {
-      const baseHost = new URL(baseUrl).hostname.toLowerCase();
+      const baseHost = normalizeHost(new URL(baseUrl).hostname);
       const $ = cheerio.load(html);
       $('a[href]').each((_, el) => {
-        if (out.length >= 25) return false;
+        if (out.length >= 30) return false;
         const rawHref = ($(el).attr('href') || '').trim();
         if (
           !rawHref ||
@@ -1470,15 +1485,16 @@ async function startServer() {
           const resolved = new URL(rawHref, baseUrl);
           resolved.hash = '';
           if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return;
-          if (resolved.hostname.toLowerCase() !== baseHost) return;
+          if (normalizeHost(resolved.hostname) !== baseHost) return;
           if (/\.(png|jpe?g|gif|svg|webp|ico|pdf|zip|css|js|xml|json)$/i.test(resolved.pathname)) {
             return;
           }
           const href = resolved.href;
           if (!isSafeExternalHttpUrl(href) || seen.has(href)) return;
           seen.add(href);
-          const text =
-            $(el).text().replace(/\s+/g, ' ').trim().slice(0, 80) || resolved.pathname || href;
+          const rawLabel =
+            $(el).text() || $(el).attr('aria-label') || $(el).attr('title') || '';
+          const text = rawLabel.replace(/\s+/g, ' ').trim().slice(0, 80) || resolved.pathname || href;
           out.push({ text, href });
         } catch {
           // ignore malformed href
@@ -1492,12 +1508,16 @@ async function startServer() {
 
   function recordSiteLinks(baseUrl: string, candidateLinks: PageLinkOption[]) {
     try {
-      const host = new URL(baseUrl).hostname.toLowerCase();
+      const host = normalizeHost(new URL(baseUrl).hostname);
+      siteLinksFetchedAt.set(host, Date.now());
       let hostMap = siteKnownLinks.get(host);
       if (!hostMap) {
         if (siteKnownLinks.size >= 30) {
           const oldestHost = siteKnownLinks.keys().next().value;
-          if (oldestHost) siteKnownLinks.delete(oldestHost);
+          if (oldestHost) {
+            siteKnownLinks.delete(oldestHost);
+            siteLinksFetchedAt.delete(oldestHost);
+          }
         }
         hostMap = new Map<string, string>();
         siteKnownLinks.set(host, hostMap);
@@ -1507,12 +1527,12 @@ async function startServer() {
         try {
           const parsed = new URL(item.href);
           parsed.hash = '';
-          if (parsed.hostname.toLowerCase() !== host) continue;
+          if (normalizeHost(parsed.hostname) !== host) continue;
           if (/\.(png|jpe?g|gif|svg|webp|ico|pdf|zip|css|js|xml|json)$/i.test(parsed.pathname)) {
             continue;
           }
           const cleanHref = parsed.href;
-          if (!hostMap.has(cleanHref) && hostMap.size < 40) {
+          if (!hostMap.has(cleanHref) && hostMap.size < 45) {
             hostMap.set(cleanHref, (item.text || parsed.pathname).trim().slice(0, 80));
           }
         } catch {
@@ -1524,115 +1544,170 @@ async function startServer() {
     }
   }
 
-  function formatGeminiError(err: unknown): { status: number; message: string } {
-    const raw = err instanceof Error ? err.message : 'Gemini request failed';
-    let code = 502;
-    let parsedMsg = raw;
-
+  async function ensureSiteLinksDiscovered(targetUrl: string): Promise<void> {
+    let host = '';
     try {
-      const jsonStart = raw.indexOf('{');
-      if (jsonStart !== -1) {
-        const obj = JSON.parse(raw.slice(jsonStart)) as {
-          error?: { code?: number; message?: string; status?: string };
-        };
-        if (obj?.error?.code) code = obj.error.code;
-        if (obj?.error?.message) parsedMsg = obj.error.message;
-      }
+      host = normalizeHost(new URL(targetUrl).hostname);
     } catch {
-      // keep raw message
+      return;
     }
-
-    if (code === 429 || /RESOURCE_EXHAUSTED|quota/i.test(raw)) {
-      const retryMatch = parsedMsg.match(/Please retry in ([^\.\n]+)/i);
-      const retryNote = retryMatch ? ` Retry in ${retryMatch[1].trim()}.` : '';
-      return {
-        status: 429,
-        message: `Gemini API quota limit reached.${retryNote} You can select a billing-enabled API key in Settings > Secrets to increase your quota.`,
-      };
+    const lastFetchedHostAt = siteLinksFetchedAt.get(host) || 0;
+    const existing = siteKnownLinks.get(host);
+    if (Date.now() - lastFetchedHostAt <= SITE_LINKS_TTL_MS && existing && existing.size > 0) {
+      return;
     }
-    if (code === 403 || /PERMISSION_DENIED/i.test(raw)) {
-      return {
-        status: 403,
-        message: 'Gemini API permission denied. Please check your API key in Settings > Secrets.',
-      };
+    siteLinksFetchedAt.set(host, Date.now());
+    try {
+      const fetched = await Promise.race([
+        fetchTargetHtml(targetUrl, 'android', 'Pixel 8'),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+      ]);
+      const discovered = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
+      recordSiteLinks(targetUrl, discovered);
+      recordSiteLinks(fetched.finalUrl, discovered);
+    } catch {
+      // continue smoothly even if site pre-fetch times out
     }
-    if (code === 400 || /API_KEY_INVALID/i.test(raw)) {
-      return {
-        status: 400,
-        message: 'Invalid Gemini API key. Please check your API key in Settings > Secrets.',
-      };
-    }
-    if (code === 404 || /NOT_FOUND/i.test(raw)) {
-      return {
-        status: 404,
-        message: 'Requested Gemini model was not found.',
-      };
-    }
-
-    const firstSentence = parsedMsg.split(/\n/)[0].trim().slice(0, 180);
-    return { status: code >= 400 && code < 600 ? code : 502, message: firstSentence || 'Gemini request failed' };
   }
 
-  function sanitizePlanVariation(
-    raw: Partial<AiBrowsePlanResponse> | undefined,
-    allowedLinkSet: Set<string>,
-    historyDepth: number,
-    scrollPercent: number,
-    allowClickLink: boolean
-  ): AiBrowsePlanResponse {
-    const rawActions = Array.isArray(raw?.actions) ? raw.actions : [];
-    const sanitizedActions: AiBrowseAction[] = [];
-
-    for (const act of rawActions.slice(0, 7)) {
-      const type = act?.type;
-      const note =
-        typeof act?.note === 'string' && act.note.trim()
-          ? act.note.trim().slice(0, 80)
-          : 'Browsing page';
-      const pauseMs =
-        typeof act?.pauseMs === 'number' && Number.isFinite(act.pauseMs)
-          ? Math.max(1200, Math.min(5000, Math.round(act.pauseMs)))
-          : 2200;
-
-      if (type === 'scroll') {
-        const dy =
-          typeof act.dy === 'number' && Number.isFinite(act.dy)
-            ? Math.max(-450, Math.min(600, Math.round(act.dy)))
-            : 320;
-        sanitizedActions.push({ type: 'scroll', dy, pauseMs, note });
-      } else if (type === 'click_link' && allowClickLink && typeof act.targetUrl === 'string') {
-        const candidate = canonicalUrl(act.targetUrl.trim());
-        if (allowedLinkSet.has(candidate) && isSafeExternalHttpUrl(candidate)) {
-          sanitizedActions.push({ type: 'click_link', targetUrl: candidate, pauseMs, note });
-          break;
-        }
-      } else if (type === 'back' && historyDepth > 0) {
-        sanitizedActions.push({ type: 'back', pauseMs, note });
-        break;
-      } else if (type === 'pause') {
-        sanitizedActions.push({ type: 'pause', pauseMs, note });
+  function getSiteLinksForUrl(givenHost: string, currentUrl: string): PageLinkOption[] {
+    const siteMap = givenHost ? siteKnownLinks.get(givenHost) : undefined;
+    const links: PageLinkOption[] = [];
+    const seen = new Set<string>();
+    if (siteMap) {
+      for (const [href, text] of siteMap.entries()) {
+        if (href === currentUrl || seen.has(href)) continue;
+        seen.add(href);
+        links.push({ text, href });
+        if (links.length >= 30) break;
       }
     }
+    return links;
+  }
 
-    if (sanitizedActions.length === 0) {
-      sanitizedActions.push({
+  function randomInt(min: number, max: number): number {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  function buildNaturalBrowsePlan(opts: {
+    sessionId: string;
+    instruction: string;
+    url: string;
+    givenUrl: string;
+    title: string;
+    scrollPercent: number;
+    historyDepth: number;
+    links: PageLinkOption[];
+    stepsOnPage: number;
+  }): AiBrowsePlanResponse {
+    const pageLabel = opts.title
+      ? opts.title.slice(0, 36)
+      : (() => {
+          try {
+            const p = new URL(opts.url).pathname;
+            return p === '/' ? 'Home page' : p.slice(0, 32);
+          } catch {
+            return 'Current page';
+          }
+        })();
+
+    const instr = opts.instruction.toLowerCase();
+    const fastPace = /\bfast|quick|rapid\b/.test(instr);
+    const slowPace = /\bslow|careful|read\b/.test(instr);
+    const minPause = fastPace ? 1400 : slowPace ? 4000 : 2600;
+    const maxPause = fastPace ? 2200 : slowPace ? 6200 : 4500;
+    const stayOnPage = /\bstay|only this page|no click|don't navigate\b/.test(instr);
+
+    const actions: AiBrowseAction[] = [];
+
+    if (opts.scrollPercent >= 78 && opts.links.length === 0) {
+      actions.push(
+        {
+          type: 'scroll',
+          dy: -randomInt(160, 240),
+          pauseMs: randomInt(minPause, maxPause),
+          note: 'Reviewing earlier sections',
+        },
+        {
+          type: 'scroll',
+          dy: -randomInt(160, 240),
+          pauseMs: randomInt(minPause, maxPause),
+          note: 'Scrolling back up',
+        }
+      );
+      return {
+        personaLabel: 'Auto Browse',
+        thought: `Reading ${pageLabel}`,
+        actions,
+      };
+    }
+
+    // Gentle human reading scroll steps (smaller distance + natural reading pause)
+    actions.push({
+      type: 'scroll',
+      dy: randomInt(130, 220),
+      pauseMs: randomInt(minPause, maxPause),
+      note: opts.stepsOnPage <= 1 ? `Scanning ${pageLabel}` : 'Reading page content',
+    });
+
+    if (opts.stepsOnPage >= 2 && Math.random() < 0.25) {
+      actions.push({
         type: 'scroll',
-        dy: scrollPercent > 75 ? -240 : 300,
-        pauseMs: 2400,
-        note: 'Reading page sections',
+        dy: -randomInt(85, 140),
+        pauseMs: randomInt(minPause, maxPause),
+        note: 'Re-reading section',
+      });
+    } else {
+      actions.push({
+        type: 'scroll',
+        dy: randomInt(140, 240),
+        pauseMs: randomInt(minPause, maxPause),
+        note: 'Reading further down',
+      });
+    }
+
+    // After reading through a page (or reaching bottom), visit another page on the same site
+    const shouldExploreNext =
+      !stayOnPage &&
+      (opts.scrollPercent >= 70 || opts.stepsOnPage >= 3) &&
+      (opts.links.length > 0 || opts.historyDepth > 0);
+
+    if (shouldExploreNext && opts.links.length > 0) {
+      const recent = new Set(sessionRecentUrls.get(opts.sessionId) || []);
+      // Prefer links matching keywords in user's instruction, then unvisited links
+      const scored = opts.links.map((link) => {
+        const lowerText = `${link.text} ${link.href}`.toLowerCase();
+        const words = instr.split(/\s+/).filter((w) => w.length >= 4);
+        const keywordHit = words.some((w) => lowerText.includes(w)) ? 1 : 0;
+        const unvisited = recent.has(link.href) ? 0 : 1;
+        return { link, score: keywordHit * 2 + unvisited, jitter: Math.random() };
+      });
+      scored.sort((a, b) => b.score - a.score || b.jitter - a.jitter);
+      const chosen = scored[0].link;
+      actions.push({
+        type: 'click_link',
+        targetUrl: chosen.href,
+        pauseMs: randomInt(1400, 2000),
+        note: `Opening ${chosen.text}`.slice(0, 80),
+      });
+    } else if (shouldExploreNext && opts.historyDepth > 0) {
+      actions.push({
+        type: 'back',
+        pauseMs: randomInt(1400, 2000),
+        note: 'Returning to previous page',
+      });
+    } else {
+      actions.push({
+        type: 'pause',
+        pauseMs: randomInt(minPause, maxPause),
+        note: 'Reading page details',
       });
     }
 
     return {
-      personaLabel:
-        typeof raw?.personaLabel === 'string' && raw.personaLabel.trim()
-          ? raw.personaLabel.trim().slice(0, 40)
-          : 'Mobile visitor',
-      thought:
-        typeof raw?.thought === 'string' && raw.thought.trim()
-          ? raw.thought.trim().slice(0, 80)
-          : sanitizedActions[0].note,
-      actions: sanitizedActions,
+      personaLabel: 'Auto Browse',
+      thought: `Browsing ${pageLabel}`,
+      actions,
     };
   }
 
@@ -1641,7 +1716,9 @@ async function startServer() {
     normUrl: string,
     normGivenUrl: string,
     siteLinks: PageLinkOption[],
-    basePlan: AiBrowsePlanResponse
+    basePlan: AiBrowsePlanResponse,
+    stepsOnPage: number,
+    scrollPercent: number
   ): AiBrowsePlanResponse {
     const now = Date.now();
     for (const [sid, claim] of aiClaimedUrls.entries()) {
@@ -1688,31 +1765,38 @@ async function startServer() {
     }
     const candidates = Array.from(candidateMap.values());
 
-    // Keep one phone on the main URL if nobody else is covering it
-    if (normUrl !== normGivenUrl && otherOnGivenUrl === 0) {
+    // Keep one phone on the main URL once this phone finishes browsing its current page
+    const recentList = sessionRecentUrls.get(sessionId) || [];
+    const justLeftGivenUrl = recentList[recentList.length - 1] === normGivenUrl;
+    if (
+      normUrl !== normGivenUrl &&
+      otherOnGivenUrl === 0 &&
+      (stepsOnPage >= 3 || scrollPercent >= 70) &&
+      !justLeftGivenUrl
+    ) {
       aiClaimedUrls.set(sessionId, { url: normGivenUrl, claimedAt: now });
       return {
         personaLabel: basePlan.personaLabel,
-        thought: 'Returning to cover main page',
+        thought: 'Returning to main page',
         actions: [
-          { type: 'scroll', dy: 220, pauseMs: 1100, note: 'Quick glance here' },
-          { type: 'click_link', targetUrl: normGivenUrl, pauseMs: 900, note: 'Opening main URL' },
+          { type: 'scroll', dy: 160, pauseMs: 2200, note: 'Finishing this page' },
+          { type: 'click_link', targetUrl: normGivenUrl, pauseMs: 1400, note: 'Opening main URL' },
         ],
       };
     }
 
-    const recent = new Set(sessionRecentUrls.get(sessionId) || []);
+    const recent = new Set(recentList);
     const ranked = candidates
       .map((c) => {
         const occ = occupiedCounts.get(c.href) || 0;
         const wasRecent = recent.has(c.href) ? 1 : 0;
         return { ...c, occ, wasRecent };
       })
-      .sort((a, b) => a.occ - b.occ || a.wasRecent - b.wasRecent);
+      .sort((a, b) => a.occ - a.occ || a.wasRecent - b.wasRecent);
 
     const bestTarget = ranked[0];
 
-    // If another phone already owns or shares this exact page and a less-occupied page exists, move immediately
+    // If another phone already owns or shares this exact page and an unoccupied page exists, branch out
     if (
       currentConflict > 0 &&
       bestTarget &&
@@ -1722,37 +1806,40 @@ async function startServer() {
       aiClaimedUrls.set(sessionId, { url: bestTarget.href, claimedAt: now });
       const prevScroll = basePlan.actions.find((a) => a.type === 'scroll');
       const shortIntro: AiBrowseAction = prevScroll
-        ? { ...prevScroll, pauseMs: Math.min(prevScroll.pauseMs ?? 1200, 1200) }
-        : { type: 'scroll', dy: 260, pauseMs: 1100, note: 'Scanning links' };
+        ? { ...prevScroll, pauseMs: Math.min(prevScroll.pauseMs ?? 2400, 2400) }
+        : { type: 'scroll', dy: 160, pauseMs: 2200, note: 'Scanning links' };
 
       return {
         personaLabel: basePlan.personaLabel,
-        thought: `Switching to ${bestTarget.text}`,
+        thought: `Exploring ${bestTarget.text}`,
         actions: [
           shortIntro,
           {
             type: 'click_link',
             targetUrl: bestTarget.href,
-            pauseMs: 900,
+            pauseMs: 1400,
             note: `Opening ${bestTarget.text}`.slice(0, 80),
           },
         ],
       };
     }
 
-    // If this phone owns the current page, claim it and filter any Gemini click_link so it never collides
+    // Claim current page and ensure any click_link prefers unoccupied pages
     aiClaimedUrls.set(sessionId, { url: normUrl, claimedAt: now });
 
     const filteredActions: AiBrowseAction[] = [];
     for (const act of basePlan.actions) {
       if (act.type === 'click_link') {
-        const unoccupied = ranked.find((c) => c.occ === 0);
-        if (unoccupied) {
-          aiClaimedUrls.set(sessionId, { url: unoccupied.href, claimedAt: now });
+        const target =
+          ranked.find((c) => c.occ === 0) ||
+          ranked.find((c) => c.href === act.targetUrl) ||
+          ranked[0];
+        if (target) {
+          aiClaimedUrls.set(sessionId, { url: target.href, claimedAt: now });
           filteredActions.push({
             ...act,
-            targetUrl: unoccupied.href,
-            note: `Exploring ${unoccupied.text}`.slice(0, 80),
+            targetUrl: target.href,
+            note: `Opening ${target.text}`.slice(0, 80),
           });
           break;
         }
@@ -1764,8 +1851,8 @@ async function startServer() {
     if (filteredActions.length === 0) {
       filteredActions.push({
         type: 'scroll',
-        dy: 300,
-        pauseMs: 2200,
+        dy: 170,
+        pauseMs: 3000,
         note: 'Reading page content',
       });
     }
@@ -1777,25 +1864,70 @@ async function startServer() {
     };
   }
 
-  app.post('/api/ai/browse-step', async (req, res) => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets.',
-      });
-      return;
+  let aiSessionActive = false;
+  let aiSessionStartedAt = 0;
+
+  // Non-blocking start endpoint: immediately acknowledges start and discovers same-site links in background
+  app.post('/api/ai/start', (req, res) => {
+    const startedAt = Date.now();
+    aiSessionActive = true;
+    aiSessionStartedAt = startedAt;
+    aiClaimedUrls.clear();
+    sessionPageSteps.clear();
+
+    const rawTargets = Array.isArray(req.body?.devices) ? req.body.devices : [];
+    const urlsToWarm = new Set<string>();
+
+    for (const item of rawTargets.slice(0, 20)) {
+      if (!item || typeof item.url !== 'string') continue;
+      const rawUrl = normalizeUrl(item.url);
+      if (isSafeExternalHttpUrl(rawUrl)) {
+        urlsToWarm.add(canonicalUrl(rawUrl));
+      }
+      if (typeof item.givenUrl === 'string' && item.givenUrl.trim()) {
+        const rawGiven = normalizeUrl(item.givenUrl);
+        if (isSafeExternalHttpUrl(rawGiven)) {
+          urlsToWarm.add(canonicalUrl(rawGiven));
+        }
+      }
     }
 
+    if (urlsToWarm.size === 0) {
+      for (const session of sessions.values()) {
+        if (session.kind !== 'emulated') continue;
+        const url = canonicalUrl(session.current_url);
+        if (isSafeExternalHttpUrl(url)) {
+          urlsToWarm.add(url);
+        }
+      }
+    }
+
+    // Respond immediately so the client never blocks on button press
+    res.status(202).json({
+      ok: true,
+      active: aiSessionActive,
+      startedAt: aiSessionStartedAt,
+    });
+
+    for (const targetUrl of urlsToWarm) {
+      void ensureSiteLinksDiscovered(targetUrl);
+    }
+  });
+
+  app.post('/api/ai/stop', (_req, res) => {
+    aiSessionActive = false;
+    aiClaimedUrls.clear();
+    sessionPageSteps.clear();
+    res.json({ ok: true, active: false });
+  });
+
+  app.post('/api/ai/browse-step', async (req, res) => {
     const sessionId =
       typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim().slice(0, 80) : '';
     const instruction =
       typeof req.body?.instruction === 'string' && req.body.instruction.trim()
         ? req.body.instruction.trim().slice(0, 500)
         : 'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
-    const deviceName =
-      typeof req.body?.deviceName === 'string' ? req.body.deviceName.trim().slice(0, 80) : 'Mobile Device';
-    const osVersion =
-      typeof req.body?.osVersion === 'string' ? req.body.osVersion.trim().slice(0, 40) : '';
     const rawUrl = normalizeUrl(typeof req.body?.url === 'string' ? req.body.url : 'https://example.com');
     if (!isSafeExternalHttpUrl(rawUrl)) {
       res.status(400).json({ error: 'Only public http:// or https:// URLs are supported.' });
@@ -1811,7 +1943,7 @@ async function startServer() {
 
     let givenHost = '';
     try {
-      givenHost = new URL(givenUrl).hostname.toLowerCase();
+      givenHost = normalizeHost(new URL(givenUrl).hostname);
     } catch {
       givenHost = '';
     }
@@ -1822,8 +1954,6 @@ async function startServer() {
       typeof req.body?.scrollPercent === 'number' && Number.isFinite(req.body.scrollPercent)
         ? Math.max(0, Math.min(100, Math.round(req.body.scrollPercent)))
         : 0;
-    const textSnippet =
-      typeof req.body?.textSnippet === 'string' ? req.body.textSnippet.trim().slice(0, 1200) : '';
     const historyDepth =
       typeof req.body?.historyDepth === 'number' && Number.isFinite(req.body.historyDepth)
         ? Math.max(0, Math.min(50, Math.round(req.body.historyDepth)))
@@ -1831,13 +1961,13 @@ async function startServer() {
 
     const rawLinks = Array.isArray(req.body?.links) ? req.body.links : [];
     const incomingLinks: PageLinkOption[] = [];
-    for (const item of rawLinks.slice(0, 25)) {
+    for (const item of rawLinks.slice(0, 30)) {
       if (!item || typeof item.href !== 'string' || typeof item.text !== 'string') continue;
       const href = canonicalUrl(item.href.trim());
       const text = item.text.trim().slice(0, 80);
       if (!text || !isSafeExternalHttpUrl(href)) continue;
       try {
-        if (givenHost && new URL(href).hostname.toLowerCase() !== givenHost) continue;
+        if (givenHost && normalizeHost(new URL(href).hostname) !== givenHost) continue;
       } catch {
         continue;
       }
@@ -1847,225 +1977,46 @@ async function startServer() {
       recordSiteLinks(givenUrl, incomingLinks);
     }
 
-    // Ensure site-wide links are populated even in Direct mode or first hydration tick
-    if (givenHost && (!siteKnownLinks.get(givenHost) || siteKnownLinks.get(givenHost)!.size === 0)) {
-      try {
-        const fetched = await fetchTargetHtml(givenUrl, 'android', 'Pixel 8');
-        recordSiteLinks(
-          fetched.finalUrl,
-          extractInternalLinksFromHtml(fetched.html, fetched.finalUrl)
-        );
-      } catch {
-        // continue gracefully even if server pre-fetch fails
-      }
+    // Discover same-site links automatically if not already cached (supports Direct mode too)
+    await ensureSiteLinksDiscovered(givenUrl);
+    if (url !== givenUrl) {
+      await ensureSiteLinksDiscovered(url);
     }
 
-    const siteMap = givenHost ? siteKnownLinks.get(givenHost) : undefined;
-    const links: PageLinkOption[] = [];
-    const allowedLinkSet = new Set<string>();
-    if (siteMap) {
-      for (const [href, text] of siteMap.entries()) {
-        if (href === url || allowedLinkSet.has(href)) continue;
-        allowedLinkSet.add(href);
-        links.push({ text, href });
-        if (links.length >= 25) break;
-      }
+    const links = getSiteLinksForUrl(givenHost, url);
+
+    let stepsOnPage = 1;
+    if (sessionId) {
+      const prevStep = sessionPageSteps.get(sessionId);
+      stepsOnPage = prevStep && prevStep.url === url ? prevStep.steps + 1 : 1;
+      sessionPageSteps.set(sessionId, { url, steps: stepsOnPage });
     }
 
-    const recentActions: string[] = Array.isArray(req.body?.recentActions)
-      ? (req.body.recentActions as unknown[])
-          .filter((s): s is string => typeof s === 'string')
-          .slice(-5)
-          .map((s) => s.slice(0, 100))
-      : [];
+    const basePlan = buildNaturalBrowsePlan({
+      sessionId,
+      instruction,
+      url,
+      givenUrl,
+      title,
+      scrollPercent,
+      historyDepth,
+      links,
+      stepsOnPage,
+    });
 
-    const cacheKey = `${instruction.toLowerCase()}::${givenUrl}::${url}`;
-    const now = Date.now();
-    const cached = aiFleetCache.get(cacheKey);
-    if (cached && now - cached.createdAt < AI_CACHE_TTL_MS && cached.variations.length > 0) {
-      const idx = cached.nextIndex % cached.variations.length;
-      cached.nextIndex = (idx + 1) % cached.variations.length;
-      const coordinated = sessionId
-        ? assignSeparatePageForPhone(sessionId, url, givenUrl, links, cached.variations[idx])
-        : cached.variations[idx];
-      res.json(coordinated);
-      return;
-    }
+    const coordinated = sessionId
+      ? assignSeparatePageForPhone(
+          sessionId,
+          url,
+          givenUrl,
+          links,
+          basePlan,
+          stepsOnPage,
+          scrollPercent
+        )
+      : basePlan;
 
-    try {
-      let pending = aiInFlight.get(cacheKey);
-      if (!pending) {
-        pending = (async (): Promise<CachedFleetPlan> => {
-          const ai = new GoogleGenAI({
-            apiKey,
-            httpOptions: {
-              headers: {
-                'User-Agent': 'aistudio-build',
-              },
-            },
-          });
-
-          const prompt = [
-            `User instruction: ${instruction}`,
-            `Sample device: ${deviceName}${osVersion ? ` (${osVersion})` : ''}`,
-            `Target site base URL: ${givenUrl}`,
-            `Current page URL: ${url}`,
-            title ? `Page title: ${title}` : '',
-            `Current scroll position: ${scrollPercent}%`,
-            `Browser history depth: ${historyDepth}`,
-            recentActions.length > 0 ? `Recent actions: ${recentActions.join(' -> ')}` : '',
-            textSnippet
-              ? `Visible page text excerpt:\n${textSnippet}`
-              : 'Visible page text excerpt: (unavailable)',
-            links.length > 0
-              ? `Other same-site pages discovered:\n${links.slice(0, 15).map((l, i) => `${i + 1}. "${l.text}" -> ${l.href}`).join('\n')}`
-              : 'Other same-site pages: none detected',
-          ]
-            .filter(Boolean)
-            .join('\n\n');
-
-          const systemInstruction =
-            'You coordinate realistic mobile human visitors browsing separate pages across the same website. ' +
-            'Generate 4 distinct visitor variations for this page. Each variation should contain 4 to 6 natural browsing actions: smooth scrolls (dy 180-500 down, occasional -140 to -260 re-reading) and realistic reading pauses (1400-4000 ms). ' +
-            'At most 1 variation may optionally end with click_link to one of Other same-site pages discovered (copy exact href into targetUrl) so visitors occasionally move to fresh pages. Keep notes concise (under 6 words).';
-
-          const response = await scheduleGeminiCall(async () => {
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                return await ai.models.generateContent({
-                  model: 'gemini-3.1-flash-lite',
-                  contents: prompt,
-                  config: {
-                    systemInstruction,
-                    responseMimeType: 'application/json',
-                    responseSchema: {
-                      type: Type.OBJECT,
-                      properties: {
-                        variations: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              personaLabel: {
-                                type: Type.STRING,
-                                description: 'Short label for this mobile visitor persona.',
-                              },
-                              thought: {
-                                type: Type.STRING,
-                                description: 'Brief 3-6 word summary of what the visitor is doing.',
-                              },
-                              actions: {
-                                type: Type.ARRAY,
-                                items: {
-                                  type: Type.OBJECT,
-                                  properties: {
-                                    type: {
-                                      type: Type.STRING,
-                                      description: 'One of: scroll, pause, click_link, back',
-                                    },
-                                    dy: {
-                                      type: Type.INTEGER,
-                                      description: 'Vertical scroll delta in pixels when type is scroll.',
-                                    },
-                                    pauseMs: {
-                                      type: Type.INTEGER,
-                                      description: 'Pause duration in milliseconds.',
-                                    },
-                                    targetUrl: {
-                                      type: Type.STRING,
-                                      description: 'Exact href from the same-site pages list when type is click_link.',
-                                    },
-                                    note: {
-                                      type: Type.STRING,
-                                      description: 'Short human-readable status note for this step.',
-                                    },
-                                  },
-                                  required: ['type', 'note'],
-                                },
-                              },
-                            },
-                            required: ['personaLabel', 'thought', 'actions'],
-                          },
-                        },
-                      },
-                      required: ['variations'],
-                    },
-                  },
-                });
-              } catch (callErr) {
-                const formattedErr = formatGeminiError(callErr);
-                const isTransient = formattedErr.status === 503 || formattedErr.status === 500;
-                if (!isTransient || attempt === 2) {
-                  throw callErr;
-                }
-                await new Promise((resolve) => setTimeout(resolve, 650 * (attempt + 1)));
-              }
-            }
-            return undefined;
-          });
-
-          const rawText = (response?.text ?? '{}').trim();
-          const parsed = JSON.parse(rawText) as { variations?: Array<Partial<AiBrowsePlanResponse>> };
-          const rawVariations = Array.isArray(parsed.variations) ? parsed.variations : [];
-          let clickLinkBudget = 1;
-          const variations = rawVariations.slice(0, 6).map((v) => {
-            const sanitized = sanitizePlanVariation(
-              v,
-              allowedLinkSet,
-              historyDepth,
-              scrollPercent,
-              clickLinkBudget > 0
-            );
-            if (sanitized.actions.some((a) => a.type === 'click_link')) {
-              clickLinkBudget -= 1;
-            }
-            return sanitized;
-          });
-
-          if (variations.length === 0) {
-            variations.push(
-              sanitizePlanVariation(undefined, allowedLinkSet, historyDepth, scrollPercent, false)
-            );
-          }
-
-          const nowTs = Date.now();
-          for (const [k, v] of aiFleetCache.entries()) {
-            if (nowTs - v.createdAt >= AI_CACHE_TTL_MS) {
-              aiFleetCache.delete(k);
-            }
-          }
-          if (aiFleetCache.size >= 50) {
-            const oldestKey = aiFleetCache.keys().next().value;
-            if (oldestKey) aiFleetCache.delete(oldestKey);
-          }
-
-          const entry: CachedFleetPlan = {
-            createdAt: nowTs,
-            variations,
-            nextIndex: 0,
-          };
-          aiFleetCache.set(cacheKey, entry);
-          return entry;
-        })().finally(() => {
-          if (aiInFlight.get(cacheKey) === pending) {
-            aiInFlight.delete(cacheKey);
-          }
-        });
-
-        aiInFlight.set(cacheKey, pending);
-      }
-
-      const entry = await pending;
-      const idx = entry.nextIndex % entry.variations.length;
-      entry.nextIndex = (idx + 1) % entry.variations.length;
-      const coordinated = sessionId
-        ? assignSeparatePageForPhone(sessionId, url, givenUrl, links, entry.variations[idx])
-        : entry.variations[idx];
-      res.json(coordinated);
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
+    res.json(coordinated);
   });
 
   // 1-second real-time presence ticker: checks active heartbeat timeouts and streams live browse timers

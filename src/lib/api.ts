@@ -1,6 +1,8 @@
 import type {
   AiBrowsePlanResponse,
   AiBrowseStepRequest,
+  AiStartRequest,
+  AiStartResponse,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
@@ -105,11 +107,94 @@ export const api = {
       method: 'POST',
       json: payload,
     }),
-  aiBrowseStep: (payload: AiBrowseStepRequest) =>
-    request<AiBrowsePlanResponse>('/ai/browse-step', {
+  aiStart: (payload: AiStartRequest): Promise<AiStartResponse> =>
+    request<AiStartResponse>('/ai/start', {
       method: 'POST',
       json: payload,
+      keepalive: true,
     }),
+  aiStop: (): Promise<{ ok: boolean; active: boolean }> =>
+    request<{ ok: boolean; active: boolean }>('/ai/stop', {
+      method: 'POST',
+      json: {},
+      keepalive: true,
+    }),
+  aiBrowseStep: async (payload: AiBrowseStepRequest): Promise<AiBrowsePlanResponse> => {
+    const normalizePlan = (res: unknown): AiBrowsePlanResponse | null => {
+      if (!res || typeof res !== 'object') return null;
+      const obj = res as Record<string, unknown>;
+      if (Array.isArray(obj.actions) && obj.actions.length > 0) {
+        return obj as unknown as AiBrowsePlanResponse;
+      }
+      if (Array.isArray(obj.variations) && obj.variations.length > 0) {
+        const first = obj.variations[0] as Record<string, unknown> | undefined;
+        if (first && Array.isArray(first.actions) && first.actions.length > 0) {
+          return first as unknown as AiBrowsePlanResponse;
+        }
+      }
+      return null;
+    };
+
+    const describeInvalid = (res: unknown): string => {
+      if (!res || typeof res !== 'object') return `Unexpected response: ${String(res)}`;
+      const obj = res as Record<string, unknown>;
+      if (typeof obj.error === 'string' && obj.error) return obj.error;
+      if (typeof obj.raw === 'string') {
+        const snippet = obj.raw.replace(/\s+/g, ' ').trim().slice(0, 120);
+        return `Server returned non-JSON response: ${snippet || '(empty)'}`;
+      }
+      const keys = Object.keys(obj);
+      return `Invalid AI browse plan returned by server (keys: ${keys.join(', ') || 'none'}).`;
+    };
+
+    let primary: unknown = null;
+    let primaryError: Error | null = null;
+    try {
+      primary = await request<AiBrowsePlanResponse | { error?: string; raw?: string }>(
+        '/ai/browse-step',
+        {
+          method: 'POST',
+          json: payload,
+        }
+      );
+      const validPrimary = normalizePlan(primary);
+      if (validPrimary) return validPrimary;
+    } catch (err) {
+      primaryError = err instanceof Error ? err : new Error('AI browse request failed');
+      if (!getApiBase()) {
+        throw primaryError;
+      }
+    }
+
+    // If a custom bridge endpoint was configured and failed or returned non-plan data, try built-in endpoint
+    if (getApiBase()) {
+      const localRes = await fetch('/api/ai/browse-step', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const localText = await localRes.text();
+      let localData: Record<string, unknown> = {};
+      try {
+        localData = localText ? (JSON.parse(localText) as Record<string, unknown>) : {};
+      } catch {
+        localData = { raw: localText };
+      }
+      if (!localRes.ok) {
+        const msg =
+          (typeof localData.error === 'string' && localData.error) ||
+          localRes.statusText ||
+          `HTTP ${localRes.status}`;
+        throw new Error(msg);
+      }
+      const validLocal = normalizePlan(localData);
+      if (validLocal) return validLocal;
+      throw new Error(describeInvalid(localData));
+    }
+
+    if (primaryError) throw primaryError;
+    throw new Error(describeInvalid(primary));
+  },
   scrapeAll: (spec: ScrapeSpec) =>
     request<{ results: ScrapeDeviceResult[] }>('/scrape-all', { method: 'POST', json: spec }),
   getRealtimeSnapshot: () => request<RealtimeSnapshot>('/realtime/snapshot'),

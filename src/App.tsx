@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Smartphone } from 'lucide-react';
 import type {
   DeviceKind,
@@ -9,9 +9,11 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  SessionPreset,
   ToastMessage,
 } from './types.ts';
 import { api, apiPrefix } from './lib/api.ts';
+import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
 import { Header, type ActiveSection } from './components/Header.tsx';
 import {
   WorkspaceToolbar,
@@ -20,6 +22,7 @@ import {
 } from './components/WorkspaceToolbar.tsx';
 import { PhoneCard } from './components/PhoneCard.tsx';
 import { AddDeviceSheet } from './components/AddDeviceSheet.tsx';
+import { PresetsSheet } from './components/PresetsSheet.tsx';
 import { AnalyticsPanel } from './components/AnalyticsPanel.tsx';
 import { ScraperPanel } from './components/ScraperPanel.tsx';
 import { ScreenshotModal } from './components/ScreenshotModal.tsx';
@@ -44,6 +47,8 @@ export default function App() {
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
 
   const [isAddOpen, setIsAddOpen] = useState(false);
+  const [isPresetsOpen, setIsPresetsOpen] = useState(false);
+  const [presets, setPresets] = useState<SessionPreset[]>(() => loadSessionPresets());
   const [snapshotDevice, setSnapshotDevice] = useState<DeviceSession | null>(null);
 
   const [scrapeResults, setScrapeResults] = useState<ScrapeDeviceResult[] | null>(null);
@@ -53,8 +58,10 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
 
   const [aiActive, setAiActive] = useState(false);
+  const aiActiveRef = useRef(false);
+  aiActiveRef.current = aiActive;
   const [aiInstruction, setAiInstruction] = useState(
-    'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.'
+    'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.'
   );
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -322,38 +329,166 @@ export default function App() {
 
   const handleToggleAiBrowse = () => {
     if (aiActive) {
+      aiActiveRef.current = false;
       setAiActive(false);
-      pushToast('info', 'Stopped AI human browsing');
+      void api.aiStop().catch(() => {});
+      pushToast('info', 'Stopped auto browsing');
       return;
     }
     if (devices.length === 0) {
       pushToast('error', 'Launch at least one phone first');
       return;
     }
+    const emulatedDevices = devices.filter((d) => d.kind === 'emulated');
+    if (emulatedDevices.length === 0) {
+      pushToast('error', 'Launch at least one emulated phone to start Auto Browse');
+      return;
+    }
+    const instruction =
+      aiInstruction.trim() ||
+      'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
+    aiActiveRef.current = true;
     setAiActive(true);
-    pushToast(
-      'success',
-      `AI human browsing started across ${devices.length} ${devices.length === 1 ? 'phone' : 'phones'}`
-    );
+    void api
+      .aiStart({
+        instruction,
+        devices: emulatedDevices.map((d) => ({
+          sessionId: d.id,
+          url: d.current_url,
+          givenUrl: d.current_url,
+          deviceName: d.name,
+          osVersion: d.osVersion,
+          title: d.pageTitle,
+        })),
+      })
+      .catch(() => {});
   };
 
   const handleAiError = useCallback(
     (message: string) => {
-      setAiActive((currentlyActive) => {
-        if (currentlyActive) {
-          pushToast('error', message);
-        }
-        return false;
-      });
+      if (!aiActiveRef.current) return;
+      aiActiveRef.current = false;
+      setAiActive(false);
+      void api.aiStop().catch(() => {});
+      pushToast('error', message);
     },
     [pushToast]
   );
 
   useEffect(() => {
     if (devices.length === 0 && aiActive) {
+      aiActiveRef.current = false;
       setAiActive(false);
     }
   }, [devices.length, aiActive]);
+
+  const handleSavePreset = (name: string) => {
+    if (devices.length === 0) {
+      pushToast('error', 'Launch at least one phone before saving a preset');
+      return;
+    }
+    const preset: SessionPreset = {
+      id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      createdAt: Date.now(),
+      globalUrl,
+      platformFilter,
+      scaleMode,
+      devices: devices.map((d) => ({
+        platform: d.platform,
+        model: d.model,
+        kind: d.kind,
+        url: d.current_url,
+        loadMode: d.loadMode === 'direct' ? 'direct' : 'proxy',
+        ...(d.wda_base ? { wdaBase: d.wda_base } : {}),
+      })),
+    };
+    setPresets((prev) => {
+      const next = [preset, ...prev];
+      saveSessionPresets(next);
+      return next;
+    });
+    pushToast('success', `Saved preset "${preset.name}" (${preset.devices.length} devices)`);
+  };
+
+  const handleDeletePreset = (id: string) => {
+    setPresets((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveSessionPresets(next);
+      return next;
+    });
+    pushToast('info', 'Removed preset');
+  };
+
+  const handleRestorePreset = async (preset: SessionPreset) => {
+    if (aiActive) {
+      setAiActive(false);
+      void api.aiStop().catch(() => {});
+    }
+    setFocusedDeviceId(null);
+
+    await Promise.allSettled(devices.map((d) => api.removeSession(d.id)));
+
+    const results = await Promise.allSettled(
+      preset.devices.map(async (item) => {
+        const normalized = normalizeUrlInput(item.url) || 'https://example.com';
+        if (item.kind === 'emulated') {
+          const res = await api.addEmulated({
+            platform: item.platform,
+            model: item.model,
+            url: normalized,
+            loadMode: item.loadMode === 'direct' ? 'direct' : 'proxy',
+          });
+          return res.device;
+        }
+        if (item.platform === 'android') {
+          const res = await api.addAndroidReal({
+            url: normalized,
+            adb_bridge: item.wdaBase,
+            model: item.model,
+          });
+          return res.device;
+        }
+        const res = await api.addIosReal({
+          wda_base: item.wdaBase || 'http://127.0.0.1:8100',
+          model: item.model,
+          url: normalized,
+        });
+        return res.device;
+      })
+    );
+
+    const restoredDevices: DeviceSession[] = [];
+    let failedCount = 0;
+    for (const r of results) {
+      if (r.status === 'fulfilled') {
+        restoredDevices.push(r.value);
+      } else {
+        failedCount += 1;
+      }
+    }
+
+    setDevices(restoredDevices);
+    if (preset.globalUrl) setGlobalUrl(preset.globalUrl);
+    if (preset.platformFilter) setPlatformFilter(preset.platformFilter);
+    if (preset.scaleMode) setScaleMode(preset.scaleMode);
+    setActiveSection('devices');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (restoredDevices.length === 0 && failedCount > 0) {
+      pushToast('error', `Failed to restore "${preset.name}"`);
+    } else if (failedCount > 0) {
+      pushToast(
+        'info',
+        `Restored ${restoredDevices.length} of ${preset.devices.length} devices from "${preset.name}"`
+      );
+    } else {
+      pushToast(
+        'success',
+        `Restored "${preset.name}" (${restoredDevices.length} ${restoredDevices.length === 1 ? 'device' : 'devices'})`
+      );
+    }
+  };
 
   const presenceByUrl = useMemo(() => {
     const map = new Map<string, NonNullable<RealtimeSnapshot['byUrl']>[number]>();
@@ -413,6 +548,8 @@ export default function App() {
           onToggleAiBrowse={handleToggleAiBrowse}
           onOpenAnalytics={() => setActiveSection('analytics')}
           onOpenBridge={() => setActiveSection('setup')}
+          presetCount={presets.length}
+          onOpenPresets={() => setIsPresetsOpen(true)}
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
@@ -438,7 +575,7 @@ export default function App() {
                   ? 'Launch an emulated Android or iPhone viewport, or attach a physical device via bridge.'
                   : `No ${platformFilter} devices are currently running.`}
               </p>
-              <div className="flex items-center justify-center gap-3">
+              <div className="flex flex-wrap items-center justify-center gap-3">
                 {devices.length > 0 && (
                   <button
                     type="button"
@@ -446,6 +583,15 @@ export default function App() {
                     className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
                   >
                     Show all devices
+                  </button>
+                )}
+                {devices.length === 0 && presets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsPresetsOpen(true)}
+                    className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                  >
+                    Restore preset
                   </button>
                 )}
                 <button
@@ -522,6 +668,16 @@ export default function App() {
         defaultUrl={globalUrl}
         onClose={() => setIsAddOpen(false)}
         onAdd={handleAddDevice}
+      />
+
+      <PresetsSheet
+        isOpen={isPresetsOpen}
+        presets={presets}
+        currentDevices={devices}
+        onClose={() => setIsPresetsOpen(false)}
+        onSavePreset={handleSavePreset}
+        onRestorePreset={handleRestorePreset}
+        onDeletePreset={handleDeletePreset}
       />
 
       <ScreenshotModal

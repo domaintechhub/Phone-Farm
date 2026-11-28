@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Globe, Moon, Sun, SlidersHorizontal, Sparkles, Square } from 'lucide-react';
+import { Bookmark, Compass, Globe, Moon, Sun, SlidersHorizontal, Square } from 'lucide-react';
 import type { DevicePlatform, RealtimeSnapshot } from '../types.ts';
 import { formatDuration } from '../lib/format.ts';
 
@@ -25,6 +25,8 @@ interface WorkspaceToolbarProps {
   onToggleAiBrowse: () => void;
   onOpenAnalytics: () => void;
   onOpenBridge: () => void;
+  presetCount: number;
+  onOpenPresets: () => void;
 }
 
 export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
@@ -46,6 +48,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   onToggleAiBrowse,
   onOpenAnalytics,
   onOpenBridge,
+  presetCount,
+  onOpenPresets,
 }) => {
   const [aiBarOpen, setAiBarOpen] = useState(false);
 
@@ -100,7 +104,12 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
           <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-2.5 flex-wrap">
             <button
               type="button"
-              onClick={() => setAiBarOpen((open) => !open)}
+              onClick={() => {
+                if (!aiActive) {
+                  setAiBarOpen(true);
+                }
+                onToggleAiBrowse();
+              }}
               aria-expanded={aiBarOpen || aiActive}
               className={`min-h-[44px] sm:min-h-[40px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 aiActive
@@ -110,8 +119,18 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
                     : 'bg-neutral-50 dark:bg-[#0b0e14] border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
               }`}
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>{aiActive ? 'AI Browsing' : 'AI Browse'}</span>
+              <Compass className="w-3.5 h-3.5" />
+              <span>{aiActive ? 'Auto Browsing' : 'Auto Browse'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenPresets}
+              title="Save or restore Session Presets"
+              className="min-h-[44px] sm:min-h-[40px] px-3 py-2 inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0b0e14] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span>Presets{presetCount > 0 ? ` (${presetCount})` : ''}</span>
             </button>
 
             <div
@@ -180,14 +199,14 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
           </div>
         </div>
 
-        {/* Collapsible AI Human Browsing instruction bar */}
+        {/* Collapsible Auto Browse instruction bar */}
         {(aiBarOpen || aiActive) && (
           <form
             onSubmit={handleAiSubmit}
             className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1"
           >
             <div className="relative flex-1 min-w-0">
-              <Sparkles
+              <Compass
                 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 aria-hidden="true"
               />
@@ -195,10 +214,9 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
                 type="text"
                 value={aiInstruction}
                 onChange={(e) => onAiInstructionChange(e.target.value)}
-                disabled={aiActive}
-                placeholder="Browse naturally across separate pages on this site, reading and scrolling independently"
-                aria-label="AI human browsing instruction"
-                className="w-full min-h-[44px] sm:min-h-[38px] pl-9 pr-3 text-xs sm:text-sm bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 disabled:opacity-65 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
+                placeholder="Browse naturally across separate pages on this site (e.g. fast, slow, pricing, services)"
+                aria-label="Auto browse behavior"
+                className="w-full min-h-[44px] sm:min-h-[38px] pl-9 pr-3 text-xs sm:text-sm bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
               />
             </div>
             <button
@@ -213,12 +231,12 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
               {aiActive ? (
                 <>
                   <Square className="w-3.5 h-3.5 fill-current" />
-                  <span>Stop AI</span>
+                  <span>Stop Browse</span>
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Start AI ({deviceCount})</span>
+                  <Compass className="w-3.5 h-3.5" />
+                  <span>Start Browse ({deviceCount})</span>
                 </>
               )}
             </button>
