@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import type { DeviceKind, DeviceModel, DevicePlatform } from '../types.ts';
 
@@ -33,7 +33,25 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const platformModels = models.filter((m) => m.platform === platform);
+  const platformModels = useMemo(
+    () => models.filter((m) => m.platform === platform),
+    [models, platform]
+  );
+
+  const groupedModels = useMemo(() => {
+    const groups = new Map<string, DeviceModel[]>();
+    for (const m of platformModels) {
+      const majorMatch = m.osVersion?.match(/^(iOS|Android)\s+\d+/i);
+      const groupLabel = majorMatch ? majorMatch[0] : m.osVersion || 'Other';
+      const existing = groups.get(groupLabel);
+      if (existing) {
+        existing.push(m);
+      } else {
+        groups.set(groupLabel, [m]);
+      }
+    }
+    return Array.from(groups.entries());
+  }, [platformModels]);
 
   useEffect(() => {
     if (isOpen) {
@@ -49,7 +67,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
     } else if (platformModels.length > 0) {
       setModel(platformModels[0].model);
     }
-  }, [platform, models]);
+  }, [platform, platformModels]);
 
   if (!isOpen) return null;
 
@@ -158,10 +176,14 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               onChange={(e) => setModel(e.target.value)}
               className="w-full min-h-[44px] px-3 text-sm bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
             >
-              {platformModels.map((m) => (
-                <option key={m.model} value={m.model}>
-                  {m.osVersion ? `${m.model} (${m.osVersion})` : m.model}
-                </option>
+              {groupedModels.map(([groupLabel, items]) => (
+                <optgroup key={groupLabel} label={groupLabel}>
+                  {items.map((m) => (
+                    <option key={m.model} value={m.model}>
+                      {m.osVersion ? `${m.model} (${m.osVersion})` : m.model}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>
