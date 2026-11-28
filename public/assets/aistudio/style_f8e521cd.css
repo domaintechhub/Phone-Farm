@@ -1,0 +1,46 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; }
+
+.topbar { padding: 12px 16px; border-bottom: 1px solid #21262d; position: sticky; top: 0; background: #0d1117; z-index: 10; }
+.brand { font-size: 18px; font-weight: 700; margin-bottom: 10px; }
+.controls, .scrape-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+input, select, button { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid #30363d; background: #161b22; color: #e6edf3; }
+input#url { min-width: 240px; flex: 1; }
+button { cursor: pointer; background: #21262d; }
+button.primary { background: #1f6feb; border-color: #1f6feb; }
+button:hover { filter: brightness(1.15); }
+.status { color: #8b949e; font-size: 13px; min-height: 18px; }
+
+.grid { display: flex; flex-wrap: wrap; gap: 24px; padding: 24px; justify-content: center; }
+
+/* Phone frames */
+.phone { background: #161b22; border-radius: 14px; padding: 10px; border: 1px solid #21262d; display: flex; flex-direction: column; gap: 8px; }
+.phone .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: #8b949e; }
+.phone .meta .name { color: #e6edf3; font-weight: 600; }
+.phone .urlbar { width: 100%; font-size: 12px; padding: 5px 8px; }
+.phone .actions { display: flex; gap: 6px; }
+.phone .actions button { padding: 4px 8px; font-size: 12px; }
+
+.screen-wrap { background: #000; border-radius: 12px; overflow: hidden; position: relative; }
+.screen { display: block; width: 100%; height: 100%; object-fit: contain; background: #fff; cursor: pointer; }
+
+/* Android frame */
+.frame-android .screen-wrap { border: 8px solid #111; border-radius: 18px; }
+.frame-android .screen-wrap::after { content: ""; position: absolute; top: 6px; left: 50%; transform: translateX(-50%); width: 10px; height: 10px; background: #111; border-radius: 50%; }
+
+/* iPhone frame */
+.frame-ios .screen-wrap { border: 10px solid #111; border-radius: 28px; }
+.frame-ios .screen-wrap::before { content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%); width: 60px; height: 6px; background: #111; border-radius: 4px; z-index: 2; }
+
+.badge { padding: 1px 6px; border-radius: 6px; font-size: 10px; text-transform: uppercase; }
+.badge.real { background: #1f6feb33; color: #79c0ff; }
+.badge.emulated { background: #2ea04333; color: #7ee787; }
+.badge.android { background: #3ddc8433; color: #3ddc84; }
+.badge.ios { background: #8b949e33; color: #c9d1d9; }
+
+.scrape-out { position: fixed; right: 16px; bottom: 16px; width: min(560px, 92vw); max-height: 70vh; background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 12px; box-shadow: 0 10px 40px #000a; }
+.scrape-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+#scrape-json { overflow: auto; max-height: 55vh; background: #0d1117; padding: 10px; border-radius: 8px; font-size: 12px; }
+.hidden { display: none; }
+.real-help { padding: 8px 16px; color: #8b949e; font-size: 13px; }

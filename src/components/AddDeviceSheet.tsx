@@ -1,0 +1,279 @@
+import React, { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
+import type { DeviceKind, DeviceModel, DevicePlatform } from '../types.ts';
+
+interface AddDeviceSheetProps {
+  isOpen: boolean;
+  models: DeviceModel[];
+  defaultUrl: string;
+  onClose: () => void;
+  onAdd: (payload: {
+    platform: DevicePlatform;
+    model: string;
+    kind: DeviceKind;
+    url: string;
+    wdaBase?: string;
+    adbBridge?: string;
+  }) => Promise<void>;
+}
+
+export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
+  isOpen,
+  models,
+  defaultUrl,
+  onClose,
+  onAdd,
+}) => {
+  const [platform, setPlatform] = useState<DevicePlatform>('ios');
+  const [kind, setKind] = useState<DeviceKind>('emulated');
+  const [model, setModel] = useState<string>('iPhone 15');
+  const [url, setUrl] = useState<string>(defaultUrl);
+  const [wdaBase, setWdaBase] = useState<string>('http://127.0.0.1:8100');
+  const [adbBridge, setAdbBridge] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const platformModels = models.filter((m) => m.platform === platform);
+
+  useEffect(() => {
+    if (isOpen) {
+      setUrl(defaultUrl);
+      setError(null);
+    }
+  }, [isOpen, defaultUrl]);
+
+  useEffect(() => {
+    const preferred = platform === 'ios' ? 'iPhone 15' : 'Pixel 8';
+    if (platformModels.some((m) => m.model === preferred)) {
+      setModel(preferred);
+    } else if (platformModels.length > 0) {
+      setModel(platformModels[0].model);
+    }
+  }, [platform, models]);
+
+  if (!isOpen) return null;
+
+  const selectedSpec = platformModels.find((m) => m.model === model);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onAdd({
+        platform,
+        model,
+        kind,
+        url: url.trim() || 'https://example.com',
+        wdaBase: wdaBase.trim(),
+        adbBridge: adbBridge.trim(),
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to launch device.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-xs p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-device-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full sm:max-w-md bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl">
+        {/* Mobile sheet drag handle */}
+        <div
+          aria-hidden="true"
+          className="sm:hidden w-10 h-1.5 bg-neutral-300 dark:bg-neutral-700 rounded-full mx-auto -mt-2 mb-4"
+        />
+
+        <div className="flex items-center justify-between gap-4 mb-5">
+          <h2
+            id="add-device-title"
+            className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50"
+          >
+            Add device
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          {/* Platform segmented selector */}
+          <div>
+            <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+              Platform
+            </label>
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-neutral-100 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl">
+              {(['ios', 'android'] as DevicePlatform[]).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPlatform(p)}
+                  className={`min-h-[40px] text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                    platform === p
+                      ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                      : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                  }`}
+                >
+                  {p === 'ios' ? 'iPhone / iOS' : 'Android'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Model select */}
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label
+                htmlFor="device-model-select"
+                className="text-xs font-medium text-neutral-600 dark:text-neutral-400"
+              >
+                Model
+              </label>
+              {selectedSpec && (
+                <span className="text-xs font-mono tabular-nums text-neutral-400 dark:text-neutral-500">
+                  {Math.round(selectedSpec.screen.width / selectedSpec.screen.scale)}×
+                  {Math.round(selectedSpec.screen.height / selectedSpec.screen.scale)} ·{' '}
+                  {selectedSpec.screen.scale}x
+                </span>
+              )}
+            </div>
+            <select
+              id="device-model-select"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              className="w-full min-h-[44px] px-3 text-sm bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+            >
+              {platformModels.map((m) => (
+                <option key={m.model} value={m.model}>
+                  {m.model}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Kind segmented selector */}
+          <div>
+            <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+              Environment
+            </label>
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-neutral-100 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl">
+              {(['emulated', 'real'] as DeviceKind[]).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setKind(k)}
+                  className={`min-h-[40px] text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                    kind === k
+                      ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                      : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                  }`}
+                >
+                  {k === 'emulated' ? 'Emulated' : 'Real device'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {kind === 'real' && platform === 'ios' && (
+            <div>
+              <label
+                htmlFor="wda-base-input"
+                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+              >
+                WebDriverAgent / Appium URL
+              </label>
+              <input
+                id="wda-base-input"
+                type="text"
+                value={wdaBase}
+                onChange={(e) => setWdaBase(e.target.value)}
+                placeholder="http://127.0.0.1:8100"
+                className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+              />
+            </div>
+          )}
+
+          {kind === 'real' && platform === 'android' && (
+            <div>
+              <label
+                htmlFor="adb-bridge-input"
+                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+              >
+                Local ADB Bridge URL
+              </label>
+              <input
+                id="adb-bridge-input"
+                type="text"
+                value={adbBridge}
+                onChange={(e) => setAdbBridge(e.target.value)}
+                placeholder="http://127.0.0.1:5037"
+                className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1.5 leading-relaxed">
+                Requires USB debugging enabled with Chrome open on a connected Android bridge.
+              </p>
+            </div>
+          )}
+
+          {/* Initial URL */}
+          <div>
+            <label
+              htmlFor="initial-url-input"
+              className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+            >
+              Initial URL
+            </label>
+            <input
+              id="initial-url-input"
+              type="text"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://example.com"
+              className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+            />
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300"
+            >
+              {error}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] px-4 py-2 text-sm font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
+            >
+              {submitting ? 'Launching…' : 'Launch device'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

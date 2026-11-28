@@ -1,0 +1,6 @@
+{
+  "name": "PhoneFarm",
+  "description": "Minimalist, responsive multi-device browser farm and mobile viewport scraper dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

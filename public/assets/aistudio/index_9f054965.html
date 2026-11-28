@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhoneFarm</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">📱 PhoneFarm</div>
+    <div class="controls">
+      <select id="platform">
+        <option value="android">Android</option>
+        <option value="ios">iPhone / iOS</option>
+      </select>
+      <select id="model"></select>
+      <select id="kind">
+        <option value="emulated">Emulated</option>
+        <option value="real">Real device</option>
+      </select>
+      <input id="url" type="text" placeholder="https://example.com" value="https://example.com" />
+      <button id="add" class="primary">Add phone</button>
+      <button id="open-all">Open URL on all</button>
+    </div>
+    <div class="scrape-row">
+      <input id="scrape-sel" type="text" placeholder="CSS selector, e.g. h1, a, .price" />
+      <select id="scrape-kind">
+        <option value="selector">selector</option>
+        <option value="text">visible text</option>
+        <option value="html">html</option>
+        <option value="links">links</option>
+        <option value="title">title</option>
+        <option value="meta">meta</option>
+      </select>
+      <button id="scrape-all">Scrape all phones</button>
+    </div>
+    <div id="status" class="status"></div>
+  </header>
+
+  <main id="grid" class="grid"></main>
+
+  <section id="scrape-out" class="scrape-out hidden">
+    <div class="scrape-head">
+      <strong>Scrape results</strong>
+      <button id="scrape-close">Close</button>
+    </div>
+    <pre id="scrape-json"></pre>
+  </section>
+
+  <!-- Real-device helpers -->
+  <div id="real-help" class="real-help hidden">
+    <p>Real Android: enable USB debugging + open Chrome. Real iPhone: point at a WebDriverAgent/Appium URL on a Mac.</p>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

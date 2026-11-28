@@ -1,0 +1,333 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Maximize2,
+  Minimize2,
+  RotateCw,
+  X,
+} from 'lucide-react';
+import type { DeviceSession, LinkPresenceSummary, LoadMode } from '../types.ts';
+import { api } from '../lib/api.ts';
+import type { ScaleMode } from './WorkspaceToolbar.tsx';
+
+interface PhoneCardProps {
+  device: DeviceSession;
+  scaleMode: ScaleMode;
+  isFocused: boolean;
+  linkPresence?: LinkPresenceSummary;
+  onToggleFocus: (id: string) => void;
+  onNavigate: (id: string, url: string) => Promise<void>;
+  onChangeLoadMode: (id: string, mode: LoadMode) => Promise<void>;
+  onInput: (
+    id: string,
+    payload: { type: 'tap' | 'scroll' | 'back'; x?: number; y?: number; dx?: number; dy?: number }
+  ) => Promise<void>;
+  onScreenshot: (device: DeviceSession) => void;
+  onRemove: (id: string) => void;
+}
+
+export const PhoneCard: React.FC<PhoneCardProps> = ({
+  device,
+  scaleMode,
+  isFocused,
+  linkPresence,
+  onToggleFocus,
+  onNavigate,
+  onChangeLoadMode,
+  onInput,
+  onScreenshot,
+  onRemove,
+}) => {
+  const [urlInput, setUrlInput] = useState(device.current_url);
+  const [refreshNonce, setRefreshNonce] = useState(1);
+  const [isLoading, setIsLoading] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number>(280);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const screenWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setUrlInput(device.current_url);
+  }, [device.current_url]);
+
+  const cssWidth = Math.round(device.screen.width / device.screen.scale);
+  const cssHeight = Math.round(device.screen.height / device.screen.scale);
+
+  const desiredMaxWidth = isFocused
+    ? Math.min(cssWidth, 400)
+    : scaleMode === 'actual'
+      ? cssWidth
+      : Math.min(cssWidth, 286);
+
+  useEffect(() => {
+    const el = screenWrapRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = el.clientWidth;
+      if (w > 0) setContainerWidth(w);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [desiredMaxWidth]);
+
+  const scaleFactor = containerWidth / cssWidth;
+  const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
+
+  const handleGo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!urlInput.trim()) return;
+    setIsLoading(true);
+    try {
+      await onNavigate(device.id, urlInput.trim());
+      setRefreshNonce((n) => n + 1);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleReload = () => {
+    setIsLoading(true);
+    setRefreshNonce((n) => n + 1);
+  };
+
+  const handleScroll = (dy: number) => {
+    if (iframeRef.current?.contentWindow) {
+      iframeRef.current.contentWindow.postMessage(
+        { target: 'phonefarm-frame', type: 'scroll', dx: 0, dy },
+        '*'
+      );
+    }
+    void onInput(device.id, { type: 'scroll', dx: 0, dy });
+  };
+
+  const handleBack = () => {
+    void onInput(device.id, { type: 'back' });
+  };
+
+  const toggleLoadMode = () => {
+    const next: LoadMode = loadMode === 'proxy' ? 'direct' : 'proxy';
+    void onChangeLoadMode(device.id, next);
+  };
+
+  const frameSrc =
+    loadMode === 'direct' && /^https?:\/\//i.test(device.current_url)
+      ? device.current_url
+      : api.proxyUrl(device.id, device.current_url, refreshNonce);
+
+  const trackers = linkPresence?.detectedTrackers?.length
+    ? linkPresence.detectedTrackers
+    : device.detectedTrackers || [];
+
+  return (
+    <article
+      className={`bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 flex flex-col gap-3 transition-colors ${
+        isFocused ? 'w-full max-w-[440px] mx-auto' : 'w-full sm:w-auto'
+      }`}
+    >
+      {/* Header metadata */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-neutral-50 truncate">
+            {device.name}
+          </h2>
+          <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums font-mono flex-wrap">
+            <span>{device.platform === 'ios' ? 'iOS' : 'Android'}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {cssWidth}×{cssHeight}
+            </span>
+            {linkPresence && linkPresence.totalHits > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {linkPresence.totalHits} {linkPresence.totalHits === 1 ? 'open' : 'opens'}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={toggleLoadMode}
+            title={
+              loadMode === 'proxy'
+                ? 'Proxy mode (inspects trackers & bypasses frame blocks). Click for Direct mode.'
+                : 'Direct mode (runs page scripts under target origin). Click for Proxy mode.'
+            }
+            className="min-h-[36px] px-2 text-[11px] font-mono rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+          >
+            {loadMode === 'proxy' ? 'Proxy' : 'Direct'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleFocus(device.id)}
+            aria-label={isFocused ? 'Exit focus view' : `Focus ${device.name}`}
+            title={isFocused ? 'Exit focus view' : 'Focus device'}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+          >
+            {isFocused ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemove(device.id)}
+            aria-label={`Remove ${device.name}`}
+            title="Remove device"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-red-600 dark:text-neutral-400 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Per-device URL bar */}
+      <form onSubmit={handleGo} className="flex items-center gap-1.5">
+        <input
+          type="text"
+          value={urlInput}
+          onChange={(e) => setUrlInput(e.target.value)}
+          aria-label={`URL for ${device.name}`}
+          placeholder="https://example.com"
+          className="flex-1 min-w-0 min-h-[40px] px-2.5 text-xs font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
+        />
+        <button
+          type="submit"
+          className="min-h-[40px] px-3 text-xs font-medium bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          Go
+        </button>
+        <button
+          type="button"
+          onClick={handleReload}
+          aria-label={`Reload ${device.name}`}
+          title="Reload"
+          className="min-h-[40px] min-w-[40px] flex items-center justify-center bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-600 dark:text-neutral-300 rounded-lg transition-colors shrink-0 cursor-pointer"
+        >
+          <RotateCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+        </button>
+      </form>
+
+      {/* Hardware Device Bezel */}
+      <div className="flex justify-center">
+        <div
+          className={`relative bg-neutral-950 overflow-hidden shadow-sm mx-auto ${
+            device.platform === 'ios'
+              ? 'rounded-[28px] p-[9px] ring-1 ring-neutral-800'
+              : 'rounded-[20px] p-[8px] ring-1 ring-neutral-800'
+          }`}
+          style={{
+            width: '100%',
+            maxWidth: `${desiredMaxWidth + (device.platform === 'ios' ? 18 : 16)}px`,
+          }}
+        >
+          {device.platform === 'ios' ? (
+            <div
+              aria-hidden="true"
+              className="absolute top-[15px] left-1/2 -translate-x-1/2 w-16 h-[14px] bg-neutral-950 rounded-full z-20 pointer-events-none"
+            />
+          ) : (
+            <div
+              aria-hidden="true"
+              className="absolute top-[14px] left-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-neutral-950 rounded-full z-20 pointer-events-none"
+            />
+          )}
+
+          <div
+            ref={screenWrapRef}
+            className="relative w-full bg-white overflow-hidden"
+            style={{
+              borderRadius: device.platform === 'ios' ? '20px' : '13px',
+              aspectRatio: `${cssWidth} / ${cssHeight}`,
+            }}
+          >
+            {device.kind === 'real' && device.lastFramePng ? (
+              <img
+                src={`data:image/png;base64,${device.lastFramePng}`}
+                alt={`${device.name} screen`}
+                className="w-full h-full object-contain bg-white"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <div
+                className="origin-top-left"
+                style={{
+                  width: `${cssWidth}px`,
+                  height: `${cssHeight}px`,
+                  transform: `scale(${scaleFactor})`,
+                }}
+              >
+                <iframe
+                  ref={iframeRef}
+                  src={frameSrc}
+                  title={`${device.name} viewport`}
+                  onLoad={() => setIsLoading(false)}
+                  className="w-full h-full border-0 bg-white pt-6"
+                  sandbox="allow-scripts allow-forms allow-same-origin"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Detected third-party analytics trackers on this link */}
+      {trackers.length > 0 && (
+        <p className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400 truncate">
+          Trackers:{' '}
+          {trackers.map((t) => (t.id ? `${t.provider} (${t.id})` : t.provider)).join(' · ')}
+        </p>
+      )}
+
+      {/* Action Controls */}
+      <div className="grid grid-cols-4 gap-1.5 pt-1">
+        <button
+          type="button"
+          onClick={handleBack}
+          disabled={device.historyIndex <= 0}
+          aria-label="Back"
+          title="Back"
+          className="min-h-[44px] sm:min-h-[38px] flex items-center justify-center gap-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span className="sr-only sm:not-sr-only">Back</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleScroll(-320)}
+          aria-label="Scroll up"
+          title="Scroll up"
+          className="min-h-[44px] sm:min-h-[38px] flex items-center justify-center text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+        >
+          <ChevronUp className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleScroll(320)}
+          aria-label="Scroll down"
+          title="Scroll down"
+          className="min-h-[44px] sm:min-h-[38px] flex items-center justify-center text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+        >
+          <ChevronDown className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onScreenshot(device)}
+          aria-label="Capture snapshot"
+          title="Snapshot"
+          className="min-h-[44px] sm:min-h-[38px] flex items-center justify-center gap-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+        >
+          <Camera className="w-3.5 h-3.5" />
+          <span className="sr-only sm:not-sr-only">Shot</span>
+        </button>
+      </div>
+    </article>
+  );
+};
