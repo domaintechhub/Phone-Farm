@@ -4,8 +4,11 @@ import * as cheerio from 'cheerio';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
 import type {
   ActiveBrowserSummary,
+  AiBrowseAction,
+  AiBrowsePlanResponse,
   AnalyticsHitEvent,
   BrowserStatus,
   DetectedTracker,
@@ -14,6 +17,7 @@ import type {
   DeviceSession,
   LinkPresenceSummary,
   LoadMode,
+  PageLinkOption,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
@@ -739,6 +743,42 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     }
   }
 
+  function extractPageContext() {
+    var textSnippet = '';
+    var links = [];
+    var seenHref = Object.create(null);
+    try {
+      var rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+      textSnippet = rawText.replace(/\\s+/g, ' ').trim().slice(0, 1000);
+    } catch (e) {}
+    try {
+      var anchors = document.querySelectorAll('a[href]');
+      for (var i = 0; i < anchors.length && links.length < 15; i++) {
+        var a = anchors[i];
+        var rawHref = a.getAttribute('href');
+        if (!rawHref || rawHref.charAt(0) === '#' || rawHref.indexOf('javascript:') === 0 || rawHref.indexOf('mailto:') === 0 || rawHref.indexOf('tel:') === 0) {
+          continue;
+        }
+        var label = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (!label) continue;
+        try {
+          var abs = new URL(rawHref, BASE_URL).href;
+          if ((abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0) && !seenHref[abs]) {
+            seenHref[abs] = true;
+            links.push({ text: label.slice(0, 80), href: abs });
+          }
+        } catch (err) {}
+      }
+    } catch (e) {}
+    return {
+      url: BASE_URL,
+      title: document.title || '',
+      scrollPercent: getScrollPercent(),
+      textSnippet: textSnippet,
+      links: links
+    };
+  }
+
   function notifyParent(type, payload) {
     try {
       window.parent.postMessage({ source: 'phonefarm-frame', sessionId: SESSION_ID, type: type, payload: payload }, '*');
@@ -754,6 +794,9 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       visible: document.visibilityState === 'visible',
       scrollPercent: getScrollPercent()
     });
+    setTimeout(function() {
+      notifyParent('context', extractPageContext());
+    }, 500);
   }
 
   function sendHeartbeat() {
@@ -767,6 +810,13 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       scrollPercent: getScrollPercent(),
       interactionsDelta: delta
     });
+  }
+
+  function dispatchHumanSignal() {
+    try {
+      window.dispatchEvent(new Event('pointerdown'));
+      window.dispatchEvent(new Event('touchstart'));
+    } catch (e) {}
   }
 
   document.addEventListener('click', function(e) {
@@ -813,16 +863,41 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
   window.addEventListener('message', function(ev) {
     var d = ev.data;
     if (!d || d.target !== 'phonefarm-frame') return;
-    if (d.type === 'scroll') {
+    if (d.type === 'scroll' || d.type === 'ai_scroll') {
+      dispatchHumanSignal();
       window.scrollBy({ left: d.dx || 0, top: d.dy || 0, behavior: 'smooth' });
       pendingInteractions += 1;
-    } else if (d.type === 'tap') {
-      var el = document.elementFromPoint(d.x, d.y);
-      if (el) {
-        el.focus && el.focus();
-        el.click && el.click();
-      }
+      setTimeout(function() {
+        sendHeartbeat();
+        notifyParent('context', extractPageContext());
+      }, 450);
+    } else if (d.type === 'request_context') {
+      notifyParent('context', extractPageContext());
+    } else if (d.type === 'ai_click_url' && d.url) {
+      dispatchHumanSignal();
       pendingInteractions += 1;
+      var matched = null;
+      try {
+        var anchors = document.querySelectorAll('a[href]');
+        for (var i = 0; i < anchors.length; i++) {
+          var raw = anchors[i].getAttribute('href');
+          if (!raw) continue;
+          try {
+            if (new URL(raw, BASE_URL).href === d.url) {
+              matched = anchors[i];
+              break;
+            }
+          } catch (err) {}
+        }
+      } catch (e) {}
+      if (matched) {
+        matched.scrollIntoView && matched.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setTimeout(function() {
+          matched.click();
+        }, 250);
+      } else {
+        notifyParent('navigate', { url: d.url });
+      }
     }
   });
 
@@ -977,25 +1052,29 @@ async function startServer() {
     res.json(buildRealtimeSnapshot());
   });
 
-  app.post('/api/devices/emulated', (req, res) => {
+  function createDeviceSession(opts: {
+    name: string;
+    platform: DevicePlatform;
+    spec: DeviceModel;
+    kind: 'emulated' | 'real';
+    url: string;
+    loadMode?: LoadMode;
+    wdaBase?: string;
+  }): DeviceSession {
     const now = Date.now();
-    const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
-    const spec = getModelSpec(platform, req.body?.model);
-    const url = normalizeUrl(req.body?.url);
-    const loadMode: LoadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
-    const count = sessions.size + 1;
     const session: DeviceSession = {
       id: createSessionId(),
-      name: `${spec.model} #${count}`,
-      platform,
-      model: spec.model,
-      osVersion: spec.osVersion,
-      kind: 'emulated',
-      screen: spec.screen,
-      current_url: url,
-      history: [url],
+      name: opts.name,
+      platform: opts.platform,
+      model: opts.spec.model,
+      osVersion: opts.spec.osVersion,
+      kind: opts.kind,
+      screen: opts.spec.screen,
+      current_url: opts.url,
+      history: [opts.url],
       historyIndex: 0,
-      loadMode,
+      loadMode: opts.loadMode === 'direct' ? 'direct' : 'proxy',
+      ...(opts.wdaBase ? { wda_base: opts.wdaBase } : {}),
       createdAt: now,
       lastLoadedAt: now,
       browserStatus: 'loading',
@@ -1007,12 +1086,27 @@ async function startServer() {
       interactions: 0,
     };
     sessions.set(session.id, session);
-    recordLinkVisit(session, url, [], 'open');
+    recordLinkVisit(session, opts.url, [], 'open');
+    return session;
+  }
+
+  app.post('/api/devices/emulated', (req, res) => {
+    const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
+    const spec = getModelSpec(platform, req.body?.model);
+    const url = normalizeUrl(req.body?.url);
+    const loadMode: LoadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
+    const session = createDeviceSession({
+      name: `${spec.model} #${sessions.size + 1}`,
+      platform,
+      spec,
+      kind: 'emulated',
+      url,
+      loadMode,
+    });
     res.status(201).json({ device: session });
   });
 
   app.post('/api/devices/android', (req, res) => {
-    const now = Date.now();
     const url = normalizeUrl(req.body?.url);
     const adbBridge = typeof req.body?.adb_bridge === 'string' ? req.body.adb_bridge.trim() : '';
     if (!adbBridge) {
@@ -1023,36 +1117,18 @@ async function startServer() {
       return;
     }
     const spec = getModelSpec('android', req.body?.model || 'Pixel 8');
-    const session: DeviceSession = {
-      id: createSessionId(),
+    const session = createDeviceSession({
       name: `${spec.model} (USB)`,
       platform: 'android',
-      model: spec.model,
-      osVersion: spec.osVersion,
+      spec,
       kind: 'real',
-      screen: spec.screen,
-      current_url: url,
-      history: [url],
-      historyIndex: 0,
-      loadMode: 'proxy',
-      wda_base: adbBridge,
-      createdAt: now,
-      lastLoadedAt: now,
-      browserStatus: 'loading',
-      pageStartedAt: now,
-      lastHeartbeatAt: 0,
-      activeBrowseMs: 0,
-      totalBrowseMs: 0,
-      scrollPercent: 0,
-      interactions: 0,
-    };
-    sessions.set(session.id, session);
-    recordLinkVisit(session, url, [], 'open');
+      url,
+      wdaBase: adbBridge,
+    });
     res.status(201).json({ device: session });
   });
 
   app.post('/api/devices/ios', (req, res) => {
-    const now = Date.now();
     const wdaBase = typeof req.body?.wda_base === 'string' ? req.body.wda_base.trim() : '';
     if (!wdaBase) {
       res.status(400).json({ error: 'WebDriverAgent / Appium base URL is required.' });
@@ -1071,31 +1147,14 @@ async function startServer() {
 
     const spec = getModelSpec('ios', req.body?.model || 'iPhone 15');
     const url = normalizeUrl(req.body?.url);
-    const session: DeviceSession = {
-      id: createSessionId(),
+    const session = createDeviceSession({
       name: `${spec.model} (WDA)`,
       platform: 'ios',
-      model: spec.model,
-      osVersion: spec.osVersion,
+      spec,
       kind: 'real',
-      screen: spec.screen,
-      current_url: url,
-      history: [url],
-      historyIndex: 0,
-      loadMode: 'proxy',
-      wda_base: wdaBase,
-      createdAt: now,
-      lastLoadedAt: now,
-      browserStatus: 'loading',
-      pageStartedAt: now,
-      lastHeartbeatAt: 0,
-      activeBrowseMs: 0,
-      totalBrowseMs: 0,
-      scrollPercent: 0,
-      interactions: 0,
-    };
-    sessions.set(session.id, session);
-    recordLinkVisit(session, url, [], 'open');
+      url,
+      wdaBase,
+    });
     res.status(201).json({ device: session });
   });
 
@@ -1105,6 +1164,8 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+    aiClaimedUrls.delete(req.params.id);
+    sessionRecentUrls.delete(req.params.id);
     broadcastRealtime();
     res.json({ ok: true });
   });
@@ -1143,6 +1204,16 @@ async function startServer() {
     session.scrollPercent = 0;
     session.browserStatus = 'loading';
     session.pageTitle = undefined;
+
+    const canon = canonicalUrl(url);
+    const existingClaim = aiClaimedUrls.get(session.id);
+    if (existingClaim && canonicalUrl(existingClaim.url) === canon) {
+      aiClaimedUrls.delete(session.id);
+    }
+    const recent = sessionRecentUrls.get(session.id) || [];
+    if (recent[recent.length - 1] !== canon) {
+      sessionRecentUrls.set(session.id, [...recent.slice(-7), canon]);
+    }
 
     recordLinkVisit(session, url, session.detectedTrackers || [], 'open');
     res.json({ ok: true, device: session });
@@ -1252,6 +1323,10 @@ async function startServer() {
       const fetched = await fetchTargetHtml(targetUrl, platform, model);
       const trackers = detectThirdPartyTrackers(fetched.html);
       const $title = cheerio.load(fetched.html)('title').first().text().trim();
+      recordSiteLinks(
+        fetched.finalUrl,
+        extractInternalLinksFromHtml(fetched.html, fetched.finalUrl)
+      );
       if (session) {
         session.detectedTrackers = trackers;
         if ($title) session.pageTitle = $title;
@@ -1330,6 +1405,667 @@ async function startServer() {
     );
 
     res.json({ results });
+  });
+
+  interface CachedFleetPlan {
+    createdAt: number;
+    variations: AiBrowsePlanResponse[];
+    nextIndex: number;
+  }
+
+  const aiFleetCache = new Map<string, CachedFleetPlan>();
+  const aiInFlight = new Map<string, Promise<CachedFleetPlan>>();
+  const siteKnownLinks = new Map<string, Map<string, string>>();
+  const aiClaimedUrls = new Map<string, { url: string; claimedAt: number }>();
+  const sessionRecentUrls = new Map<string, string[]>();
+  const AI_CACHE_TTL_MS = 120_000;
+  const AI_CLAIM_TTL_MS = 20_000;
+
+  let geminiQueue: Promise<unknown> = Promise.resolve();
+  let lastGeminiCallAt = 0;
+
+  function scheduleGeminiCall<T>(task: () => Promise<T>): Promise<T> {
+    const run = geminiQueue.then(async () => {
+      const waitMs = Math.max(0, 260 - (Date.now() - lastGeminiCallAt));
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      lastGeminiCallAt = Date.now();
+      return task();
+    });
+    geminiQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  function canonicalUrl(raw: string): string {
+    try {
+      const parsed = new URL(raw);
+      parsed.hash = '';
+      if (!parsed.pathname) parsed.pathname = '/';
+      return parsed.href;
+    } catch {
+      return raw.trim();
+    }
+  }
+
+  function extractInternalLinksFromHtml(html: string, baseUrl: string): PageLinkOption[] {
+    const out: PageLinkOption[] = [];
+    const seen = new Set<string>();
+    try {
+      const baseHost = new URL(baseUrl).hostname.toLowerCase();
+      const $ = cheerio.load(html);
+      $('a[href]').each((_, el) => {
+        if (out.length >= 25) return false;
+        const rawHref = ($(el).attr('href') || '').trim();
+        if (
+          !rawHref ||
+          rawHref.startsWith('#') ||
+          rawHref.startsWith('javascript:') ||
+          rawHref.startsWith('mailto:') ||
+          rawHref.startsWith('tel:')
+        ) {
+          return;
+        }
+        try {
+          const resolved = new URL(rawHref, baseUrl);
+          resolved.hash = '';
+          if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return;
+          if (resolved.hostname.toLowerCase() !== baseHost) return;
+          if (/\.(png|jpe?g|gif|svg|webp|ico|pdf|zip|css|js|xml|json)$/i.test(resolved.pathname)) {
+            return;
+          }
+          const href = resolved.href;
+          if (!isSafeExternalHttpUrl(href) || seen.has(href)) return;
+          seen.add(href);
+          const text =
+            $(el).text().replace(/\s+/g, ' ').trim().slice(0, 80) || resolved.pathname || href;
+          out.push({ text, href });
+        } catch {
+          // ignore malformed href
+        }
+      });
+    } catch {
+      // ignore html parse errors
+    }
+    return out;
+  }
+
+  function recordSiteLinks(baseUrl: string, candidateLinks: PageLinkOption[]) {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      let hostMap = siteKnownLinks.get(host);
+      if (!hostMap) {
+        if (siteKnownLinks.size >= 30) {
+          const oldestHost = siteKnownLinks.keys().next().value;
+          if (oldestHost) siteKnownLinks.delete(oldestHost);
+        }
+        hostMap = new Map<string, string>();
+        siteKnownLinks.set(host, hostMap);
+      }
+      for (const item of candidateLinks) {
+        if (!item?.href || !isSafeExternalHttpUrl(item.href)) continue;
+        try {
+          const parsed = new URL(item.href);
+          parsed.hash = '';
+          if (parsed.hostname.toLowerCase() !== host) continue;
+          if (/\.(png|jpe?g|gif|svg|webp|ico|pdf|zip|css|js|xml|json)$/i.test(parsed.pathname)) {
+            continue;
+          }
+          const cleanHref = parsed.href;
+          if (!hostMap.has(cleanHref) && hostMap.size < 40) {
+            hostMap.set(cleanHref, (item.text || parsed.pathname).trim().slice(0, 80));
+          }
+        } catch {
+          // ignore invalid URL
+        }
+      }
+    } catch {
+      // ignore invalid baseUrl
+    }
+  }
+
+  function formatGeminiError(err: unknown): { status: number; message: string } {
+    const raw = err instanceof Error ? err.message : 'Gemini request failed';
+    let code = 502;
+    let parsedMsg = raw;
+
+    try {
+      const jsonStart = raw.indexOf('{');
+      if (jsonStart !== -1) {
+        const obj = JSON.parse(raw.slice(jsonStart)) as {
+          error?: { code?: number; message?: string; status?: string };
+        };
+        if (obj?.error?.code) code = obj.error.code;
+        if (obj?.error?.message) parsedMsg = obj.error.message;
+      }
+    } catch {
+      // keep raw message
+    }
+
+    if (code === 429 || /RESOURCE_EXHAUSTED|quota/i.test(raw)) {
+      const retryMatch = parsedMsg.match(/Please retry in ([^\.\n]+)/i);
+      const retryNote = retryMatch ? ` Retry in ${retryMatch[1].trim()}.` : '';
+      return {
+        status: 429,
+        message: `Gemini API quota limit reached.${retryNote} You can select a billing-enabled API key in Settings > Secrets to increase your quota.`,
+      };
+    }
+    if (code === 403 || /PERMISSION_DENIED/i.test(raw)) {
+      return {
+        status: 403,
+        message: 'Gemini API permission denied. Please check your API key in Settings > Secrets.',
+      };
+    }
+    if (code === 400 || /API_KEY_INVALID/i.test(raw)) {
+      return {
+        status: 400,
+        message: 'Invalid Gemini API key. Please check your API key in Settings > Secrets.',
+      };
+    }
+    if (code === 404 || /NOT_FOUND/i.test(raw)) {
+      return {
+        status: 404,
+        message: 'Requested Gemini model was not found.',
+      };
+    }
+
+    const firstSentence = parsedMsg.split(/\n/)[0].trim().slice(0, 180);
+    return { status: code >= 400 && code < 600 ? code : 502, message: firstSentence || 'Gemini request failed' };
+  }
+
+  function sanitizePlanVariation(
+    raw: Partial<AiBrowsePlanResponse> | undefined,
+    allowedLinkSet: Set<string>,
+    historyDepth: number,
+    scrollPercent: number,
+    allowClickLink: boolean
+  ): AiBrowsePlanResponse {
+    const rawActions = Array.isArray(raw?.actions) ? raw.actions : [];
+    const sanitizedActions: AiBrowseAction[] = [];
+
+    for (const act of rawActions.slice(0, 7)) {
+      const type = act?.type;
+      const note =
+        typeof act?.note === 'string' && act.note.trim()
+          ? act.note.trim().slice(0, 80)
+          : 'Browsing page';
+      const pauseMs =
+        typeof act?.pauseMs === 'number' && Number.isFinite(act.pauseMs)
+          ? Math.max(1200, Math.min(5000, Math.round(act.pauseMs)))
+          : 2200;
+
+      if (type === 'scroll') {
+        const dy =
+          typeof act.dy === 'number' && Number.isFinite(act.dy)
+            ? Math.max(-450, Math.min(600, Math.round(act.dy)))
+            : 320;
+        sanitizedActions.push({ type: 'scroll', dy, pauseMs, note });
+      } else if (type === 'click_link' && allowClickLink && typeof act.targetUrl === 'string') {
+        const candidate = canonicalUrl(act.targetUrl.trim());
+        if (allowedLinkSet.has(candidate) && isSafeExternalHttpUrl(candidate)) {
+          sanitizedActions.push({ type: 'click_link', targetUrl: candidate, pauseMs, note });
+          break;
+        }
+      } else if (type === 'back' && historyDepth > 0) {
+        sanitizedActions.push({ type: 'back', pauseMs, note });
+        break;
+      } else if (type === 'pause') {
+        sanitizedActions.push({ type: 'pause', pauseMs, note });
+      }
+    }
+
+    if (sanitizedActions.length === 0) {
+      sanitizedActions.push({
+        type: 'scroll',
+        dy: scrollPercent > 75 ? -240 : 300,
+        pauseMs: 2400,
+        note: 'Reading page sections',
+      });
+    }
+
+    return {
+      personaLabel:
+        typeof raw?.personaLabel === 'string' && raw.personaLabel.trim()
+          ? raw.personaLabel.trim().slice(0, 40)
+          : 'Mobile visitor',
+      thought:
+        typeof raw?.thought === 'string' && raw.thought.trim()
+          ? raw.thought.trim().slice(0, 80)
+          : sanitizedActions[0].note,
+      actions: sanitizedActions,
+    };
+  }
+
+  function assignSeparatePageForPhone(
+    sessionId: string,
+    normUrl: string,
+    normGivenUrl: string,
+    siteLinks: PageLinkOption[],
+    basePlan: AiBrowsePlanResponse
+  ): AiBrowsePlanResponse {
+    const now = Date.now();
+    for (const [sid, claim] of aiClaimedUrls.entries()) {
+      if (now - claim.claimedAt > AI_CLAIM_TTL_MS || !sessions.has(sid)) {
+        aiClaimedUrls.delete(sid);
+      }
+    }
+
+    const mySession = sessions.get(sessionId);
+    const myCreatedAt = mySession?.createdAt ?? now;
+
+    // Count occupied pages across all OTHER open emulated phones
+    const occupiedCounts = new Map<string, number>();
+    let claimedByOtherOnCurrent = 0;
+    let olderUnclaimedOnCurrent = 0;
+
+    for (const other of sessions.values()) {
+      if (other.id === sessionId || other.kind !== 'emulated') continue;
+      const claim = aiClaimedUrls.get(other.id);
+      const otherCurrent = canonicalUrl(other.current_url);
+      const effective = claim ? canonicalUrl(claim.url) : otherCurrent;
+      occupiedCounts.set(effective, (occupiedCounts.get(effective) || 0) + 1);
+
+      if (claim && canonicalUrl(claim.url) === normUrl) {
+        claimedByOtherOnCurrent += 1;
+      } else if (!claim && otherCurrent === normUrl && other.createdAt < myCreatedAt) {
+        olderUnclaimedOnCurrent += 1;
+      }
+    }
+
+    const currentConflict = claimedByOtherOnCurrent + olderUnclaimedOnCurrent;
+    const otherOnGivenUrl = occupiedCounts.get(normGivenUrl) || 0;
+
+    // Build full list of same-site pages (excluding current URL)
+    const candidateMap = new Map<string, PageLinkOption>();
+    if (normGivenUrl !== normUrl) {
+      candidateMap.set(normGivenUrl, { text: 'Main page', href: normGivenUrl });
+    }
+    for (const item of siteLinks) {
+      const href = canonicalUrl(item.href);
+      if (href !== normUrl && !candidateMap.has(href)) {
+        candidateMap.set(href, { text: item.text, href });
+      }
+    }
+    const candidates = Array.from(candidateMap.values());
+
+    // Keep one phone on the main URL if nobody else is covering it
+    if (normUrl !== normGivenUrl && otherOnGivenUrl === 0) {
+      aiClaimedUrls.set(sessionId, { url: normGivenUrl, claimedAt: now });
+      return {
+        personaLabel: basePlan.personaLabel,
+        thought: 'Returning to cover main page',
+        actions: [
+          { type: 'scroll', dy: 220, pauseMs: 1100, note: 'Quick glance here' },
+          { type: 'click_link', targetUrl: normGivenUrl, pauseMs: 900, note: 'Opening main URL' },
+        ],
+      };
+    }
+
+    const recent = new Set(sessionRecentUrls.get(sessionId) || []);
+    const ranked = candidates
+      .map((c) => {
+        const occ = occupiedCounts.get(c.href) || 0;
+        const wasRecent = recent.has(c.href) ? 1 : 0;
+        return { ...c, occ, wasRecent };
+      })
+      .sort((a, b) => a.occ - b.occ || a.wasRecent - b.wasRecent);
+
+    const bestTarget = ranked[0];
+
+    // If another phone already owns or shares this exact page and a less-occupied page exists, move immediately
+    if (
+      currentConflict > 0 &&
+      bestTarget &&
+      bestTarget.occ <= currentConflict &&
+      bestTarget.occ === 0
+    ) {
+      aiClaimedUrls.set(sessionId, { url: bestTarget.href, claimedAt: now });
+      const prevScroll = basePlan.actions.find((a) => a.type === 'scroll');
+      const shortIntro: AiBrowseAction = prevScroll
+        ? { ...prevScroll, pauseMs: Math.min(prevScroll.pauseMs ?? 1200, 1200) }
+        : { type: 'scroll', dy: 260, pauseMs: 1100, note: 'Scanning links' };
+
+      return {
+        personaLabel: basePlan.personaLabel,
+        thought: `Switching to ${bestTarget.text}`,
+        actions: [
+          shortIntro,
+          {
+            type: 'click_link',
+            targetUrl: bestTarget.href,
+            pauseMs: 900,
+            note: `Opening ${bestTarget.text}`.slice(0, 80),
+          },
+        ],
+      };
+    }
+
+    // If this phone owns the current page, claim it and filter any Gemini click_link so it never collides
+    aiClaimedUrls.set(sessionId, { url: normUrl, claimedAt: now });
+
+    const filteredActions: AiBrowseAction[] = [];
+    for (const act of basePlan.actions) {
+      if (act.type === 'click_link') {
+        const unoccupied = ranked.find((c) => c.occ === 0);
+        if (unoccupied) {
+          aiClaimedUrls.set(sessionId, { url: unoccupied.href, claimedAt: now });
+          filteredActions.push({
+            ...act,
+            targetUrl: unoccupied.href,
+            note: `Exploring ${unoccupied.text}`.slice(0, 80),
+          });
+          break;
+        }
+        continue;
+      }
+      filteredActions.push(act);
+    }
+
+    if (filteredActions.length === 0) {
+      filteredActions.push({
+        type: 'scroll',
+        dy: 300,
+        pauseMs: 2200,
+        note: 'Reading page content',
+      });
+    }
+
+    return {
+      personaLabel: basePlan.personaLabel,
+      thought: basePlan.thought,
+      actions: filteredActions,
+    };
+  }
+
+  app.post('/api/ai/browse-step', async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const sessionId =
+      typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim().slice(0, 80) : '';
+    const instruction =
+      typeof req.body?.instruction === 'string' && req.body.instruction.trim()
+        ? req.body.instruction.trim().slice(0, 500)
+        : 'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
+    const deviceName =
+      typeof req.body?.deviceName === 'string' ? req.body.deviceName.trim().slice(0, 80) : 'Mobile Device';
+    const osVersion =
+      typeof req.body?.osVersion === 'string' ? req.body.osVersion.trim().slice(0, 40) : '';
+    const rawUrl = normalizeUrl(typeof req.body?.url === 'string' ? req.body.url : 'https://example.com');
+    if (!isSafeExternalHttpUrl(rawUrl)) {
+      res.status(400).json({ error: 'Only public http:// or https:// URLs are supported.' });
+      return;
+    }
+    const url = canonicalUrl(rawUrl);
+
+    const rawGivenUrl =
+      typeof req.body?.givenUrl === 'string' && req.body.givenUrl.trim()
+        ? normalizeUrl(req.body.givenUrl)
+        : url;
+    const givenUrl = isSafeExternalHttpUrl(rawGivenUrl) ? canonicalUrl(rawGivenUrl) : url;
+
+    let givenHost = '';
+    try {
+      givenHost = new URL(givenUrl).hostname.toLowerCase();
+    } catch {
+      givenHost = '';
+    }
+
+    const title =
+      typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 160) : '';
+    const scrollPercent =
+      typeof req.body?.scrollPercent === 'number' && Number.isFinite(req.body.scrollPercent)
+        ? Math.max(0, Math.min(100, Math.round(req.body.scrollPercent)))
+        : 0;
+    const textSnippet =
+      typeof req.body?.textSnippet === 'string' ? req.body.textSnippet.trim().slice(0, 1200) : '';
+    const historyDepth =
+      typeof req.body?.historyDepth === 'number' && Number.isFinite(req.body.historyDepth)
+        ? Math.max(0, Math.min(50, Math.round(req.body.historyDepth)))
+        : 0;
+
+    const rawLinks = Array.isArray(req.body?.links) ? req.body.links : [];
+    const incomingLinks: PageLinkOption[] = [];
+    for (const item of rawLinks.slice(0, 25)) {
+      if (!item || typeof item.href !== 'string' || typeof item.text !== 'string') continue;
+      const href = canonicalUrl(item.href.trim());
+      const text = item.text.trim().slice(0, 80);
+      if (!text || !isSafeExternalHttpUrl(href)) continue;
+      try {
+        if (givenHost && new URL(href).hostname.toLowerCase() !== givenHost) continue;
+      } catch {
+        continue;
+      }
+      incomingLinks.push({ text, href });
+    }
+    if (incomingLinks.length > 0) {
+      recordSiteLinks(givenUrl, incomingLinks);
+    }
+
+    // Ensure site-wide links are populated even in Direct mode or first hydration tick
+    if (givenHost && (!siteKnownLinks.get(givenHost) || siteKnownLinks.get(givenHost)!.size === 0)) {
+      try {
+        const fetched = await fetchTargetHtml(givenUrl, 'android', 'Pixel 8');
+        recordSiteLinks(
+          fetched.finalUrl,
+          extractInternalLinksFromHtml(fetched.html, fetched.finalUrl)
+        );
+      } catch {
+        // continue gracefully even if server pre-fetch fails
+      }
+    }
+
+    const siteMap = givenHost ? siteKnownLinks.get(givenHost) : undefined;
+    const links: PageLinkOption[] = [];
+    const allowedLinkSet = new Set<string>();
+    if (siteMap) {
+      for (const [href, text] of siteMap.entries()) {
+        if (href === url || allowedLinkSet.has(href)) continue;
+        allowedLinkSet.add(href);
+        links.push({ text, href });
+        if (links.length >= 25) break;
+      }
+    }
+
+    const recentActions: string[] = Array.isArray(req.body?.recentActions)
+      ? (req.body.recentActions as unknown[])
+          .filter((s): s is string => typeof s === 'string')
+          .slice(-5)
+          .map((s) => s.slice(0, 100))
+      : [];
+
+    const cacheKey = `${instruction.toLowerCase()}::${givenUrl}::${url}`;
+    const now = Date.now();
+    const cached = aiFleetCache.get(cacheKey);
+    if (cached && now - cached.createdAt < AI_CACHE_TTL_MS && cached.variations.length > 0) {
+      const idx = cached.nextIndex % cached.variations.length;
+      cached.nextIndex = (idx + 1) % cached.variations.length;
+      const coordinated = sessionId
+        ? assignSeparatePageForPhone(sessionId, url, givenUrl, links, cached.variations[idx])
+        : cached.variations[idx];
+      res.json(coordinated);
+      return;
+    }
+
+    try {
+      let pending = aiInFlight.get(cacheKey);
+      if (!pending) {
+        pending = (async (): Promise<CachedFleetPlan> => {
+          const ai = new GoogleGenAI({
+            apiKey,
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
+            },
+          });
+
+          const prompt = [
+            `User instruction: ${instruction}`,
+            `Sample device: ${deviceName}${osVersion ? ` (${osVersion})` : ''}`,
+            `Target site base URL: ${givenUrl}`,
+            `Current page URL: ${url}`,
+            title ? `Page title: ${title}` : '',
+            `Current scroll position: ${scrollPercent}%`,
+            `Browser history depth: ${historyDepth}`,
+            recentActions.length > 0 ? `Recent actions: ${recentActions.join(' -> ')}` : '',
+            textSnippet
+              ? `Visible page text excerpt:\n${textSnippet}`
+              : 'Visible page text excerpt: (unavailable)',
+            links.length > 0
+              ? `Other same-site pages discovered:\n${links.slice(0, 15).map((l, i) => `${i + 1}. "${l.text}" -> ${l.href}`).join('\n')}`
+              : 'Other same-site pages: none detected',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const systemInstruction =
+            'You coordinate realistic mobile human visitors browsing separate pages across the same website. ' +
+            'Generate 4 distinct visitor variations for this page. Each variation should contain 4 to 6 natural browsing actions: smooth scrolls (dy 180-500 down, occasional -140 to -260 re-reading) and realistic reading pauses (1400-4000 ms). ' +
+            'At most 1 variation may optionally end with click_link to one of Other same-site pages discovered (copy exact href into targetUrl) so visitors occasionally move to fresh pages. Keep notes concise (under 6 words).';
+
+          const response = await scheduleGeminiCall(async () => {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                return await ai.models.generateContent({
+                  model: 'gemini-3.1-flash-lite',
+                  contents: prompt,
+                  config: {
+                    systemInstruction,
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        variations: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              personaLabel: {
+                                type: Type.STRING,
+                                description: 'Short label for this mobile visitor persona.',
+                              },
+                              thought: {
+                                type: Type.STRING,
+                                description: 'Brief 3-6 word summary of what the visitor is doing.',
+                              },
+                              actions: {
+                                type: Type.ARRAY,
+                                items: {
+                                  type: Type.OBJECT,
+                                  properties: {
+                                    type: {
+                                      type: Type.STRING,
+                                      description: 'One of: scroll, pause, click_link, back',
+                                    },
+                                    dy: {
+                                      type: Type.INTEGER,
+                                      description: 'Vertical scroll delta in pixels when type is scroll.',
+                                    },
+                                    pauseMs: {
+                                      type: Type.INTEGER,
+                                      description: 'Pause duration in milliseconds.',
+                                    },
+                                    targetUrl: {
+                                      type: Type.STRING,
+                                      description: 'Exact href from the same-site pages list when type is click_link.',
+                                    },
+                                    note: {
+                                      type: Type.STRING,
+                                      description: 'Short human-readable status note for this step.',
+                                    },
+                                  },
+                                  required: ['type', 'note'],
+                                },
+                              },
+                            },
+                            required: ['personaLabel', 'thought', 'actions'],
+                          },
+                        },
+                      },
+                      required: ['variations'],
+                    },
+                  },
+                });
+              } catch (callErr) {
+                const formattedErr = formatGeminiError(callErr);
+                const isTransient = formattedErr.status === 503 || formattedErr.status === 500;
+                if (!isTransient || attempt === 2) {
+                  throw callErr;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 650 * (attempt + 1)));
+              }
+            }
+            return undefined;
+          });
+
+          const rawText = (response?.text ?? '{}').trim();
+          const parsed = JSON.parse(rawText) as { variations?: Array<Partial<AiBrowsePlanResponse>> };
+          const rawVariations = Array.isArray(parsed.variations) ? parsed.variations : [];
+          let clickLinkBudget = 1;
+          const variations = rawVariations.slice(0, 6).map((v) => {
+            const sanitized = sanitizePlanVariation(
+              v,
+              allowedLinkSet,
+              historyDepth,
+              scrollPercent,
+              clickLinkBudget > 0
+            );
+            if (sanitized.actions.some((a) => a.type === 'click_link')) {
+              clickLinkBudget -= 1;
+            }
+            return sanitized;
+          });
+
+          if (variations.length === 0) {
+            variations.push(
+              sanitizePlanVariation(undefined, allowedLinkSet, historyDepth, scrollPercent, false)
+            );
+          }
+
+          const nowTs = Date.now();
+          for (const [k, v] of aiFleetCache.entries()) {
+            if (nowTs - v.createdAt >= AI_CACHE_TTL_MS) {
+              aiFleetCache.delete(k);
+            }
+          }
+          if (aiFleetCache.size >= 50) {
+            const oldestKey = aiFleetCache.keys().next().value;
+            if (oldestKey) aiFleetCache.delete(oldestKey);
+          }
+
+          const entry: CachedFleetPlan = {
+            createdAt: nowTs,
+            variations,
+            nextIndex: 0,
+          };
+          aiFleetCache.set(cacheKey, entry);
+          return entry;
+        })().finally(() => {
+          if (aiInFlight.get(cacheKey) === pending) {
+            aiInFlight.delete(cacheKey);
+          }
+        });
+
+        aiInFlight.set(cacheKey, pending);
+      }
+
+      const entry = await pending;
+      const idx = entry.nextIndex % entry.variations.length;
+      entry.nextIndex = (idx + 1) % entry.variations.length;
+      const coordinated = sessionId
+        ? assignSeparatePageForPhone(sessionId, url, givenUrl, links, entry.variations[idx])
+        : entry.variations[idx];
+      res.json(coordinated);
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
   });
 
   // 1-second real-time presence ticker: checks active heartbeat timeouts and streams live browse timers

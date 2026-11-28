@@ -1,5 +1,5 @@
-import React from 'react';
-import { Globe, Moon, Sun, SlidersHorizontal } from 'lucide-react';
+import React, { useState } from 'react';
+import { Globe, Moon, Sun, SlidersHorizontal, Sparkles, Square } from 'lucide-react';
 import type { DevicePlatform, RealtimeSnapshot } from '../types.ts';
 import { formatDuration } from '../lib/format.ts';
 
@@ -19,6 +19,10 @@ interface WorkspaceToolbarProps {
   deviceCount: number;
   realtime: RealtimeSnapshot | null;
   sseConnected: boolean;
+  aiActive: boolean;
+  aiInstruction: string;
+  onAiInstructionChange: (value: string) => void;
+  onToggleAiBrowse: () => void;
   onOpenAnalytics: () => void;
   onOpenBridge: () => void;
 }
@@ -36,12 +40,23 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   deviceCount,
   realtime,
   sseConnected,
+  aiActive,
+  aiInstruction,
+  onAiInstructionChange,
+  onToggleAiBrowse,
   onOpenAnalytics,
   onOpenBridge,
 }) => {
+  const [aiBarOpen, setAiBarOpen] = useState(false);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onOpenAll();
+  };
+
+  const handleAiSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onToggleAiBrowse();
   };
 
   const openedLinks = realtime?.byUrl.length ?? 0;
@@ -81,8 +96,24 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
             </button>
           </form>
 
-          {/* Filters, Scale & Theme */}
-          <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-3 flex-wrap">
+          {/* Filters, AI Browse, Scale & Theme */}
+          <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setAiBarOpen((open) => !open)}
+              aria-expanded={aiBarOpen || aiActive}
+              className={`min-h-[44px] sm:min-h-[40px] px-3.5 py-2 inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                aiActive
+                  ? 'bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700'
+                  : aiBarOpen
+                    ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
+                    : 'bg-neutral-50 dark:bg-[#0b0e14] border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{aiActive ? 'AI Browsing' : 'AI Browse'}</span>
+            </button>
+
             <div
               role="group"
               aria-label="Filter by platform"
@@ -148,6 +179,51 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Collapsible AI Human Browsing instruction bar */}
+        {(aiBarOpen || aiActive) && (
+          <form
+            onSubmit={handleAiSubmit}
+            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1"
+          >
+            <div className="relative flex-1 min-w-0">
+              <Sparkles
+                className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={aiInstruction}
+                onChange={(e) => onAiInstructionChange(e.target.value)}
+                disabled={aiActive}
+                placeholder="Browse naturally across separate pages on this site, reading and scrolling independently"
+                aria-label="AI human browsing instruction"
+                className="w-full min-h-[44px] sm:min-h-[38px] pl-9 pr-3 text-xs sm:text-sm bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 disabled:opacity-65 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={!aiActive && deviceCount === 0}
+              className={`min-h-[44px] sm:min-h-[38px] px-4 py-2 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                aiActive
+                  ? 'bg-red-600 hover:bg-red-700 text-white'
+                  : 'bg-blue-600 hover:bg-blue-700 text-white'
+              }`}
+            >
+              {aiActive ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>Stop AI</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start AI ({deviceCount})</span>
+                </>
+              )}
+            </button>
+          </form>
+        )}
 
         {/* Live opened links / active browsers / real-time duration readout */}
         <div className="flex items-center justify-between gap-4 text-xs text-neutral-500 dark:text-neutral-400 flex-wrap">

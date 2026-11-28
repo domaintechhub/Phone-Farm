@@ -52,6 +52,11 @@ export default function App() {
   const [realtime, setRealtime] = useState<RealtimeSnapshot | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
 
+  const [aiActive, setAiActive] = useState(false);
+  const [aiInstruction, setAiInstruction] = useState(
+    'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.'
+  );
+
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof document === 'undefined') return false;
@@ -238,16 +243,19 @@ export default function App() {
     }
   };
 
-  const handleNavigateDevice = async (id: string, rawUrl: string) => {
-    const url = normalizeUrlInput(rawUrl);
-    if (!url) return;
-    try {
-      const res = await api.navigate(id, url);
-      setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Navigation failed');
-    }
-  };
+  const handleNavigateDevice = useCallback(
+    async (id: string, rawUrl: string) => {
+      const url = normalizeUrlInput(rawUrl);
+      if (!url) return;
+      try {
+        const res = await api.navigate(id, url);
+        setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Navigation failed');
+      }
+    },
+    [pushToast]
+  );
 
   const handleChangeLoadMode = async (id: string, mode: LoadMode) => {
     try {
@@ -282,19 +290,22 @@ export default function App() {
     }
   };
 
-  const handleDeviceInput = async (
-    id: string,
-    payload: { type: 'tap' | 'scroll' | 'back'; x?: number; y?: number; dx?: number; dy?: number }
-  ) => {
-    try {
-      const res = await api.sendInput(id, payload);
-      if (payload.type === 'back') {
-        setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+  const handleDeviceInput = useCallback(
+    async (
+      id: string,
+      payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
+    ) => {
+      try {
+        const res = await api.sendInput(id, payload);
+        if (payload.type === 'back') {
+          setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+        }
+      } catch {
+        // ignore input forwarding error
       }
-    } catch {
-      // ignore input forwarding error
-    }
-  };
+    },
+    []
+  );
 
   const handleScrapeAll = async (spec: ScrapeSpec) => {
     setIsScraping(true);
@@ -308,6 +319,41 @@ export default function App() {
       setIsScraping(false);
     }
   };
+
+  const handleToggleAiBrowse = () => {
+    if (aiActive) {
+      setAiActive(false);
+      pushToast('info', 'Stopped AI human browsing');
+      return;
+    }
+    if (devices.length === 0) {
+      pushToast('error', 'Launch at least one phone first');
+      return;
+    }
+    setAiActive(true);
+    pushToast(
+      'success',
+      `AI human browsing started across ${devices.length} ${devices.length === 1 ? 'phone' : 'phones'}`
+    );
+  };
+
+  const handleAiError = useCallback(
+    (message: string) => {
+      setAiActive((currentlyActive) => {
+        if (currentlyActive) {
+          pushToast('error', message);
+        }
+        return false;
+      });
+    },
+    [pushToast]
+  );
+
+  useEffect(() => {
+    if (devices.length === 0 && aiActive) {
+      setAiActive(false);
+    }
+  }, [devices.length, aiActive]);
 
   const presenceByUrl = useMemo(() => {
     const map = new Map<string, NonNullable<RealtimeSnapshot['byUrl']>[number]>();
@@ -361,6 +407,10 @@ export default function App() {
           deviceCount={devices.length}
           realtime={realtime}
           sseConnected={sseConnected}
+          aiActive={aiActive}
+          aiInstruction={aiInstruction}
+          onAiInstructionChange={setAiInstruction}
+          onToggleAiBrowse={handleToggleAiBrowse}
           onOpenAnalytics={() => setActiveSection('analytics')}
           onOpenBridge={() => setActiveSection('setup')}
         />
@@ -423,6 +473,9 @@ export default function App() {
                   isFocused={focusedDeviceId === device.id}
                   linkPresence={presenceByUrl.get(device.current_url)}
                   liveSession={liveSessionById.get(device.id)}
+                  aiActive={aiActive}
+                  aiInstruction={aiInstruction}
+                  onAiError={handleAiError}
                   onToggleFocus={(id) =>
                     setFocusedDeviceId((cur) => (cur === id ? null : id))
                   }

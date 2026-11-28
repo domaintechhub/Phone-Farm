@@ -1,4 +1,6 @@
 import type {
+  AiBrowsePlanResponse,
+  AiBrowseStepRequest,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
@@ -92,7 +94,7 @@ export const api = {
     ),
   sendInput: (
     id: string,
-    payload: { type: 'tap' | 'scroll' | 'back'; x?: number; y?: number; dx?: number; dy?: number }
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
   ) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/input`,
@@ -100,6 +102,11 @@ export const api = {
     ),
   heartbeat: (id: string, payload: HeartbeatPayload) =>
     request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/heartbeat`, {
+      method: 'POST',
+      json: payload,
+    }),
+  aiBrowseStep: (payload: AiBrowseStepRequest) =>
+    request<AiBrowsePlanResponse>('/ai/browse-step', {
       method: 'POST',
       json: payload,
     }),

@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   RotateCw,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -15,6 +16,7 @@ import type {
   DeviceSession,
   LinkPresenceSummary,
   LoadMode,
+  PageContextSnapshot,
 } from '../types.ts';
 import { api } from '../lib/api.ts';
 import { formatDuration } from '../lib/format.ts';
@@ -26,12 +28,15 @@ interface PhoneCardProps {
   isFocused: boolean;
   linkPresence?: LinkPresenceSummary;
   liveSession?: ActiveBrowserSummary;
+  aiActive: boolean;
+  aiInstruction: string;
+  onAiError: (message: string) => void;
   onToggleFocus: (id: string) => void;
   onNavigate: (id: string, url: string) => Promise<void>;
   onChangeLoadMode: (id: string, mode: LoadMode) => Promise<void>;
   onInput: (
     id: string,
-    payload: { type: 'tap' | 'scroll' | 'back'; x?: number; y?: number; dx?: number; dy?: number }
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
   ) => Promise<void>;
   onHeartbeat: (
     id: string,
@@ -47,12 +52,28 @@ interface PhoneCardProps {
   onRemove: (id: string) => void;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function urlsEqual(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return a.trim() === b.trim();
+  }
+}
+
 export const PhoneCard: React.FC<PhoneCardProps> = ({
   device,
   scaleMode,
   isFocused,
   linkPresence,
   liveSession,
+  aiActive,
+  aiInstruction,
+  onAiError,
   onToggleFocus,
   onNavigate,
   onChangeLoadMode,
@@ -65,13 +86,21 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
   const [refreshNonce, setRefreshNonce] = useState(1);
   const [isLoading, setIsLoading] = useState(true);
   const [containerWidth, setContainerWidth] = useState<number>(280);
+  const [aiStatusText, setAiStatusText] = useState<string | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
+  const latestContextRef = useRef<PageContextSnapshot | null>(null);
+  const recentAiActionsRef = useRef<string[]>([]);
+  const givenUrlRef = useRef<string>(device.current_url);
+  const prevUrlRef = useRef<string>(device.current_url);
+  const aiNavTargetRef = useRef<string | null>(null);
+  const wasAiActiveRef = useRef<boolean>(false);
   const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
     setUrlInput(device.current_url);
     setIsLoading(true);
+    latestContextRef.current = null;
   }, [device.current_url, loadMode]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
@@ -95,6 +124,30 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     ro.observe(el);
     return () => ro.disconnect();
   }, [desiredMaxWidth]);
+
+  // Capture live DOM context updates from this phone's proxied iframe
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      const data = ev.data as {
+        source?: string;
+        sessionId?: string;
+        type?: string;
+        payload?: PageContextSnapshot;
+      } | null;
+      if (
+        !data ||
+        data.source !== 'phonefarm-frame' ||
+        data.sessionId !== device.id ||
+        data.type !== 'context' ||
+        !data.payload
+      ) {
+        return;
+      }
+      latestContextRef.current = data.payload;
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [device.id]);
 
   // In Direct mode (cross-origin iframe) or for real devices, track live open viewport visibility heartbeats
   useEffect(() => {
@@ -123,6 +176,192 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [device.id, device.kind, loadMode, isLoading, onHeartbeat]);
+
+  const callbacksRef = useRef({ onNavigate, onInput, onAiError, onHeartbeat });
+  callbacksRef.current = { onNavigate, onInput, onAiError, onHeartbeat };
+
+  const deviceMetaRef = useRef({
+    name: device.name,
+    platform: device.platform,
+    model: device.model,
+    osVersion: device.osVersion,
+    pageTitle: device.pageTitle,
+    historyIndex: device.historyIndex,
+    scrollPercent: liveSession?.scrollPercent ?? 0,
+    aiInstruction,
+  });
+  deviceMetaRef.current = {
+    name: device.name,
+    platform: device.platform,
+    model: device.model,
+    osVersion: device.osVersion,
+    pageTitle: device.pageTitle,
+    historyIndex: device.historyIndex,
+    scrollPercent: liveSession?.scrollPercent ?? 0,
+    aiInstruction,
+  };
+
+  // Keep the AI anchored to the originally given URL while allowing brief link peeks
+  useEffect(() => {
+    const urlChanged = !urlsEqual(prevUrlRef.current, device.current_url);
+    prevUrlRef.current = device.current_url;
+
+    if (!aiActive) {
+      wasAiActiveRef.current = false;
+      aiNavTargetRef.current = null;
+      givenUrlRef.current = device.current_url;
+      return;
+    }
+
+    if (!wasAiActiveRef.current) {
+      wasAiActiveRef.current = true;
+      aiNavTargetRef.current = null;
+      givenUrlRef.current = device.current_url;
+      return;
+    }
+
+    if (urlChanged) {
+      const expected = aiNavTargetRef.current;
+      if (expected === '__BACK__' || (expected && urlsEqual(device.current_url, expected))) {
+        aiNavTargetRef.current = null;
+      } else {
+        aiNavTargetRef.current = null;
+        givenUrlRef.current = device.current_url;
+      }
+    }
+  }, [aiActive, device.current_url]);
+
+  // AI Human Browsing loop powered by Gemini on the server
+  useEffect(() => {
+    if (!aiActive) {
+      setAiStatusText(null);
+      return;
+    }
+    if (isLoading || device.kind !== 'emulated') {
+      setAiStatusText(isLoading ? 'Waiting for page load…' : null);
+      return;
+    }
+
+    let cancelled = false;
+
+    const run = async () => {
+      setAiStatusText('Starting AI visitor…');
+      // Stagger startup slightly across phones so concurrent visitors spread out cleanly
+      await sleep(200 + Math.floor(Math.random() * 1100));
+      if (cancelled) return;
+
+      while (!cancelled) {
+        if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+          iframeRef.current.contentWindow.postMessage(
+            { target: 'phonefarm-frame', type: 'request_context' },
+            '*'
+          );
+          await sleep(250);
+          if (cancelled) return;
+        }
+
+        const givenUrl = givenUrlRef.current || device.current_url;
+
+        setAiStatusText('Planning next move…');
+        const ctx = latestContextRef.current;
+        const meta = deviceMetaRef.current;
+
+        try {
+          const plan = await api.aiBrowseStep({
+            sessionId: device.id,
+            instruction:
+              meta.aiInstruction.trim() ||
+              'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
+            deviceName: meta.name,
+            platform: meta.platform,
+            model: meta.model,
+            osVersion: meta.osVersion,
+            url: device.current_url,
+            givenUrl,
+            title: ctx?.title || meta.pageTitle || '',
+            scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
+            textSnippet: ctx?.textSnippet || '',
+            links: ctx?.links || [],
+            historyDepth: meta.historyIndex,
+            recentActions: recentAiActionsRef.current.slice(-5),
+          });
+
+          if (cancelled) return;
+          setAiStatusText(`${plan.personaLabel}: ${plan.thought}`);
+
+          let navigated = false;
+          for (const action of plan.actions) {
+            if (cancelled) return;
+            recentAiActionsRef.current = [
+              ...recentAiActionsRef.current.slice(-4),
+              `${action.type}: ${action.note}`,
+            ];
+            setAiStatusText(`${plan.personaLabel}: ${action.note}`);
+            callbacksRef.current.onHeartbeat(device.id, {
+              visible: true,
+              scrollPercent: latestContextRef.current?.scrollPercent,
+              title: latestContextRef.current?.title,
+            });
+
+            if (action.type === 'scroll') {
+              const dy = action.dy ?? 300;
+              if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage(
+                  { target: 'phonefarm-frame', type: 'ai_scroll', dx: 0, dy },
+                  '*'
+                );
+              }
+              void callbacksRef.current.onInput(device.id, { type: 'scroll', dx: 0, dy });
+              await sleep(action.pauseMs ?? 1800);
+            } else if (action.type === 'pause') {
+              await sleep(action.pauseMs ?? 2200);
+            } else if (action.type === 'click_link' && action.targetUrl) {
+              aiNavTargetRef.current = action.targetUrl;
+              if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage(
+                  { target: 'phonefarm-frame', type: 'ai_click_url', url: action.targetUrl },
+                  '*'
+                );
+              } else {
+                await callbacksRef.current.onNavigate(device.id, action.targetUrl);
+              }
+              navigated = true;
+              await sleep(1200);
+              break;
+            } else if (action.type === 'back') {
+              if (deviceMetaRef.current.historyIndex > 0) {
+                aiNavTargetRef.current = '__BACK__';
+                await callbacksRef.current.onInput(device.id, { type: 'back' });
+              } else {
+                aiNavTargetRef.current = givenUrl;
+                await callbacksRef.current.onNavigate(device.id, givenUrl);
+              }
+              navigated = true;
+              await sleep(900);
+              break;
+            }
+          }
+
+          if (navigated) {
+            return;
+          }
+        } catch (err) {
+          if (!cancelled) {
+            callbacksRef.current.onAiError(
+              err instanceof Error ? err.message : 'AI browsing failed.'
+            );
+          }
+          return;
+        }
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [aiActive, device.id, device.current_url, device.kind, loadMode, isLoading]);
 
   const scaleFactor = containerWidth / cssWidth;
 
@@ -272,6 +511,14 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live AI human activity line */}
+      {aiActive && aiStatusText && (
+        <div className="flex items-center gap-1.5 text-[11px] font-mono text-blue-700 dark:text-blue-300 truncate">
+          <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+          <span className="truncate">{aiStatusText}</span>
+        </div>
+      )}
 
       {/* Per-device URL bar */}
       <form onSubmit={handleGo} className="flex items-center gap-1.5">

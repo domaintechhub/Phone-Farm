@@ -128,6 +128,50 @@ export interface HeartbeatPayload {
   title?: string;
 }
 
+export interface PageLinkOption {
+  text: string;
+  href: string;
+}
+
+export interface PageContextSnapshot {
+  url: string;
+  title: string;
+  scrollPercent: number;
+  textSnippet: string;
+  links: PageLinkOption[];
+}
+
+export interface AiBrowseAction {
+  type: 'scroll' | 'pause' | 'click_link' | 'back';
+  dy?: number;
+  pauseMs?: number;
+  targetUrl?: string;
+  note: string;
+}
+
+export interface AiBrowseStepRequest {
+  sessionId: string;
+  instruction: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  model: string;
+  osVersion?: string;
+  url: string;
+  givenUrl?: string;
+  title?: string;
+  scrollPercent?: number;
+  textSnippet?: string;
+  links?: PageLinkOption[];
+  historyDepth?: number;
+  recentActions?: string[];
+}
+
+export interface AiBrowsePlanResponse {
+  personaLabel: string;
+  thought: string;
+  actions: AiBrowseAction[];
+}
+
 export interface ToastMessage {
   id: string;
   type: 'info' | 'success' | 'error';
