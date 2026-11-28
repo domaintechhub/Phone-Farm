@@ -1,13 +1,12 @@
 import type {
-  AnalyticsConfigSummary,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatPayload,
   LoadMode,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
-  ThirdPartyProviderStatus,
 } from '../types.ts';
 
 const CUSTOM_BASE_KEY = 'phonefarm_api_base';
@@ -99,29 +98,14 @@ export const api = {
       `/sessions/${encodeURIComponent(id)}/input`,
       { method: 'POST', json: payload }
     ),
+  heartbeat: (id: string, payload: HeartbeatPayload) =>
+    request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/heartbeat`, {
+      method: 'POST',
+      json: payload,
+    }),
   scrapeAll: (spec: ScrapeSpec) =>
     request<{ results: ScrapeDeviceResult[] }>('/scrape-all', { method: 'POST', json: spec }),
   getRealtimeSnapshot: () => request<RealtimeSnapshot>('/realtime/snapshot'),
-  getAnalyticsConfig: () => request<AnalyticsConfigSummary>('/analytics/config'),
-  saveAnalyticsConfig: (payload: {
-    ga4?: {
-      measurementId?: string;
-      apiSecret?: string;
-      propertyId?: string;
-      accessToken?: string;
-    };
-    plausible?: { siteId?: string; apiKey?: string };
-    umami?: { baseUrl?: string; websiteId?: string; apiToken?: string };
-  }) =>
-    request<{ config: AnalyticsConfigSummary; providers: ThirdPartyProviderStatus[] }>(
-      '/analytics/config',
-      { method: 'POST', json: payload }
-    ),
-  refreshAnalytics: () =>
-    request<{ providers: ThirdPartyProviderStatus[]; snapshot: RealtimeSnapshot }>(
-      '/analytics/refresh',
-      { method: 'POST' }
-    ),
   proxyUrl: (sessionId: string, targetUrl: string, nonce?: number) => {
     const params = new URLSearchParams({
       sessionId,

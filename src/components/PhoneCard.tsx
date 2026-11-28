@@ -4,13 +4,20 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Maximize2,
   Minimize2,
   RotateCw,
   X,
 } from 'lucide-react';
-import type { DeviceSession, LinkPresenceSummary, LoadMode } from '../types.ts';
+import type {
+  ActiveBrowserSummary,
+  DeviceSession,
+  LinkPresenceSummary,
+  LoadMode,
+} from '../types.ts';
 import { api } from '../lib/api.ts';
+import { formatDuration } from '../lib/format.ts';
 import type { ScaleMode } from './WorkspaceToolbar.tsx';
 
 interface PhoneCardProps {
@@ -18,6 +25,7 @@ interface PhoneCardProps {
   scaleMode: ScaleMode;
   isFocused: boolean;
   linkPresence?: LinkPresenceSummary;
+  liveSession?: ActiveBrowserSummary;
   onToggleFocus: (id: string) => void;
   onNavigate: (id: string, url: string) => Promise<void>;
   onChangeLoadMode: (id: string, mode: LoadMode) => Promise<void>;
@@ -25,6 +33,16 @@ interface PhoneCardProps {
     id: string,
     payload: { type: 'tap' | 'scroll' | 'back'; x?: number; y?: number; dx?: number; dy?: number }
   ) => Promise<void>;
+  onHeartbeat: (
+    id: string,
+    payload: {
+      visible: boolean;
+      pageLoaded?: boolean;
+      scrollPercent?: number;
+      interactionsDelta?: number;
+      title?: string;
+    }
+  ) => void;
   onScreenshot: (device: DeviceSession) => void;
   onRemove: (id: string) => void;
 }
@@ -34,10 +52,12 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
   scaleMode,
   isFocused,
   linkPresence,
+  liveSession,
   onToggleFocus,
   onNavigate,
   onChangeLoadMode,
   onInput,
+  onHeartbeat,
   onScreenshot,
   onRemove,
 }) => {
@@ -47,11 +67,12 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
+  const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
     setUrlInput(device.current_url);
     setIsLoading(true);
-  }, [device.current_url]);
+  }, [device.current_url, loadMode]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
   const cssHeight = Math.round(device.screen.height / device.screen.scale);
@@ -75,8 +96,35 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     return () => ro.disconnect();
   }, [desiredMaxWidth]);
 
+  // In Direct mode (cross-origin iframe) or for real devices, track live open viewport visibility heartbeats
+  useEffect(() => {
+    if (device.kind === 'emulated' && loadMode !== 'direct') return;
+    if (isLoading && device.kind === 'emulated') return;
+
+    const ping = (pageLoaded = false) => {
+      onHeartbeat(device.id, {
+        visible: document.visibilityState === 'visible',
+        pageLoaded,
+      });
+    };
+
+    ping(true);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        ping(false);
+      }
+    }, 2000);
+
+    const onVisibility = () => ping(false);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [device.id, device.kind, loadMode, isLoading, onHeartbeat]);
+
   const scaleFactor = containerWidth / cssWidth;
-  const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   const handleGo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,6 +143,14 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     setRefreshNonce((n) => n + 1);
   };
 
+  const handleFrameLoad = () => {
+    setIsLoading(false);
+    onHeartbeat(device.id, {
+      visible: document.visibilityState === 'visible',
+      pageLoaded: true,
+    });
+  };
+
   const handleScroll = (dy: number) => {
     if (iframeRef.current?.contentWindow) {
       iframeRef.current.contentWindow.postMessage(
@@ -111,6 +167,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 
   const toggleLoadMode = () => {
     const next: LoadMode = loadMode === 'proxy' ? 'direct' : 'proxy';
+    setIsLoading(true);
     void onChangeLoadMode(device.id, next);
   };
 
@@ -122,6 +179,10 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
   const trackers = linkPresence?.detectedTrackers?.length
     ? linkPresence.detectedTrackers
     : device.detectedTrackers || [];
+
+  const liveStatus = liveSession?.status ?? device.browserStatus ?? 'loading';
+  const liveDurationMs = liveSession?.activeBrowseMs ?? device.activeBrowseMs ?? 0;
+  const scrollPct = liveSession?.scrollPercent ?? device.scrollPercent ?? 0;
 
   return (
     <article
@@ -136,17 +197,33 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
             {device.name}
           </h2>
           <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums font-mono flex-wrap">
+            <span className="inline-flex items-center gap-1.5 text-neutral-700 dark:text-neutral-300">
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  liveStatus === 'browsing'
+                    ? 'bg-emerald-500 animate-pulse'
+                    : liveStatus === 'loading'
+                      ? 'bg-amber-400'
+                      : 'bg-neutral-400'
+                }`}
+              />
+              {liveStatus === 'browsing'
+                ? `Browsing ${formatDuration(liveDurationMs)}`
+                : liveStatus === 'loading'
+                  ? 'Loading'
+                  : `Idle ${formatDuration(liveDurationMs)}`}
+            </span>
+            <span aria-hidden="true">·</span>
             <span>{device.platform === 'ios' ? 'iOS' : 'Android'}</span>
             <span aria-hidden="true">·</span>
             <span>
               {cssWidth}×{cssHeight}
             </span>
-            {linkPresence && linkPresence.totalHits > 0 && (
+            {scrollPct > 0 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>
-                  {linkPresence.totalHits} {linkPresence.totalHits === 1 ? 'open' : 'opens'}
-                </span>
+                <span>{scrollPct}% scroll</span>
               </>
             )}
           </div>
@@ -158,13 +235,23 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
             onClick={toggleLoadMode}
             title={
               loadMode === 'proxy'
-                ? 'Proxy mode (inspects trackers & bypasses frame blocks). Click for Direct mode.'
-                : 'Direct mode (runs page scripts under target origin). Click for Proxy mode.'
+                ? 'Proxy mode (isolated browser storage & frame bridge). Click for Direct mode.'
+                : 'Direct mode (native cross-origin iframe). Click for Proxy mode.'
             }
             className="min-h-[36px] px-2 text-[11px] font-mono rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
           >
             {loadMode === 'proxy' ? 'Proxy' : 'Direct'}
           </button>
+          <a
+            href={/^https?:\/\//i.test(device.current_url) ? device.current_url : '#'}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Open ${device.current_url} in new tab`}
+            title="Open in new tab"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+          >
+            <ExternalLink className="w-4 h-4" />
+          </a>
           <button
             type="button"
             onClick={() => onToggleFocus(device.id)}
@@ -266,7 +353,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                   ref={iframeRef}
                   src={frameSrc}
                   title={`${device.name} viewport`}
-                  onLoad={() => setIsLoading(false)}
+                  onLoad={handleFrameLoad}
                   className="w-full h-full border-0 bg-white pt-6"
                   sandbox="allow-scripts allow-forms allow-same-origin"
                 />
@@ -287,10 +374,10 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
         </div>
       </div>
 
-      {/* Detected third-party analytics trackers on this link */}
+      {/* Detected page scripts */}
       {trackers.length > 0 && (
         <p className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400 truncate">
-          Trackers:{' '}
+          Detected:{' '}
           {trackers.map((t) => (t.id ? `${t.provider} (${t.id})` : t.provider)).join(' · ')}
         </p>
       )}

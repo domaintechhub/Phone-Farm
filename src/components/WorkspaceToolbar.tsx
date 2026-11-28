@@ -1,6 +1,7 @@
 import React from 'react';
 import { Globe, Moon, Sun, SlidersHorizontal } from 'lucide-react';
 import type { DevicePlatform, RealtimeSnapshot } from '../types.ts';
+import { formatDuration } from '../lib/format.ts';
 
 export type PlatformFilter = 'all' | DevicePlatform;
 export type ScaleMode = 'compact' | 'actual';
@@ -43,9 +44,10 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
     onOpenAll();
   };
 
-  const activeProviders = (realtime?.providers || []).filter(
-    (p) => p.configured && p.activeUsers !== null
-  );
+  const openedLinks = realtime?.byUrl.length ?? 0;
+  const activeBrowsers = realtime?.activeBrowsers ?? 0;
+  const totalBrowseMs = realtime?.totalBrowseMs ?? 0;
+  const totalOpens = realtime?.totalOpens ?? 0;
 
   return (
     <section
@@ -147,31 +149,41 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
           </div>
         </div>
 
-        {/* Factual counts row */}
+        {/* Live opened links / active browsers / real-time duration readout */}
         <div className="flex items-center justify-between gap-4 text-xs text-neutral-500 dark:text-neutral-400 flex-wrap">
-          <div className="tabular-nums font-mono">
-            {deviceCount} {deviceCount === 1 ? 'viewport' : 'viewports'}
-            {realtime && realtime.byUrl.length > 0
-              ? ` · ${realtime.byUrl.length} ${realtime.byUrl.length === 1 ? 'link' : 'links'} opened`
-              : ''}
-          </div>
-
           <button
             type="button"
             onClick={onOpenAnalytics}
             className="flex items-center gap-2 tabular-nums font-mono hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             {sseConnected && (
-              <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  activeBrowsers > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-emerald-500'
+                }`}
+              />
             )}
-            {activeProviders.length > 0 ? (
-              <span>
-                {activeProviders.map((p) => `${p.label}: ${p.activeUsers} active`).join(' · ')}
-              </span>
-            ) : (
-              <span>Connect third-party analytics →</span>
+            <span>
+              Opened links / viewports: {openedLinks} / {deviceCount}
+            </span>
+            {deviceCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-neutral-700 dark:text-neutral-300">
+                  {activeBrowsers} {activeBrowsers === 1 ? 'browser' : 'browsers'} active
+                </span>
+              </>
             )}
           </button>
+
+          <div className="flex items-center gap-2 tabular-nums font-mono">
+            <span>Live browse {formatDuration(totalBrowseMs)}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {totalOpens} {totalOpens === 1 ? 'open' : 'opens'}
+            </span>
+          </div>
         </div>
       </div>
     </section>

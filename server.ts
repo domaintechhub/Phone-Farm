@@ -5,8 +5,9 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import type {
-  AnalyticsConfigSummary,
+  ActiveBrowserSummary,
   AnalyticsHitEvent,
+  BrowserStatus,
   DetectedTracker,
   DeviceModel,
   DevicePlatform,
@@ -16,7 +17,6 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
-  ThirdPartyProviderStatus,
 } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -83,61 +83,16 @@ const DEVICE_MODELS: DeviceModel[] = [
   },
 ];
 
+const BROWSER_TIMEOUT_MS = 6500;
+
 // Strictly real, unseeded server state
 const sessions = new Map<string, DeviceSession>();
-const linkHits = new Map<string, { totalHits: number; lastActiveAt: number; trackers: DetectedTracker[] }>();
+const linkHits = new Map<
+  string,
+  { totalHits: number; totalBrowseMs: number; lastActiveAt: number; trackers: DetectedTracker[] }
+>();
 const recentHits: AnalyticsHitEvent[] = [];
 const sseClients = new Map<string, express.Response>();
-
-// Server-side-only third-party analytics credentials (never returned in plaintext)
-const analyticsConfig = {
-  ga4: {
-    measurementId: (process.env.GA4_MEASUREMENT_ID || '').trim(),
-    apiSecret: (process.env.GA4_API_SECRET || '').trim(),
-    propertyId: (process.env.GA4_PROPERTY_ID || '').trim(),
-    accessToken: (process.env.GA4_ACCESS_TOKEN || '').trim(),
-  },
-  plausible: {
-    siteId: (process.env.PLAUSIBLE_SITE_ID || '').trim(),
-    apiKey: (process.env.PLAUSIBLE_API_KEY || '').trim(),
-  },
-  umami: {
-    baseUrl: '',
-    websiteId: '',
-    apiToken: '',
-  },
-};
-
-let cachedProviderStatuses: ThirdPartyProviderStatus[] = [
-  {
-    provider: 'ga4',
-    label: 'Google Analytics 4',
-    configured: Boolean(analyticsConfig.ga4.propertyId && analyticsConfig.ga4.accessToken),
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: null,
-  },
-  {
-    provider: 'plausible',
-    label: 'Plausible Analytics',
-    configured: Boolean(analyticsConfig.plausible.siteId && analyticsConfig.plausible.apiKey),
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: null,
-  },
-  {
-    provider: 'umami',
-    label: 'Umami Analytics',
-    configured: Boolean(
-      analyticsConfig.umami.baseUrl &&
-        analyticsConfig.umami.websiteId &&
-        analyticsConfig.umami.apiToken
-    ),
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: null,
-  },
-];
 
 let nextId = 1;
 
@@ -152,20 +107,31 @@ function normalizeUrl(raw?: string): string {
   return `https://${trimmed}`;
 }
 
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function isSafeExternalHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (
       host === 'localhost' ||
-      host === '127.0.0.1' ||
       host === '0.0.0.0' ||
       host === '::1' ||
       host.endsWith('.local') ||
+      host.startsWith('127.') ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
       host.startsWith('169.254.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
     ) {
       return false;
@@ -233,7 +199,23 @@ function detectThirdPartyTrackers(html: string): DetectedTracker[] {
   return found;
 }
 
+function getEffectiveStatusAndPendingMs(
+  session: DeviceSession,
+  now: number
+): { status: BrowserStatus; pendingMs: number } {
+  if (session.browserStatus === 'browsing') {
+    if (session.lastHeartbeatAt > 0 && now - session.lastHeartbeatAt <= BROWSER_TIMEOUT_MS) {
+      const pendingMs = Math.min(Math.max(0, now - session.lastHeartbeatAt), 2500);
+      return { status: 'browsing', pendingMs };
+    }
+    session.browserStatus = 'idle';
+    return { status: 'idle', pendingMs: 0 };
+  }
+  return { status: session.browserStatus, pendingMs: 0 };
+}
+
 function buildRealtimeSnapshot(): RealtimeSnapshot {
+  const now = Date.now();
   const urlMap = new Map<string, LinkPresenceSummary>();
   const ensureUrl = (url: string): LinkPresenceSummary => {
     let item = urlMap.get(url);
@@ -242,36 +224,89 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       item = {
         url,
         activeDevices: 0,
+        activeBrowsers: 0,
         totalHits: hitMeta?.totalHits || 0,
+        totalBrowseMs: hitMeta?.totalBrowseMs || 0,
         detectedTrackers: hitMeta?.trackers || [],
-        lastActiveAt: hitMeta?.lastActiveAt || Date.now(),
+        lastActiveAt: hitMeta?.lastActiveAt || now,
       };
       urlMap.set(url, item);
     }
     return item;
   };
 
+  let activeBrowsers = 0;
+  let totalPendingBrowseMs = 0;
+  const activeSessions: ActiveBrowserSummary[] = [];
+
   for (const session of sessions.values()) {
+    const { status, pendingMs } = getEffectiveStatusAndPendingMs(session, now);
+    if (status === 'browsing') {
+      activeBrowsers += 1;
+    }
+    totalPendingBrowseMs += pendingMs;
+
     const entry = ensureUrl(session.current_url);
     entry.activeDevices += 1;
+    if (status === 'browsing') {
+      entry.activeBrowsers += 1;
+      entry.totalBrowseMs += pendingMs;
+    }
     if (session.detectedTrackers && session.detectedTrackers.length > 0) {
       entry.detectedTrackers = session.detectedTrackers;
     }
-    if (session.lastLoadedAt && session.lastLoadedAt > entry.lastActiveAt) {
-      entry.lastActiveAt = session.lastLoadedAt;
+    const latestTouch = Math.max(session.lastHeartbeatAt || 0, session.lastLoadedAt || 0);
+    if (latestTouch > entry.lastActiveAt) {
+      entry.lastActiveAt = latestTouch;
     }
+
+    activeSessions.push({
+      id: session.id,
+      name: session.name,
+      platform: session.platform,
+      model: session.model,
+      url: session.current_url,
+      pageTitle: session.pageTitle,
+      loadMode: session.loadMode === 'direct' ? 'direct' : 'proxy',
+      status,
+      activeBrowseMs: session.activeBrowseMs + pendingMs,
+      pageStartedAt: session.pageStartedAt,
+      lastHeartbeatAt: session.lastHeartbeatAt,
+      scrollPercent: session.scrollPercent,
+      interactions: session.interactions,
+    });
   }
 
+  activeSessions.sort((a, b) => {
+    if (a.status === 'browsing' && b.status !== 'browsing') return -1;
+    if (a.status !== 'browsing' && b.status === 'browsing') return 1;
+    return b.activeBrowseMs - a.activeBrowseMs || a.pageStartedAt - b.pageStartedAt;
+  });
+
   const byUrl = Array.from(urlMap.values()).sort(
-    (a, b) => b.activeDevices - a.activeDevices || b.lastActiveAt - a.lastActiveAt
+    (a, b) =>
+      b.activeBrowsers - a.activeBrowsers ||
+      b.activeDevices - a.activeDevices ||
+      b.lastActiveAt - a.lastActiveAt
   );
 
+  let totalOpens = 0;
+  let totalBrowseMs = totalPendingBrowseMs;
+  for (const item of linkHits.values()) {
+    totalOpens += item.totalHits;
+    totalBrowseMs += item.totalBrowseMs;
+  }
+
   return {
+    serverNow: now,
     connectedClients: sseClients.size,
     activeDevices: sessions.size,
+    activeBrowsers,
+    totalOpens,
+    totalBrowseMs,
     byUrl,
+    activeSessions,
     recentHits: recentHits.slice(0, 20),
-    providers: cachedProviderStatuses,
   };
 }
 
@@ -291,263 +326,35 @@ function broadcastRealtime() {
   }
 }
 
-function maskSecretValue(val: string): string {
-  if (!val) return '';
-  if (val.length <= 4) return '****';
-  return `${val.slice(0, 3)}***${val.slice(-2)}`;
-}
-
-function getConfigSummary(): AnalyticsConfigSummary {
-  return {
-    ga4: {
-      hasMeasurementId: Boolean(analyticsConfig.ga4.measurementId),
-      hasApiSecret: Boolean(analyticsConfig.ga4.apiSecret),
-      hasPropertyId: Boolean(analyticsConfig.ga4.propertyId),
-      hasAccessToken: Boolean(analyticsConfig.ga4.accessToken),
-      measurementIdMasked: maskSecretValue(analyticsConfig.ga4.measurementId),
-      propertyId: analyticsConfig.ga4.propertyId,
-    },
-    plausible: {
-      hasSiteId: Boolean(analyticsConfig.plausible.siteId),
-      hasApiKey: Boolean(analyticsConfig.plausible.apiKey),
-      siteId: analyticsConfig.plausible.siteId,
-    },
-    umami: {
-      hasBaseUrl: Boolean(analyticsConfig.umami.baseUrl),
-      hasWebsiteId: Boolean(analyticsConfig.umami.websiteId),
-      hasApiToken: Boolean(analyticsConfig.umami.apiToken),
-      baseUrl: analyticsConfig.umami.baseUrl,
-      websiteId: analyticsConfig.umami.websiteId,
-    },
-  };
-}
-
-async function dispatchToThirdPartyAnalytics(
-  session: DeviceSession,
-  targetUrl: string,
-  pageTitle?: string
-): Promise<string[]> {
-  const dispatched: string[] = [];
-
-  if (
-    analyticsConfig.ga4.measurementId &&
-    analyticsConfig.ga4.apiSecret &&
-    /^G-[A-Z0-9]+$/i.test(analyticsConfig.ga4.measurementId)
-  ) {
-    try {
-      const mpUrl = `https://www.google-analytics.com/mp/collect?measurement_id=${encodeURIComponent(
-        analyticsConfig.ga4.measurementId
-      )}&api_secret=${encodeURIComponent(analyticsConfig.ga4.apiSecret)}`;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(mpUrl, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: `${session.id}.${session.createdAt}`,
-          events: [
-            {
-              name: 'page_view',
-              params: {
-                page_location: targetUrl,
-                page_title: pageTitle || session.model,
-                engagement_time_msec: 250,
-                session_id: String(session.createdAt),
-                device_model: session.model,
-                device_platform: session.platform,
-              },
-            },
-          ],
-        }),
-      }).finally(() => clearTimeout(timeout));
-      if (res.ok) dispatched.push('GA4 Measurement Protocol');
-    } catch {
-      // ignore network failures on outbound analytics ping
-    }
-  }
-
-  if (analyticsConfig.plausible.siteId) {
-    try {
-      const spec = getModelSpec(session.platform, session.model);
-      const res = await fetch('https://plausible.io/api/event', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': spec.userAgent,
-        },
-        body: JSON.stringify({
-          name: 'pageview',
-          domain: analyticsConfig.plausible.siteId,
-          url: targetUrl,
-        }),
-      });
-      if (res.ok) dispatched.push('Plausible Events');
-    } catch {
-      // ignore
-    }
-  }
-
-  return dispatched;
-}
-
-async function refreshThirdPartyProviders(): Promise<ThirdPartyProviderStatus[]> {
-  const now = Date.now();
-
-  const ga4Configured = Boolean(analyticsConfig.ga4.propertyId && analyticsConfig.ga4.accessToken);
-  const ga4Status: ThirdPartyProviderStatus = {
-    provider: 'ga4',
-    label: 'Google Analytics 4',
-    configured: ga4Configured,
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: now,
-  };
-  if (ga4Configured) {
-    if (!/^\d+$/.test(analyticsConfig.ga4.propertyId)) {
-      ga4Status.error = 'GA4 Property ID must be numeric.';
-    } else {
-      try {
-        const res = await fetch(
-          `https://analyticsdata.googleapis.com/v1beta/properties/${analyticsConfig.ga4.propertyId}:runRealtimeReport`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${analyticsConfig.ga4.accessToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }],
-            }),
-          }
-        );
-        const body = (await res.json()) as {
-          rows?: Array<{ metricValues?: Array<{ value?: string }> }>;
-          error?: { message?: string };
-        };
-        if (!res.ok) {
-          ga4Status.error = body?.error?.message || `GA4 API HTTP ${res.status}`;
-        } else {
-          const row = body.rows?.[0];
-          ga4Status.activeUsers = Number(row?.metricValues?.[0]?.value || 0);
-          ga4Status.pageViews = Number(row?.metricValues?.[1]?.value || 0);
-          ga4Status.detail = `Property ${analyticsConfig.ga4.propertyId}`;
-        }
-      } catch (err) {
-        ga4Status.error = err instanceof Error ? err.message : 'Failed to reach GA4 API';
-      }
-    }
-  }
-
-  const plausibleConfigured = Boolean(
-    analyticsConfig.plausible.siteId && analyticsConfig.plausible.apiKey
-  );
-  const plausibleStatus: ThirdPartyProviderStatus = {
-    provider: 'plausible',
-    label: 'Plausible Analytics',
-    configured: plausibleConfigured,
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: now,
-  };
-  if (plausibleConfigured) {
-    try {
-      const res = await fetch(
-        `https://plausible.io/api/v1/stats/realtime/visitors?site_id=${encodeURIComponent(
-          analyticsConfig.plausible.siteId
-        )}`,
-        {
-          headers: { Authorization: `Bearer ${analyticsConfig.plausible.apiKey}` },
-        }
-      );
-      if (!res.ok) {
-        const errBody = await res.text();
-        plausibleStatus.error = errBody || `Plausible API HTTP ${res.status}`;
-      } else {
-        const count = Number(await res.text());
-        plausibleStatus.activeUsers = Number.isFinite(count) ? count : 0;
-        plausibleStatus.detail = analyticsConfig.plausible.siteId;
-      }
-    } catch (err) {
-      plausibleStatus.error = err instanceof Error ? err.message : 'Failed to reach Plausible';
-    }
-  }
-
-  const umamiConfigured = Boolean(
-    analyticsConfig.umami.baseUrl &&
-      analyticsConfig.umami.websiteId &&
-      analyticsConfig.umami.apiToken
-  );
-  const umamiStatus: ThirdPartyProviderStatus = {
-    provider: 'umami',
-    label: 'Umami Analytics',
-    configured: umamiConfigured,
-    activeUsers: null,
-    pageViews: null,
-    updatedAt: now,
-  };
-  if (umamiConfigured) {
-    if (!isSafeExternalHttpUrl(analyticsConfig.umami.baseUrl)) {
-      umamiStatus.error = 'Umami Base URL must be a public http(s) URL.';
-    } else if (!/^[a-zA-Z0-9_-]+$/.test(analyticsConfig.umami.websiteId)) {
-      umamiStatus.error = 'Invalid Umami Website ID format.';
-    } else {
-      try {
-        const cleanBase = analyticsConfig.umami.baseUrl.replace(/\/+$/, '');
-        const res = await fetch(
-          `${cleanBase}/api/websites/${encodeURIComponent(analyticsConfig.umami.websiteId)}/active`,
-          {
-            headers: {
-              Authorization: `Bearer ${analyticsConfig.umami.apiToken}`,
-              Accept: 'application/json',
-            },
-          }
-        );
-        const body = (await res.json()) as { x?: number; visitors?: number; message?: string };
-        if (!res.ok) {
-          umamiStatus.error = body?.message || `Umami API HTTP ${res.status}`;
-        } else {
-          umamiStatus.activeUsers = Number(body.x ?? body.visitors ?? 0);
-          umamiStatus.detail = cleanBase;
-        }
-      } catch (err) {
-        umamiStatus.error = err instanceof Error ? err.message : 'Failed to reach Umami';
-      }
-    }
-  }
-
-  cachedProviderStatuses = [ga4Status, plausibleStatus, umamiStatus];
-  broadcastRealtime();
-  return cachedProviderStatuses;
-}
-
 function recordLinkVisit(
   session: DeviceSession,
   targetUrl: string,
   trackers: DetectedTracker[],
-  dispatchedTo: string[]
+  eventType: 'open' | 'loaded' = 'open'
 ) {
+  const now = Date.now();
   const prev = linkHits.get(targetUrl);
   linkHits.set(targetUrl, {
-    totalHits: (prev?.totalHits || 0) + 1,
-    lastActiveAt: Date.now(),
+    totalHits: (prev?.totalHits || 0) + (eventType === 'open' ? 1 : 0),
+    totalBrowseMs: prev?.totalBrowseMs || 0,
+    lastActiveAt: now,
     trackers: trackers.length > 0 ? trackers : prev?.trackers || [],
   });
 
   recentHits.unshift({
-    id: `hit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: Date.now(),
+    id: `hit-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: now,
     deviceId: session.id,
     deviceName: session.name,
     platform: session.platform,
     url: targetUrl,
+    eventType,
     detectedTrackers: trackers.map((t) => (t.id ? `${t.provider} (${t.id})` : t.provider)),
-    dispatchedTo,
   });
   if (recentHits.length > 30) recentHits.length = 30;
 
   session.detectedTrackers = trackers;
-  session.lastLoadedAt = Date.now();
+  session.lastLoadedAt = now;
   broadcastRealtime();
 }
 
@@ -601,15 +408,181 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
   const $ = cheerio.load(html);
   $('meta[http-equiv="Content-Security-Policy"]').remove();
 
-  if ($('base').length === 0 && $('head').length > 0) {
-    $('head').prepend(`<base href="${baseUrl.replace(/"/g, '&quot;')}" />`);
+  let targetPathSearchHash = '/';
+  let targetHost = 'site';
+  try {
+    const parsed = new URL(baseUrl);
+    targetPathSearchHash = `${parsed.pathname || '/'}${parsed.search || ''}${parsed.hash || ''}`;
+    targetHost = parsed.hostname || 'site';
+  } catch {
+    // keep defaults
+  }
+
+  const headIsolationScript = `
+<script data-phonefarm="isolation">
+(function() {
+  var SID = ${safeInlineJson(sessionId)};
+  var HOST = ${safeInlineJson(targetHost)};
+  var TARGET_PATH = ${safeInlineJson(targetPathSearchHash)};
+
+  // Align SPA pathname without reloading so client routers render the target route
+  try {
+    if (window.location && window.location.pathname && window.location.pathname.indexOf('/api/proxy') === 0) {
+      window.history.replaceState(window.history.state, '', TARGET_PATH);
+    }
+  } catch (e) {}
+
+  // Per-phone isolated Storage adapter backed by native localStorage or memory
+  function createIsolatedStorage(prefix, backing) {
+    var mem = Object.create(null);
+    function keys() {
+      var list = [];
+      try {
+        for (var i = 0; i < backing.length; i++) {
+          var k = backing.key(i);
+          if (k && k.indexOf(prefix) === 0) list.push(k.slice(prefix.length));
+        }
+        return list;
+      } catch (e) {
+        return Object.keys(mem);
+      }
+    }
+    return {
+      get length() { return keys().length; },
+      key: function(idx) { var list = keys(); return idx >= 0 && idx < list.length ? list[idx] : null; },
+      getItem: function(k) {
+        try { return backing.getItem(prefix + String(k)); } catch (e) {
+          var key = String(k);
+          return Object.prototype.hasOwnProperty.call(mem, key) ? mem[key] : null;
+        }
+      },
+      setItem: function(k, v) {
+        try { backing.setItem(prefix + String(k), String(v)); } catch (e) { mem[String(k)] = String(v); }
+      },
+      removeItem: function(k) {
+        try { backing.removeItem(prefix + String(k)); } catch (e) { delete mem[String(k)]; }
+      },
+      clear: function() {
+        var list = keys();
+        for (var i = 0; i < list.length; i++) {
+          try { backing.removeItem(prefix + list[i]); } catch (e) {}
+        }
+        mem = Object.create(null);
+      }
+    };
+  }
+
+  try {
+    var lsIso = createIsolatedStorage('__pf_' + SID + '_' + HOST + '_ls:', window.localStorage);
+    var ssIso = createIsolatedStorage('__pf_' + SID + '_' + HOST + '_ss:', window.sessionStorage);
+    Object.defineProperty(window, 'localStorage', { configurable: true, get: function() { return lsIso; } });
+    Object.defineProperty(window, 'sessionStorage', { configurable: true, get: function() { return ssIso; } });
+  } catch (e) {}
+
+  // Per-phone isolated cookie jar so analytics SDKs assign distinct client IDs per phone
+  try {
+    var jarKey = '__pf_jar_' + SID + '_' + HOST;
+    var jar = {};
+    try {
+      var rawJar = window.sessionStorage && window.localStorage ? lsIso.getItem(jarKey) : null;
+      if (rawJar) jar = JSON.parse(rawJar) || {};
+    } catch (e) { jar = {}; }
+
+    function saveJar() {
+      try { lsIso && lsIso.setItem(jarKey, JSON.stringify(jar)); } catch (e) {}
+    }
+
+    function pruneExpired() {
+      var now = Date.now();
+      var changed = false;
+      for (var k in jar) {
+        if (Object.prototype.hasOwnProperty.call(jar, k) && jar[k].exp && jar[k].exp <= now) {
+          delete jar[k];
+          changed = true;
+        }
+      }
+      if (changed) saveJar();
+    }
+
+    Object.defineProperty(document, 'cookie', {
+      configurable: true,
+      get: function() {
+        pruneExpired();
+        var pairs = [];
+        for (var k in jar) {
+          if (Object.prototype.hasOwnProperty.call(jar, k)) {
+            pairs.push(k + '=' + jar[k].val);
+          }
+        }
+        return pairs.join('; ');
+      },
+      set: function(cookieStr) {
+        if (typeof cookieStr !== 'string') return;
+        var parts = cookieStr.split(';');
+        var nv = parts[0] || '';
+        var eq = nv.indexOf('=');
+        if (eq <= 0) return;
+        var name = nv.slice(0, eq).trim();
+        var val = nv.slice(eq + 1).trim();
+        var exp = 0;
+        for (var i = 1; i < parts.length; i++) {
+          var attr = parts[i].trim();
+          var low = attr.toLowerCase();
+          if (low.indexOf('max-age=') === 0) {
+            var secs = parseInt(attr.slice(8), 10);
+            if (!isNaN(secs)) exp = secs <= 0 ? 1 : Date.now() + secs * 1000;
+          } else if (low.indexOf('expires=') === 0) {
+            var ts = Date.parse(attr.slice(8));
+            if (!isNaN(ts)) exp = ts;
+          }
+        }
+        if (exp > 0 && exp <= Date.now()) {
+          delete jar[name];
+        } else {
+          jar[name] = { val: val, exp: exp };
+        }
+        saveJar();
+      }
+    });
+  } catch (e) {}
+})();
+</script>`;
+
+  if ($('head').length > 0) {
+    if ($('base').length === 0) {
+      $('head').prepend(`<base href="${baseUrl.replace(/"/g, '&quot;')}" />`);
+    }
+    $('head').prepend(headIsolationScript);
+  } else {
+    $.root().prepend(`<head>${headIsolationScript}<base href="${baseUrl.replace(/"/g, '&quot;')}" /></head>`);
   }
 
   const bridgeScript = `
-<script>
+<script data-phonefarm="bridge">
 (function() {
-  var SESSION_ID = ${JSON.stringify(sessionId)};
-  var BASE_URL = ${JSON.stringify(baseUrl)};
+  var SESSION_ID = ${safeInlineJson(sessionId)};
+  var BASE_URL = ${safeInlineJson(baseUrl)};
+  var pendingInteractions = 0;
+  var lastScrollMark = 0;
+  var sentLoaded = false;
+
+  function getScrollPercent() {
+    try {
+      var doc = document.documentElement;
+      var body = document.body;
+      var scrollTop = window.pageYOffset || (doc && doc.scrollTop) || (body && body.scrollTop) || 0;
+      var scrollHeight = Math.max(
+        doc ? doc.scrollHeight : 0,
+        body ? body.scrollHeight : 0
+      );
+      var clientHeight = window.innerHeight || (doc ? doc.clientHeight : 0) || 1;
+      var maxScroll = scrollHeight - clientHeight;
+      if (maxScroll <= 0) return 0;
+      return Math.max(0, Math.min(100, Math.round((scrollTop / maxScroll) * 100)));
+    } catch (e) {
+      return 0;
+    }
+  }
 
   function notifyParent(type, payload) {
     try {
@@ -617,7 +590,32 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     } catch (e) {}
   }
 
+  function sendLoaded() {
+    if (sentLoaded) return;
+    sentLoaded = true;
+    notifyParent('loaded', {
+      url: BASE_URL,
+      title: document.title || '',
+      visible: document.visibilityState === 'visible',
+      scrollPercent: getScrollPercent()
+    });
+  }
+
+  function sendHeartbeat() {
+    var visible = document.visibilityState === 'visible';
+    var delta = pendingInteractions;
+    pendingInteractions = 0;
+    notifyParent('heartbeat', {
+      url: BASE_URL,
+      title: document.title || '',
+      visible: visible,
+      scrollPercent: getScrollPercent(),
+      interactionsDelta: delta
+    });
+  }
+
   document.addEventListener('click', function(e) {
+    pendingInteractions += 1;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (a) {
       var href = a.getAttribute('href');
@@ -631,21 +629,60 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     }
   }, true);
 
+  window.addEventListener('scroll', function() {
+    var now = Date.now();
+    if (now - lastScrollMark > 600) {
+      lastScrollMark = now;
+      pendingInteractions += 1;
+    }
+  }, { passive: true });
+
+  window.addEventListener('keydown', function() {
+    pendingInteractions += 1;
+  }, { passive: true });
+
+  window.addEventListener('touchstart', function() {
+    pendingInteractions += 1;
+  }, { passive: true });
+
+  document.addEventListener('visibilitychange', function() {
+    notifyParent('visibility', {
+      visible: document.visibilityState === 'visible',
+      scrollPercent: getScrollPercent(),
+      interactionsDelta: pendingInteractions,
+      title: document.title || ''
+    });
+    pendingInteractions = 0;
+  });
+
   window.addEventListener('message', function(ev) {
     var d = ev.data;
     if (!d || d.target !== 'phonefarm-frame') return;
     if (d.type === 'scroll') {
       window.scrollBy({ left: d.dx || 0, top: d.dy || 0, behavior: 'smooth' });
+      pendingInteractions += 1;
     } else if (d.type === 'tap') {
       var el = document.elementFromPoint(d.x, d.y);
       if (el) {
         el.focus && el.focus();
         el.click && el.click();
       }
+      pendingInteractions += 1;
     }
   });
 
-  notifyParent('loaded', { url: BASE_URL, title: document.title });
+  if (document.readyState === 'complete' || document.readyState === 'interactive') {
+    sendLoaded();
+  } else {
+    document.addEventListener('DOMContentLoaded', sendLoaded, { once: true });
+    window.addEventListener('load', sendLoaded, { once: true });
+  }
+
+  setInterval(function() {
+    if (document.visibilityState === 'visible') {
+      sendHeartbeat();
+    }
+  }, 2000);
 })();
 </script>`;
 
@@ -731,7 +768,10 @@ async function startServer() {
     res.flushHeaders?.();
 
     const rawId = typeof req.query.clientId === 'string' ? req.query.clientId.trim() : '';
-    const clientId = rawId && rawId.length <= 64 ? rawId : `sse-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const clientId =
+      rawId && rawId.length <= 64
+        ? rawId
+        : `sse-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const prev = sseClients.get(clientId);
     if (prev && prev !== res) {
@@ -782,64 +822,8 @@ async function startServer() {
     res.json(buildRealtimeSnapshot());
   });
 
-  app.get('/api/analytics/config', (_req, res) => {
-    res.json(getConfigSummary());
-  });
-
-  app.post('/api/analytics/config', async (req, res) => {
-    const body = req.body || {};
-
-    if (body.ga4 && typeof body.ga4 === 'object') {
-      if (typeof body.ga4.measurementId === 'string') {
-        analyticsConfig.ga4.measurementId = body.ga4.measurementId.trim();
-      }
-      if (typeof body.ga4.apiSecret === 'string' && body.ga4.apiSecret !== '__KEEP__') {
-        analyticsConfig.ga4.apiSecret = body.ga4.apiSecret.trim();
-      }
-      if (typeof body.ga4.propertyId === 'string') {
-        analyticsConfig.ga4.propertyId = body.ga4.propertyId.trim();
-      }
-      if (typeof body.ga4.accessToken === 'string' && body.ga4.accessToken !== '__KEEP__') {
-        analyticsConfig.ga4.accessToken = body.ga4.accessToken.trim();
-      }
-    }
-
-    if (body.plausible && typeof body.plausible === 'object') {
-      if (typeof body.plausible.siteId === 'string') {
-        analyticsConfig.plausible.siteId = body.plausible.siteId.trim();
-      }
-      if (typeof body.plausible.apiKey === 'string' && body.plausible.apiKey !== '__KEEP__') {
-        analyticsConfig.plausible.apiKey = body.plausible.apiKey.trim();
-      }
-    }
-
-    if (body.umami && typeof body.umami === 'object') {
-      if (typeof body.umami.baseUrl === 'string') {
-        const candidate = body.umami.baseUrl.trim();
-        if (candidate && !isSafeExternalHttpUrl(candidate)) {
-          res.status(400).json({ error: 'Umami base URL must be a public http(s) URL.' });
-          return;
-        }
-        analyticsConfig.umami.baseUrl = candidate;
-      }
-      if (typeof body.umami.websiteId === 'string') {
-        analyticsConfig.umami.websiteId = body.umami.websiteId.trim();
-      }
-      if (typeof body.umami.apiToken === 'string' && body.umami.apiToken !== '__KEEP__') {
-        analyticsConfig.umami.apiToken = body.umami.apiToken.trim();
-      }
-    }
-
-    const providers = await refreshThirdPartyProviders();
-    res.json({ config: getConfigSummary(), providers });
-  });
-
-  app.post('/api/analytics/refresh', async (_req, res) => {
-    const providers = await refreshThirdPartyProviders();
-    res.json({ providers, snapshot: buildRealtimeSnapshot() });
-  });
-
-  app.post('/api/devices/emulated', async (req, res) => {
+  app.post('/api/devices/emulated', (req, res) => {
+    const now = Date.now();
     const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
     const spec = getModelSpec(platform, req.body?.model);
     const url = normalizeUrl(req.body?.url);
@@ -856,20 +840,23 @@ async function startServer() {
       history: [url],
       historyIndex: 0,
       loadMode,
-      createdAt: Date.now(),
-      lastLoadedAt: Date.now(),
+      createdAt: now,
+      lastLoadedAt: now,
+      browserStatus: 'loading',
+      pageStartedAt: now,
+      lastHeartbeatAt: 0,
+      activeBrowseMs: 0,
+      totalBrowseMs: 0,
+      scrollPercent: 0,
+      interactions: 0,
     };
     sessions.set(session.id, session);
-    recordLinkVisit(session, url, [], []);
-    void dispatchToThirdPartyAnalytics(session, url).then((dispatched) => {
-      if (dispatched.length > 0) {
-        recordLinkVisit(session, url, session.detectedTrackers || [], dispatched);
-      }
-    });
+    recordLinkVisit(session, url, [], 'open');
     res.status(201).json({ device: session });
   });
 
-  app.post('/api/devices/android', async (req, res) => {
+  app.post('/api/devices/android', (req, res) => {
+    const now = Date.now();
     const url = normalizeUrl(req.body?.url);
     const adbBridge = typeof req.body?.adb_bridge === 'string' ? req.body.adb_bridge.trim() : '';
     if (!adbBridge) {
@@ -892,16 +879,23 @@ async function startServer() {
       historyIndex: 0,
       loadMode: 'proxy',
       wda_base: adbBridge,
-      createdAt: Date.now(),
-      lastLoadedAt: Date.now(),
+      createdAt: now,
+      lastLoadedAt: now,
+      browserStatus: 'loading',
+      pageStartedAt: now,
+      lastHeartbeatAt: 0,
+      activeBrowseMs: 0,
+      totalBrowseMs: 0,
+      scrollPercent: 0,
+      interactions: 0,
     };
     sessions.set(session.id, session);
-    const dispatched = await dispatchToThirdPartyAnalytics(session, url);
-    recordLinkVisit(session, url, [], dispatched);
+    recordLinkVisit(session, url, [], 'open');
     res.status(201).json({ device: session });
   });
 
-  app.post('/api/devices/ios', async (req, res) => {
+  app.post('/api/devices/ios', (req, res) => {
+    const now = Date.now();
     const wdaBase = typeof req.body?.wda_base === 'string' ? req.body.wda_base.trim() : '';
     if (!wdaBase) {
       res.status(400).json({ error: 'WebDriverAgent / Appium base URL is required.' });
@@ -932,12 +926,18 @@ async function startServer() {
       historyIndex: 0,
       loadMode: 'proxy',
       wda_base: wdaBase,
-      createdAt: Date.now(),
-      lastLoadedAt: Date.now(),
+      createdAt: now,
+      lastLoadedAt: now,
+      browserStatus: 'loading',
+      pageStartedAt: now,
+      lastHeartbeatAt: 0,
+      activeBrowseMs: 0,
+      totalBrowseMs: 0,
+      scrollPercent: 0,
+      interactions: 0,
     };
     sessions.set(session.id, session);
-    const dispatched = await dispatchToThirdPartyAnalytics(session, url);
-    recordLinkVisit(session, url, [], dispatched);
+    recordLinkVisit(session, url, [], 'open');
     res.status(201).json({ device: session });
   });
 
@@ -958,16 +958,19 @@ async function startServer() {
       return;
     }
     session.loadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
+    session.browserStatus = 'loading';
+    session.lastHeartbeatAt = 0;
     broadcastRealtime();
     res.json({ ok: true, device: session });
   });
 
-  app.post('/api/sessions/:id/navigate', async (req, res) => {
+  app.post('/api/sessions/:id/navigate', (req, res) => {
     const session = sessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+    const now = Date.now();
     const url = normalizeUrl(req.body?.url);
     session.history = session.history.slice(0, session.historyIndex + 1);
     if (session.history[session.history.length - 1] !== url) {
@@ -975,14 +978,15 @@ async function startServer() {
       session.historyIndex = session.history.length - 1;
     }
     session.current_url = url;
-    session.lastLoadedAt = Date.now();
+    session.lastLoadedAt = now;
+    session.pageStartedAt = now;
+    session.activeBrowseMs = 0;
+    session.lastHeartbeatAt = 0;
+    session.scrollPercent = 0;
+    session.browserStatus = 'loading';
+    session.pageTitle = undefined;
 
-    recordLinkVisit(session, url, session.detectedTrackers || [], []);
-    void dispatchToThirdPartyAnalytics(session, url).then((dispatched) => {
-      if (dispatched.length > 0) {
-        recordLinkVisit(session, url, session.detectedTrackers || [], dispatched);
-      }
-    });
+    recordLinkVisit(session, url, session.detectedTrackers || [], 'open');
     res.json({ ok: true, device: session });
   });
 
@@ -993,17 +997,89 @@ async function startServer() {
       return;
     }
     const type = req.body?.type;
+    session.interactions += 1;
     if (type === 'back') {
       if (session.historyIndex > 0) {
+        const now = Date.now();
         session.historyIndex -= 1;
         session.current_url = session.history[session.historyIndex];
-        session.lastLoadedAt = Date.now();
-        broadcastRealtime();
+        session.lastLoadedAt = now;
+        session.pageStartedAt = now;
+        session.activeBrowseMs = 0;
+        session.lastHeartbeatAt = 0;
+        session.scrollPercent = 0;
+        session.browserStatus = 'loading';
+        recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'open');
       }
       res.json({ ok: true, device: session });
       return;
     }
+    broadcastRealtime();
     res.json({ ok: true, device: session });
+  });
+
+  app.post('/api/sessions/:id/heartbeat', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+
+    const now = Date.now();
+    const visible = Boolean(req.body?.visible);
+    const pageLoaded = Boolean(req.body?.pageLoaded);
+
+    if (typeof req.body?.scrollPercent === 'number' && Number.isFinite(req.body.scrollPercent)) {
+      session.scrollPercent = Math.max(0, Math.min(100, Math.round(req.body.scrollPercent)));
+    }
+
+    if (typeof req.body?.interactionsDelta === 'number' && Number.isFinite(req.body.interactionsDelta)) {
+      const deltaInteractions = Math.max(0, Math.min(50, Math.round(req.body.interactionsDelta)));
+      session.interactions += deltaInteractions;
+    }
+
+    if (typeof req.body?.title === 'string') {
+      const cleanTitle = req.body.title.trim().slice(0, 160);
+      if (cleanTitle) session.pageTitle = cleanTitle;
+    }
+
+    const wasLoading = session.browserStatus === 'loading';
+
+    if (visible) {
+      let deltaMs = 0;
+      if (session.browserStatus === 'browsing' && session.lastHeartbeatAt > 0) {
+        deltaMs = Math.max(0, Math.min(now - session.lastHeartbeatAt, 5000));
+      }
+      session.activeBrowseMs += deltaMs;
+      session.totalBrowseMs += deltaMs;
+
+      const hit = linkHits.get(session.current_url);
+      if (hit) {
+        hit.totalBrowseMs += deltaMs;
+        hit.lastActiveAt = now;
+      } else {
+        linkHits.set(session.current_url, {
+          totalHits: 1,
+          totalBrowseMs: deltaMs,
+          lastActiveAt: now,
+          trackers: session.detectedTrackers || [],
+        });
+      }
+
+      session.browserStatus = 'browsing';
+      session.lastHeartbeatAt = now;
+    } else {
+      session.browserStatus = 'idle';
+      session.lastHeartbeatAt = now;
+    }
+
+    if (pageLoaded && wasLoading) {
+      recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'loaded');
+    } else {
+      broadcastRealtime();
+    }
+
+    res.json({ ok: true });
   });
 
   app.get('/api/proxy', async (req, res) => {
@@ -1017,12 +1093,15 @@ async function startServer() {
     try {
       const fetched = await fetchTargetHtml(targetUrl, platform, model);
       const trackers = detectThirdPartyTrackers(fetched.html);
+      const $title = cheerio.load(fetched.html)('title').first().text().trim();
       if (session) {
         session.detectedTrackers = trackers;
+        if ($title) session.pageTitle = $title;
         session.lastLoadedAt = Date.now();
         const existingHit = linkHits.get(targetUrl);
         linkHits.set(targetUrl, {
           totalHits: existingHit?.totalHits || 1,
+          totalBrowseMs: existingHit?.totalBrowseMs || 0,
           lastActiveAt: Date.now(),
           trackers,
         });
@@ -1094,6 +1173,24 @@ async function startServer() {
 
     res.json({ results });
   });
+
+  // 1-second real-time presence ticker: checks active heartbeat timeouts and streams live browse timers
+  setInterval(() => {
+    if (sessions.size === 0 || sseClients.size === 0) return;
+    const now = Date.now();
+    let hasLiveOrTransition = false;
+    for (const session of sessions.values()) {
+      if (session.browserStatus === 'browsing') {
+        if (now - session.lastHeartbeatAt > BROWSER_TIMEOUT_MS) {
+          session.browserStatus = 'idle';
+        }
+        hasLiveOrTransition = true;
+      }
+    }
+    if (hasLiveOrTransition) {
+      broadcastRealtime();
+    }
+  }, 1000);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

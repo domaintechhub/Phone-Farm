@@ -115,18 +115,41 @@ export default function App() {
     };
   }, []);
 
-  // Listen to iframe navigation events from proxied viewports
+  const handleHeartbeat = useCallback(
+    (
+      id: string,
+      payload: {
+        visible: boolean;
+        pageLoaded?: boolean;
+        scrollPercent?: number;
+        interactionsDelta?: number;
+        title?: string;
+      }
+    ) => {
+      void api.heartbeat(id, payload).catch(() => {});
+    },
+    []
+  );
+
+  // Listen to iframe navigation, loaded, heartbeat, and visibility events from proxied viewports
   useEffect(() => {
     const handleMessage = (ev: MessageEvent) => {
       const data = ev.data as {
         source?: string;
         sessionId?: string;
         type?: string;
-        payload?: { url?: string };
+        payload?: {
+          url?: string;
+          title?: string;
+          visible?: boolean;
+          scrollPercent?: number;
+          interactionsDelta?: number;
+        };
       } | null;
       if (!data || data.source !== 'phonefarm-frame' || !data.sessionId) return;
+      const targetId = data.sessionId;
+
       if (data.type === 'navigate' && data.payload?.url) {
-        const targetId = data.sessionId;
         const targetUrl = data.payload.url;
         void api
           .navigate(targetId, targetUrl)
@@ -134,11 +157,26 @@ export default function App() {
             setDevices((prev) => prev.map((d) => (d.id === targetId ? res.device : d)));
           })
           .catch(() => {});
+      } else if (data.type === 'loaded') {
+        handleHeartbeat(targetId, {
+          visible: data.payload?.visible ?? document.visibilityState === 'visible',
+          pageLoaded: true,
+          scrollPercent: data.payload?.scrollPercent,
+          title: data.payload?.title,
+        });
+      } else if (data.type === 'heartbeat' || data.type === 'visibility') {
+        handleHeartbeat(targetId, {
+          visible:
+            (data.payload?.visible ?? true) && document.visibilityState === 'visible',
+          scrollPercent: data.payload?.scrollPercent,
+          interactionsDelta: data.payload?.interactionsDelta,
+          title: data.payload?.title,
+        });
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, []);
+  }, [handleHeartbeat]);
 
   const handleToggleTheme = () => {
     const next = !isDark;
@@ -218,8 +256,8 @@ export default function App() {
       pushToast(
         'info',
         mode === 'direct'
-          ? 'Switched to Direct mode (runs page scripts under target origin)'
-          : 'Switched to Proxy mode (inspects trackers & bypasses frame blocks)'
+          ? 'Switched to Direct mode'
+          : 'Switched to Proxy mode'
       );
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to change mode');
@@ -271,21 +309,21 @@ export default function App() {
     }
   };
 
-  const handleRefreshAnalytics = async () => {
-    try {
-      const res = await api.refreshAnalytics();
-      setRealtime(res.snapshot);
-      pushToast('success', 'Refreshed third-party analytics');
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Refresh failed');
-    }
-  };
-
   const presenceByUrl = useMemo(() => {
     const map = new Map<string, NonNullable<RealtimeSnapshot['byUrl']>[number]>();
     if (realtime?.byUrl) {
       for (const item of realtime.byUrl) {
         map.set(item.url, item);
+      }
+    }
+    return map;
+  }, [realtime]);
+
+  const liveSessionById = useMemo(() => {
+    const map = new Map<string, NonNullable<RealtimeSnapshot['activeSessions']>[number]>();
+    if (realtime?.activeSessions) {
+      for (const item of realtime.activeSessions) {
+        map.set(item.id, item);
       }
     }
     return map;
@@ -305,109 +343,105 @@ export default function App() {
         onAddPhone={() => setIsAddOpen(true)}
       />
 
-      {activeSection === 'devices' && (
-        <>
-          <WorkspaceToolbar
-            globalUrl={globalUrl}
-            onGlobalUrlChange={setGlobalUrl}
-            onOpenAll={handleOpenAll}
-            platformFilter={platformFilter}
-            onPlatformFilterChange={(f) => {
-              setPlatformFilter(f);
-              setFocusedDeviceId(null);
-            }}
-            scaleMode={scaleMode}
-            onScaleModeChange={setScaleMode}
-            isDark={isDark}
-            onToggleTheme={handleToggleTheme}
-            deviceCount={devices.length}
-            realtime={realtime}
-            sseConnected={sseConnected}
-            onOpenAnalytics={() => setActiveSection('analytics')}
-            onOpenBridge={() => setActiveSection('setup')}
-          />
+      {/* Keep devices workspace mounted across tabs so live viewports stay active and timed */}
+      <div className={activeSection === 'devices' ? 'flex-1 flex flex-col' : 'hidden'}>
+        <WorkspaceToolbar
+          globalUrl={globalUrl}
+          onGlobalUrlChange={setGlobalUrl}
+          onOpenAll={handleOpenAll}
+          platformFilter={platformFilter}
+          onPlatformFilterChange={(f) => {
+            setPlatformFilter(f);
+            setFocusedDeviceId(null);
+          }}
+          scaleMode={scaleMode}
+          onScaleModeChange={setScaleMode}
+          isDark={isDark}
+          onToggleTheme={handleToggleTheme}
+          deviceCount={devices.length}
+          realtime={realtime}
+          sseConnected={sseConnected}
+          onOpenAnalytics={() => setActiveSection('analytics')}
+          onOpenBridge={() => setActiveSection('setup')}
+        />
 
-          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
-            {loading ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                {[1, 2].map((n) => (
-                  <div
-                    key={n}
-                    className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 h-[520px] animate-pulse"
-                  />
-                ))}
+        <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+          {loading ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {[1, 2].map((n) => (
+                <div
+                  key={n}
+                  className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 h-[520px] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : visibleDevices.length === 0 ? (
+            <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-10 sm:p-14 text-center max-w-lg mx-auto my-8">
+              <div className="w-11 h-11 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
+                <Smartphone className="w-5 h-5" />
               </div>
-            ) : visibleDevices.length === 0 ? (
-              <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-10 sm:p-14 text-center max-w-lg mx-auto my-8">
-                <div className="w-11 h-11 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
-                  <Smartphone className="w-5 h-5" />
-                </div>
-                <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50">
-                  {devices.length === 0 ? 'No active devices' : 'No matching devices'}
-                </h1>
-                <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6">
-                  {devices.length === 0
-                    ? 'Launch an emulated Android or iPhone viewport, or attach a physical device via bridge.'
-                    : `No ${platformFilter} devices are currently running.`}
-                </p>
-                <div className="flex items-center justify-center gap-3">
-                  {devices.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPlatformFilter('all')}
-                      className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
-                    >
-                      Show all devices
-                    </button>
-                  )}
+              <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50">
+                {devices.length === 0 ? 'No active devices' : 'No matching devices'}
+              </h1>
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6">
+                {devices.length === 0
+                  ? 'Launch an emulated Android or iPhone viewport, or attach a physical device via bridge.'
+                  : `No ${platformFilter} devices are currently running.`}
+              </p>
+              <div className="flex items-center justify-center gap-3">
+                {devices.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setIsAddOpen(true)}
-                    className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors cursor-pointer"
+                    onClick={() => setPlatformFilter('all')}
+                    className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
                   >
-                    Add phone
+                    Show all devices
                   </button>
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsAddOpen(true)}
+                  className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors cursor-pointer"
+                >
+                  Add phone
+                </button>
               </div>
-            ) : (
-              <div
-                className={
-                  focusedDeviceId
-                    ? 'flex justify-center'
-                    : 'flex flex-wrap justify-center gap-5 sm:gap-6 items-start'
-                }
-              >
-                {visibleDevices.map((device) => (
-                  <PhoneCard
-                    key={device.id}
-                    device={device}
-                    scaleMode={scaleMode}
-                    isFocused={focusedDeviceId === device.id}
-                    linkPresence={presenceByUrl.get(device.current_url)}
-                    onToggleFocus={(id) =>
-                      setFocusedDeviceId((cur) => (cur === id ? null : id))
-                    }
-                    onNavigate={handleNavigateDevice}
-                    onChangeLoadMode={handleChangeLoadMode}
-                    onInput={handleDeviceInput}
-                    onScreenshot={setSnapshotDevice}
-                    onRemove={handleRemoveDevice}
-                  />
-                ))}
-              </div>
-            )}
-          </main>
-        </>
-      )}
+            </div>
+          ) : (
+            <div
+              className={
+                focusedDeviceId
+                  ? 'flex justify-center'
+                  : 'flex flex-wrap justify-center gap-5 sm:gap-6 items-start'
+              }
+            >
+              {visibleDevices.map((device) => (
+                <PhoneCard
+                  key={device.id}
+                  device={device}
+                  scaleMode={scaleMode}
+                  isFocused={focusedDeviceId === device.id}
+                  linkPresence={presenceByUrl.get(device.current_url)}
+                  liveSession={liveSessionById.get(device.id)}
+                  onToggleFocus={(id) =>
+                    setFocusedDeviceId((cur) => (cur === id ? null : id))
+                  }
+                  onNavigate={handleNavigateDevice}
+                  onChangeLoadMode={handleChangeLoadMode}
+                  onInput={handleDeviceInput}
+                  onHeartbeat={handleHeartbeat}
+                  onScreenshot={setSnapshotDevice}
+                  onRemove={handleRemoveDevice}
+                />
+              ))}
+            </div>
+          )}
+        </main>
+      </div>
 
       {activeSection === 'analytics' && (
         <main className="flex-1">
-          <AnalyticsPanel
-            realtime={realtime}
-            sseConnected={sseConnected}
-            onRefresh={handleRefreshAnalytics}
-            onNotify={pushToast}
-          />
+          <AnalyticsPanel realtime={realtime} sseConnected={sseConnected} />
         </main>
       )}
 
