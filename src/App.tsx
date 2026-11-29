@@ -12,7 +12,7 @@ import type {
   SessionPreset,
   ToastMessage,
 } from './types.ts';
-import { api, apiPrefix } from './lib/api.ts';
+import { api, apiPrefix, isStaticMode, localBackend } from './lib/api.ts';
 import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
 import { Header, type ActiveSection } from './components/Header.tsx';
 import {
@@ -114,6 +114,13 @@ export default function App() {
 
   // Reconnect the event stream when the API endpoint changes.
   useEffect(() => {
+    if (isStaticMode()) {
+      const stop = localBackend.subscribe(setRealtime, () => setSseConnected(true));
+      return () => {
+        stop();
+        setSseConnected(false);
+      };
+    }
     const clientId = `tab-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36)}`;
     const url = `${apiPrefix()}/realtime/stream?clientId=${encodeURIComponent(clientId)}`;
     const es = new EventSource(url);

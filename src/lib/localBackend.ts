@@ -1,0 +1,429 @@
+import type {
+  ActiveBrowserSummary,
+  AnalyticsHitEvent,
+  BrowserStatus,
+  DeviceModel,
+  DevicePlatform,
+  DeviceSession,
+  HeartbeatPayload,
+  LinkPresenceSummary,
+  LoadMode,
+  RealtimeSnapshot,
+  ScrapeDeviceResult,
+  ScrapeSpec,
+} from '../types.ts';
+import { DEVICE_MODELS } from './deviceModels.ts';
+
+// Browser-only replacement for server.ts, used when the app is hosted as a static site.
+// Pages load directly in iframes (no proxy), so sites that forbid framing will not render.
+
+const STORAGE_KEY = 'phonefarm_local_sessions';
+const BROWSER_TIMEOUT_MS = 6500;
+const BACKEND_ONLY = 'This feature needs the PhoneFarm server and is not available in the static site.';
+
+interface LinkHit {
+  totalHits: number;
+  totalBrowseMs: number;
+  lastActiveAt: number;
+}
+
+const sessions = new Map<string, DeviceSession>();
+const linkHits = new Map<string, LinkHit>();
+const recentHits: AnalyticsHitEvent[] = [];
+let nextId = 1;
+
+function load(): void {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const list = JSON.parse(raw) as DeviceSession[];
+    for (const s of list) {
+      sessions.set(s.id, { ...s, loadMode: 'direct', browserStatus: 'loading', lastHeartbeatAt: 0 });
+      const n = Number(/^dev-(\d+)-/.exec(s.id)?.[1] || 0);
+      if (n >= nextId) nextId = n + 1;
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+}
+
+function persist(): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(sessions.values())));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+load();
+
+function normalizeUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'https://example.com';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+function getModelSpec(platform: DevicePlatform, modelName?: string): DeviceModel {
+  const byPlatform = DEVICE_MODELS.filter((m) => m.platform === platform);
+  const match = modelName
+    ? byPlatform.find((m) => m.model.toLowerCase() === modelName.toLowerCase())
+    : undefined;
+  return match || byPlatform[0];
+}
+
+function recordVisit(session: DeviceSession, url: string, eventType: 'open' | 'loaded'): void {
+  const now = Date.now();
+  const prev = linkHits.get(url);
+  linkHits.set(url, {
+    totalHits: (prev?.totalHits || 0) + (eventType === 'open' ? 1 : 0),
+    totalBrowseMs: prev?.totalBrowseMs || 0,
+    lastActiveAt: now,
+  });
+  recentHits.unshift({
+    id: `hit-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: now,
+    deviceId: session.id,
+    deviceName: session.name,
+    platform: session.platform,
+    url,
+    eventType,
+    detectedTrackers: [],
+  });
+  if (recentHits.length > 30) recentHits.length = 30;
+  session.lastLoadedAt = now;
+}
+
+function resetPage(session: DeviceSession, now: number): void {
+  session.lastLoadedAt = now;
+  session.pageStartedAt = now;
+  session.activeBrowseMs = 0;
+  session.lastHeartbeatAt = 0;
+  session.scrollPercent = 0;
+  session.browserStatus = 'loading';
+}
+
+function getSession(id: string): DeviceSession {
+  const session = sessions.get(id);
+  if (!session) throw new Error('Session not found');
+  return session;
+}
+
+function effectiveStatus(session: DeviceSession, now: number): { status: BrowserStatus; pendingMs: number } {
+  if (session.browserStatus === 'browsing') {
+    if (session.lastHeartbeatAt > 0 && now - session.lastHeartbeatAt <= BROWSER_TIMEOUT_MS) {
+      return { status: 'browsing', pendingMs: Math.min(Math.max(0, now - session.lastHeartbeatAt), 2500) };
+    }
+    session.browserStatus = 'idle';
+    return { status: 'idle', pendingMs: 0 };
+  }
+  return { status: session.browserStatus, pendingMs: 0 };
+}
+
+export function buildSnapshot(): RealtimeSnapshot {
+  const now = Date.now();
+  const urlMap = new Map<string, LinkPresenceSummary>();
+  const ensureUrl = (url: string): LinkPresenceSummary => {
+    let item = urlMap.get(url);
+    if (!item) {
+      const meta = linkHits.get(url);
+      item = {
+        url,
+        activeDevices: 0,
+        activeBrowsers: 0,
+        totalHits: meta?.totalHits || 0,
+        totalBrowseMs: meta?.totalBrowseMs || 0,
+        detectedTrackers: [],
+        lastActiveAt: meta?.lastActiveAt || now,
+      };
+      urlMap.set(url, item);
+    }
+    return item;
+  };
+
+  let activeBrowsers = 0;
+  let pendingTotal = 0;
+  const activeSessions: ActiveBrowserSummary[] = [];
+
+  for (const session of sessions.values()) {
+    const { status, pendingMs } = effectiveStatus(session, now);
+    if (status === 'browsing') activeBrowsers += 1;
+    pendingTotal += pendingMs;
+
+    const entry = ensureUrl(session.current_url);
+    entry.activeDevices += 1;
+    if (status === 'browsing') {
+      entry.activeBrowsers += 1;
+      entry.totalBrowseMs += pendingMs;
+    }
+    entry.lastActiveAt = Math.max(entry.lastActiveAt, session.lastHeartbeatAt || 0, session.lastLoadedAt || 0);
+
+    activeSessions.push({
+      id: session.id,
+      name: session.name,
+      platform: session.platform,
+      model: session.model,
+      url: session.current_url,
+      pageTitle: session.pageTitle,
+      loadMode: 'direct',
+      status,
+      activeBrowseMs: session.activeBrowseMs + pendingMs,
+      pageStartedAt: session.pageStartedAt,
+      lastHeartbeatAt: session.lastHeartbeatAt,
+      scrollPercent: session.scrollPercent,
+      interactions: session.interactions,
+    });
+  }
+
+  activeSessions.sort((a, b) => {
+    if (a.status === 'browsing' && b.status !== 'browsing') return -1;
+    if (a.status !== 'browsing' && b.status === 'browsing') return 1;
+    return b.activeBrowseMs - a.activeBrowseMs || a.pageStartedAt - b.pageStartedAt;
+  });
+
+  const byUrl = Array.from(urlMap.values()).sort(
+    (a, b) =>
+      b.activeBrowsers - a.activeBrowsers ||
+      b.activeDevices - a.activeDevices ||
+      b.lastActiveAt - a.lastActiveAt
+  );
+
+  let totalOpens = 0;
+  let totalBrowseMs = pendingTotal;
+  for (const item of linkHits.values()) {
+    totalOpens += item.totalHits;
+    totalBrowseMs += item.totalBrowseMs;
+  }
+
+  return {
+    serverNow: now,
+    connectedClients: 1,
+    activeDevices: sessions.size,
+    activeBrowsers,
+    totalOpens,
+    totalBrowseMs,
+    byUrl,
+    activeSessions,
+    recentHits: recentHits.slice(0, 20),
+  };
+}
+
+function extractScrapeData(html: string, spec: ScrapeSpec): unknown {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const kind = spec.kind || 'selector';
+  const limit = (fallback: number) => (spec.limit ? spec.limit : fallback);
+
+  switch (kind) {
+    case 'title':
+      return (doc.querySelector('title')?.textContent || '').trim();
+    case 'meta': {
+      const metas: Record<string, string> = {};
+      doc.querySelectorAll('meta').forEach((el) => {
+        const key = el.getAttribute('name') || el.getAttribute('property') || el.getAttribute('http-equiv');
+        const val = el.getAttribute('content');
+        if (key && val) metas[key] = val;
+      });
+      return metas;
+    }
+    case 'links':
+      return Array.from(doc.querySelectorAll('a[href]'))
+        .map((el) => ({
+          text: (el.textContent || '').trim().slice(0, 120),
+          href: el.getAttribute('href') || '',
+        }))
+        .slice(0, limit(100));
+    case 'text':
+      doc.querySelectorAll('script, style, noscript').forEach((el) => el.remove());
+      return (doc.body?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 12000);
+    case 'html':
+      return doc.documentElement.outerHTML.slice(0, 20000);
+    case 'selector':
+    default: {
+      const sel = (spec.selector || 'body').trim() || 'body';
+      const out: string[] = [];
+      doc.querySelectorAll(sel).forEach((el) => {
+        if (spec.attr) {
+          const v = el.getAttribute(spec.attr);
+          if (v !== null) out.push(v);
+        } else {
+          out.push((el.textContent || '').replace(/\s+/g, ' ').trim());
+        }
+      });
+      return out.slice(0, limit(100));
+    }
+  }
+}
+
+export const localBackend = {
+  getModels: async () => ({ models: DEVICE_MODELS }),
+
+  getSessions: async () => ({
+    devices: Array.from(sessions.values()).sort((a, b) => a.createdAt - b.createdAt),
+  }),
+
+  getRealtimeSnapshot: async () => buildSnapshot(),
+
+  subscribe(onSnapshot: (s: RealtimeSnapshot) => void, onOpen: () => void): () => void {
+    onOpen();
+    onSnapshot(buildSnapshot());
+    const timer = window.setInterval(() => onSnapshot(buildSnapshot()), 1000);
+    return () => window.clearInterval(timer);
+  },
+
+  addEmulated: async (body: { platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }) => {
+    const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
+    const spec = getModelSpec(platform, body.model);
+    const url = normalizeUrl(body.url);
+    const now = Date.now();
+    const device: DeviceSession = {
+      id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${spec.model} #${sessions.size + 1}`,
+      platform,
+      model: spec.model,
+      osVersion: spec.osVersion,
+      kind: 'emulated',
+      screen: spec.screen,
+      current_url: url,
+      history: [url],
+      historyIndex: 0,
+      loadMode: 'direct',
+      createdAt: now,
+      lastLoadedAt: now,
+      browserStatus: 'loading',
+      pageStartedAt: now,
+      lastHeartbeatAt: 0,
+      activeBrowseMs: 0,
+      totalBrowseMs: 0,
+      scrollPercent: 0,
+      interactions: 0,
+    };
+    sessions.set(device.id, device);
+    recordVisit(device, url, 'open');
+    persist();
+    return { device };
+  },
+
+  addAndroidReal: async (): Promise<{ device: DeviceSession }> => {
+    throw new Error(BACKEND_ONLY);
+  },
+
+  addIosReal: async (): Promise<{ device: DeviceSession }> => {
+    throw new Error(BACKEND_ONLY);
+  },
+
+  removeSession: async (id: string) => {
+    if (!sessions.delete(id)) throw new Error('Session not found');
+    persist();
+    return { ok: true };
+  },
+
+  setLoadMode: async (id: string, _loadMode: LoadMode) => {
+    const device = getSession(id);
+    device.loadMode = 'direct';
+    return { ok: true, device };
+  },
+
+  navigate: async (id: string, rawUrl: string) => {
+    const device = getSession(id);
+    const url = normalizeUrl(rawUrl);
+    device.history = device.history.slice(0, device.historyIndex + 1);
+    if (device.history[device.history.length - 1] !== url) {
+      device.history.push(url);
+      device.historyIndex = device.history.length - 1;
+    }
+    device.current_url = url;
+    device.pageTitle = undefined;
+    resetPage(device, Date.now());
+    recordVisit(device, url, 'open');
+    persist();
+    return { ok: true, device };
+  },
+
+  sendInput: async (id: string, payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }) => {
+    const device = getSession(id);
+    device.interactions += 1;
+    if (payload.type === 'back' && device.historyIndex > 0) {
+      device.historyIndex -= 1;
+      device.current_url = device.history[device.historyIndex];
+      resetPage(device, Date.now());
+      recordVisit(device, device.current_url, 'open');
+      persist();
+    }
+    return { ok: true, device };
+  },
+
+  heartbeat: async (id: string, payload: HeartbeatPayload) => {
+    const device = getSession(id);
+    const now = Date.now();
+
+    if (typeof payload.scrollPercent === 'number' && Number.isFinite(payload.scrollPercent)) {
+      device.scrollPercent = Math.max(0, Math.min(100, Math.round(payload.scrollPercent)));
+    }
+    if (typeof payload.interactionsDelta === 'number' && Number.isFinite(payload.interactionsDelta)) {
+      device.interactions += Math.max(0, Math.min(50, Math.round(payload.interactionsDelta)));
+    }
+    if (typeof payload.title === 'string') {
+      const title = payload.title.trim().slice(0, 160);
+      if (title) device.pageTitle = title;
+    }
+
+    const wasLoading = device.browserStatus === 'loading';
+    if (payload.visible) {
+      let deltaMs = 0;
+      if (device.browserStatus === 'browsing' && device.lastHeartbeatAt > 0) {
+        deltaMs = Math.max(0, Math.min(now - device.lastHeartbeatAt, 5000));
+      }
+      device.activeBrowseMs += deltaMs;
+      device.totalBrowseMs += deltaMs;
+      const hit = linkHits.get(device.current_url);
+      if (hit) {
+        hit.totalBrowseMs += deltaMs;
+        hit.lastActiveAt = now;
+      } else {
+        linkHits.set(device.current_url, { totalHits: 1, totalBrowseMs: deltaMs, lastActiveAt: now });
+      }
+      device.browserStatus = 'browsing';
+    } else {
+      device.browserStatus = 'idle';
+    }
+    device.lastHeartbeatAt = now;
+
+    if (payload.pageLoaded && wasLoading) recordVisit(device, device.current_url, 'loaded');
+    return { ok: true };
+  },
+
+  // Browsers block cross-origin reads unless the target site sends CORS headers.
+  scrapeAll: async (spec: ScrapeSpec): Promise<{ results: ScrapeDeviceResult[] }> => {
+    const results = await Promise.all(
+      Array.from(sessions.values()).map(async (device): Promise<ScrapeDeviceResult> => {
+        const start = Date.now();
+        const base = {
+          id: device.id,
+          name: device.name,
+          platform: device.platform,
+          model: device.model,
+          url: device.current_url,
+        };
+        try {
+          const res = await fetch(device.current_url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = extractScrapeData(await res.text(), spec);
+          return { ...base, ok: true, data, durationMs: Date.now() - start };
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : 'Scrape failed';
+          return {
+            ...base,
+            ok: false,
+            error: `${reason}. Browsers can only scrape sites that allow cross-origin requests (CORS).`,
+            durationMs: Date.now() - start,
+          };
+        }
+      })
+    );
+    return { results };
+  },
+
+  aiUnavailable: (): never => {
+    throw new Error('Auto Browse needs the PhoneFarm server and is not available in the static site.');
+  },
+};
