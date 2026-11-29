@@ -585,7 +585,7 @@ export default function App() {
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
           {isStaticMode() && (
             <div role="note" className="mb-6 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-3 text-sm text-blue-900 dark:text-blue-200">
-              Running in browser-only mode. Some sites (for example ones that send X-Frame-Options) refuse to open inside a phone frame and stay blank. Use the ↗ button on the phone to open them in a new tab.
+              Running in browser-only mode. Some sites (for example ones that send X-Frame-Options) refuse to open inside a phone frame and stay blank. Use the blue "Open in phone window" button (or ↗) to open them in a phone-sized window instead.
             </div>
           )}
           {workspaceError && (

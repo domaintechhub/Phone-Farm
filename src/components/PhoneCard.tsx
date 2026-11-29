@@ -18,9 +18,18 @@ import type {
   LoadMode,
   PageContextSnapshot,
 } from '../types.ts';
-import { api } from '../lib/api.ts';
+import { api, isStaticMode } from '../lib/api.ts';
 import { formatDuration } from '../lib/format.ts';
 import type { LayoutMode, ScaleMode } from './WorkspaceToolbar.tsx';
+
+function openPhoneWindow(url: string, width: number, height: number): void {
+  const opened = window.open(
+    url,
+    '_blank',
+    `popup=yes,width=${width},height=${height},noopener,noreferrer`
+  );
+  if (!opened) window.open(url, '_blank', 'noopener,noreferrer');
+}
 
 interface PhoneCardProps {
   device: DeviceSession;
@@ -517,8 +526,13 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
               href={/^https?:\/\//i.test(device.current_url) ? device.current_url : '#'}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(e) => {
+                if (!isStaticMode() || !/^https?:\/\//i.test(device.current_url)) return;
+                e.preventDefault();
+                openPhoneWindow(device.current_url, cssWidth, cssHeight);
+              }}
               aria-label={`Open ${device.current_url} in new tab`}
-              title="Open in new tab"
+              title="Open in a phone-sized window"
               className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               <ExternalLink className="w-4 h-4" />
@@ -725,6 +739,15 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                   sandbox="allow-scripts allow-forms allow-same-origin"
                 />
               </div>
+            )}
+            {isStaticMode() && device.kind === 'emulated' && !isListLayout && (
+              <button
+                type="button"
+                onClick={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
+                className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-blue-600 text-white text-[11px] font-medium shadow-lg hover:bg-blue-700 cursor-pointer"
+              >
+                Blank? Open in phone window
+              </button>
             )}
             {isLoading && device.kind === 'emulated' && (
               <div
