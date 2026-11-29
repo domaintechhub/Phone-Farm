@@ -13,11 +13,11 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   onAddPhone,
 }) => {
-  const navItems: Array<{ id: ActiveSection; label: string; hideOnMobile?: boolean }> = [
+  const navItems: Array<{ id: ActiveSection; label: string }> = [
     { id: 'devices', label: 'Devices' },
     { id: 'analytics', label: 'Analytics' },
     { id: 'scraper', label: 'Scraper' },
-    { id: 'setup', label: 'Bridge', hideOnMobile: true },
+    { id: 'setup', label: 'Bridge' },
   ];
 
   return (
@@ -40,9 +40,7 @@ export const Header: React.FC<HeaderProps> = ({
               key={item.id}
               type="button"
               onClick={() => onNavigate(item.id)}
-              className={`${
-                item.hideOnMobile ? 'hidden sm:inline-block' : ''
-              } text-sm font-medium whitespace-nowrap shrink-0 py-1.5 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600 ${
+              className={`text-sm font-medium whitespace-nowrap shrink-0 py-1.5 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600 ${
                 activeSection === item.id
                   ? 'text-neutral-900 dark:text-neutral-50 underline underline-offset-8 decoration-2 decoration-blue-600'
                   : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'

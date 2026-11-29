@@ -12,14 +12,14 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({ onEndpointChanged }) =
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setApiBase(endpoint);
-    setSavedMsg(endpoint.trim() ? 'Connected to custom bridge endpoint.' : 'Using built-in Cloud Sandbox backend.');
+    setSavedMsg(endpoint.trim() ? 'Endpoint saved. Return to Devices to check the connection.' : 'Using the same-origin backend.');
     onEndpointChanged();
   };
 
   const handleReset = () => {
     setEndpoint('');
     setApiBase('');
-    setSavedMsg('Reset to built-in Cloud Sandbox backend.');
+    setSavedMsg('Using the same-origin backend.');
     onEndpointChanged();
   };
 
@@ -30,7 +30,7 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({ onEndpointChanged }) =
           Device Bridge &amp; Real Hardware
         </h1>
         <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1 leading-relaxed">
-          By default, PhoneFarm runs with its built-in Cloud Sandbox emulator and live server-side scraper. You can also connect a local PhoneFarm host for physical USB Android or Mac WebDriverAgent devices.
+          PhoneFarm requires its server for devices and scraping. When hosted on GitHub Pages, enter the URL of a separately running PhoneFarm server. See the repository README for setup.
         </p>
       </div>
 
@@ -50,7 +50,7 @@ export const BridgePanel: React.FC<BridgePanelProps> = ({ onEndpointChanged }) =
             type="text"
             value={endpoint}
             onChange={(e) => setEndpoint(e.target.value)}
-            placeholder="Leave empty for built-in emulator, or enter http://localhost:8000"
+            placeholder="Leave empty for same-origin server, or enter http://localhost:3000"
             className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
           />
         </div>

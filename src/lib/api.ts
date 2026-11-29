@@ -57,7 +57,9 @@ async function request<T>(path: string, opts: RequestInit & { json?: unknown } =
   try {
     data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
-    data = { raw: text };
+    if (res.ok) {
+      throw new Error('The server returned an invalid API response.');
+    }
   }
 
   if (!res.ok) {
