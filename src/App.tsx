@@ -583,6 +583,11 @@ export default function App() {
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+          {isStaticMode() && (
+            <div role="note" className="mb-6 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-3 text-sm text-blue-900 dark:text-blue-200">
+              Running in browser-only mode. Some sites (for example ones that send X-Frame-Options) refuse to open inside a phone frame and stay blank. Use the ↗ button on the phone to open them in a new tab.
+            </div>
+          )}
           {workspaceError && (
             <div role="alert" className="mb-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-200">
               <p className="font-semibold">Unable to connect to the PhoneFarm backend</p>
