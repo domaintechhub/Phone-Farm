@@ -41,6 +41,8 @@ export default function App() {
   const [models, setModels] = useState<DeviceModel[]>([]);
   const [devices, setDevices] = useState<DeviceSession[]>([]);
   const [loading, setLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [endpointVersion, setEndpointVersion] = useState(0);
 
   const [globalUrl, setGlobalUrl] = useState('https://example.com');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
@@ -98,18 +100,19 @@ export default function App() {
       setModels(modelsRes.models || []);
       setDevices(sessionsRes.devices || []);
       setRealtime(snapshotRes);
+      setWorkspaceError(null);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to load devices');
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to load devices');
     } finally {
       setLoading(false);
     }
-  }, [pushToast]);
+  }, []);
 
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
 
-  // Real-time Server-Sent Events connection (once per browser tab)
+  // Reconnect the event stream when the API endpoint changes.
   useEffect(() => {
     const clientId = `tab-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36)}`;
     const url = `${apiPrefix()}/realtime/stream?clientId=${encodeURIComponent(clientId)}`;
@@ -134,7 +137,7 @@ export default function App() {
       es.close();
       setSseConnected(false);
     };
-  }, []);
+  }, [endpointVersion]);
 
   const handleHeartbeat = useCallback(
     (
@@ -573,6 +576,16 @@ export default function App() {
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+          {workspaceError && (
+            <div role="alert" className="mb-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-200">
+              <p className="font-semibold">Unable to connect to the PhoneFarm backend</p>
+              <p className="mt-1">{workspaceError}. Check that the server is running and configure its URL in Bridge settings. GitHub Pages hosts the interface only.</p>
+              <div className="mt-3 flex gap-3">
+                <button type="button" onClick={() => setActiveSection('setup')} className="underline font-medium">Bridge settings</button>
+                <button type="button" onClick={() => void loadWorkspace()} className="underline font-medium">Retry</button>
+              </div>
+            </div>
+          )}
           {loading ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
               {[1, 2].map((n) => (
@@ -582,7 +595,7 @@ export default function App() {
                 />
               ))}
             </div>
-          ) : visibleDevices.length === 0 ? (
+          ) : workspaceError ? null : visibleDevices.length === 0 ? (
             <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-10 sm:p-14 text-center max-w-lg mx-auto my-8">
               <div className="w-11 h-11 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
                 <Smartphone className="w-5 h-5" />
@@ -695,7 +708,10 @@ export default function App() {
 
       {activeSection === 'setup' && (
         <main className="flex-1">
-          <BridgePanel onEndpointChanged={() => void loadWorkspace()} />
+          <BridgePanel onEndpointChanged={() => {
+            setEndpointVersion((version) => version + 1);
+            void loadWorkspace();
+          }} />
         </main>
       )}
 

@@ -1274,6 +1274,23 @@ function extractScrapeData(html: string, spec: ScrapeSpec): unknown {
 
 async function startServer() {
   const app = express();
+  const allowedOrigin = process.env.PHONEFARM_ALLOWED_ORIGIN;
+  app.use('/api', (req, res, next) => {
+    res.vary('Origin');
+    if (allowedOrigin && req.get('Origin') === allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      if (req.get('Access-Control-Request-Private-Network') === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+      if (req.method === 'OPTIONS') {
+        res.sendStatus(204);
+        return;
+      }
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
