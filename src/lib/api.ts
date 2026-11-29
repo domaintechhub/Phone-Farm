@@ -15,11 +15,15 @@ import type {
 
 const CUSTOM_BASE_KEY = 'phonefarm_api_base';
 
+const DEFAULT_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '')
+  .trim()
+  .replace(/\/+$/, '');
+
 export function getApiBase(): string {
   try {
-    return localStorage.getItem(CUSTOM_BASE_KEY) || '';
+    return localStorage.getItem(CUSTOM_BASE_KEY) || DEFAULT_BASE;
   } catch {
-    return '';
+    return DEFAULT_BASE;
   }
 }
 
