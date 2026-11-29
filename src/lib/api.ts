@@ -13,6 +13,8 @@ import type {
   ScrapeSpec,
 } from '../types.ts';
 
+import { localBackend } from './localBackend.ts';
+
 const CUSTOM_BASE_KEY = 'phonefarm_api_base';
 
 const DEFAULT_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '')
@@ -75,7 +77,17 @@ async function request<T>(path: string, opts: RequestInit & { json?: unknown } =
   return data as T;
 }
 
-export const api = {
+// Static hosting (GitHub Pages) with no configured server runs fully in the browser.
+export function isStaticMode(): boolean {
+  if (getApiBase()) return false;
+  try {
+    return window.location.hostname.endsWith('github.io');
+  } catch {
+    return false;
+  }
+}
+
+const remoteApi = {
   getModels: () => request<{ models: DeviceModel[] }>('/models'),
   getSessions: () => request<{ devices: DeviceSession[] }>('/sessions'),
   addEmulated: (body: {
@@ -213,3 +225,33 @@ export const api = {
     return `${apiPrefix()}/proxy?${params.toString()}`;
   },
 };
+
+const unavailable = (what: string) => async (): Promise<never> => {
+  throw new Error(`${what} needs the PhoneFarm server and is not available in the static site.`);
+};
+
+const staticApi: typeof remoteApi = {
+  ...remoteApi,
+  getModels: localBackend.getModels,
+  getSessions: localBackend.getSessions,
+  addEmulated: localBackend.addEmulated,
+  addAndroidReal: localBackend.addAndroidReal,
+  addIosReal: localBackend.addIosReal,
+  removeSession: localBackend.removeSession,
+  setLoadMode: localBackend.setLoadMode,
+  navigate: localBackend.navigate,
+  sendInput: localBackend.sendInput,
+  heartbeat: localBackend.heartbeat,
+  scrapeAll: localBackend.scrapeAll,
+  getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
+  aiStart: unavailable('Auto Browse'),
+  aiStop: async () => ({ ok: true, active: false }),
+  aiBrowseStep: unavailable('Auto Browse'),
+  proxyUrl: (_sessionId: string, targetUrl: string) => targetUrl,
+};
+
+export const api: typeof remoteApi = new Proxy({} as typeof remoteApi, {
+  get: (_t, key: string) => (isStaticMode() ? staticApi : remoteApi)[key as keyof typeof remoteApi],
+});
+
+export { localBackend };
