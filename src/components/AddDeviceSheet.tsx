@@ -7,6 +7,7 @@ import type {
   TrafficAttributionInput,
 } from '../types.ts';
 import { TRAFFIC_SOURCE_PRESETS } from '../lib/leadAnalytics.ts';
+import { looksLikeUrlOrDomain } from '../lib/urlInput.ts';
 
 interface AddDeviceSheetProps {
   isOpen: boolean;
@@ -23,6 +24,7 @@ interface AddDeviceSheetProps {
     wdaBase?: string;
     adbBridge?: string;
     attribution?: TrafficAttributionInput;
+    autoBrowse?: boolean;
   }) => Promise<void>;
 }
 
@@ -43,6 +45,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [adbBridge, setAdbBridge] = useState<string>('');
   const [trafficPreset, setTrafficPreset] = useState<string>('direct');
   const [campaign, setCampaign] = useState<string>('');
+  const [autoBrowse, setAutoBrowse] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -69,6 +72,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   useEffect(() => {
     if (isOpen) {
       setUrl(defaultUrl);
+      setAutoBrowse(Boolean(defaultUrl.trim()) && !looksLikeUrlOrDomain(defaultUrl));
       setError(null);
     }
   }, [isOpen, defaultUrl]);
@@ -111,6 +115,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         wdaBase: wdaBase.trim(),
         adbBridge: adbBridge.trim(),
         ...(attribution ? { attribution } : {}),
+        autoBrowse: kind === 'emulated' ? autoBrowse : false,
       });
       onClose();
     } catch (err) {
@@ -333,22 +338,41 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
             </div>
           )}
 
-          {/* Initial URL */}
-          <div>
-            <label
-              htmlFor="initial-url-input"
-              className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
-            >
-              Initial URL
-            </label>
-            <input
-              id="initial-url-input"
-              type="text"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://example.com"
-              className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
-            />
+          {/* Initial URL or website name */}
+          <div className="space-y-2">
+            <div>
+              <label
+                htmlFor="initial-url-input"
+                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+              >
+                Initial URL or website name
+              </label>
+              <input
+                id="initial-url-input"
+                type="text"
+                value={url}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setUrl(next);
+                  if (next.trim() && !looksLikeUrlOrDomain(next)) {
+                    setAutoBrowse(true);
+                  }
+                }}
+                placeholder="https://example.com or website name (e.g. Stripe, BBC News)"
+                className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            {kind === 'emulated' && (
+              <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoBrowse}
+                  onChange={(e) => setAutoBrowse(e.target.checked)}
+                  className="rounded border-neutral-300 dark:border-neutral-700 text-blue-600 focus:ring-blue-600"
+                />
+                <span>Start auto-browsing automatically after launch</span>
+              </label>
+            )}
           </div>
 
           {/* Traffic attribution & UTM */}
@@ -420,7 +444,9 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
             >
               {submitting
-                ? 'Launching…'
+                ? url.trim() && !looksLikeUrlOrDomain(url)
+                  ? 'Searching & launching…'
+                  : 'Launching…'
                 : kind === 'emulated' && count > 1
                   ? `Launch ${count} phones`
                   : 'Launch phone'}

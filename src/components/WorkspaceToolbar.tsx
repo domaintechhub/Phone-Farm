@@ -6,15 +6,24 @@ import {
   Globe,
   LayoutGrid,
   List,
+  Loader2,
   Moon,
   Play,
   Plug,
+  Search,
   Square,
   Sun,
   Trash2,
+  X,
 } from 'lucide-react';
-import type { DevicePlatform, RealtimeSnapshot } from '../types.ts';
+import type {
+  DevicePlatform,
+  RealtimeSnapshot,
+  SearchEngineOption,
+  WebsiteResolveResponse,
+} from '../types.ts';
 import { formatDuration } from '../lib/format.ts';
+import { looksLikeUrlOrDomain } from '../lib/urlInput.ts';
 
 export type PlatformFilter = 'all' | DevicePlatform;
 export type ScaleMode = 'compact' | 'actual';
@@ -24,6 +33,12 @@ interface WorkspaceToolbarProps {
   globalUrl: string;
   onGlobalUrlChange: (url: string) => void;
   onOpenAll: () => void;
+  searchEngine: SearchEngineOption;
+  onSearchEngineChange: (engine: SearchEngineOption) => void;
+  isResolving: boolean;
+  lastSearchResult: WebsiteResolveResponse | null;
+  onSelectSearchCandidate: (url: string) => void;
+  onDismissSearchResult: () => void;
   platformFilter: PlatformFilter;
   onPlatformFilterChange: (filter: PlatformFilter) => void;
   scaleMode: ScaleMode;
@@ -51,6 +66,12 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   globalUrl,
   onGlobalUrlChange,
   onOpenAll,
+  searchEngine,
+  onSearchEngineChange,
+  isResolving,
+  lastSearchResult,
+  onSelectSearchCandidate,
+  onDismissSearchResult,
   platformFilter,
   onPlatformFilterChange,
   scaleMode,
@@ -75,6 +96,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
 }) => {
   const activeBrowsers = realtime?.activeBrowsers ?? 0;
   const totalBrowseMs = realtime?.totalBrowseMs ?? 0;
+  const trimmedInput = globalUrl.trim();
+  const isNameSearch = Boolean(trimmedInput) && !looksLikeUrlOrDomain(trimmedInput);
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,29 +107,64 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   return (
     <div className="border-b border-neutral-200 dark:border-neutral-800/80 bg-white/80 dark:bg-[#0f131b]/80 backdrop-blur-sm">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 space-y-2.5">
-        {/* Top Row: Broadcast URL + Workspace Controls */}
+        {/* Top Row: Broadcast URL or Website Search + Workspace Controls */}
         <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
           <form onSubmit={handleUrlSubmit} className="flex-1 min-w-0 flex items-center gap-2">
             <div className="relative flex-1 min-w-0">
-              <Globe
-                className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
+              {isResolving ? (
+                <Loader2
+                  className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+              ) : isNameSearch ? (
+                <Search
+                  className="w-4 h-4 text-blue-600 dark:text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Globe
+                  className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+              )}
               <input
                 type="text"
                 value={globalUrl}
                 onChange={(e) => onGlobalUrlChange(e.target.value)}
-                aria-label="Broadcast URL to all devices"
-                placeholder="https://example.com"
+                aria-label="Broadcast URL or website name"
+                placeholder="Paste URL or website name (e.g. Stripe, BBC News, OpenAI)"
                 className="w-full min-h-[40px] pl-9 pr-3 text-xs sm:text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
               />
             </div>
+            <select
+              value={searchEngine}
+              onChange={(e) => onSearchEngineChange(e.target.value as SearchEngineOption)}
+              aria-label="Search engine"
+              title="Browser / search engine used when locating website names"
+              className="min-h-[40px] px-2.5 text-xs font-medium bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-700 dark:text-neutral-300 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 cursor-pointer shrink-0"
+            >
+              <option value="all">All engines</option>
+              <option value="google">Google</option>
+              <option value="bing">Bing</option>
+              <option value="safari">Safari</option>
+              <option value="duckduckgo">DuckDuckGo</option>
+            </select>
             <button
               type="submit"
-              disabled={deviceCount === 0 || !globalUrl.trim()}
-              className="min-h-[40px] px-4 py-2 text-xs sm:text-sm font-medium bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:bg-neutral-800 dark:hover:bg-neutral-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={isResolving || !trimmedInput}
+              className={`min-h-[40px] px-4 py-2 text-xs sm:text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isNameSearch
+                  ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                  : 'bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:bg-neutral-800 dark:hover:bg-neutral-200'
+              }`}
             >
-              Open all
+              {isResolving
+                ? 'Searching…'
+                : isNameSearch
+                  ? 'Search & browse'
+                  : deviceCount === 0
+                    ? 'Launch & open'
+                    : 'Open all'}
             </button>
           </form>
 
@@ -283,6 +341,47 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Located website & alternate search matches */}
+        {lastSearchResult && !lastSearchResult.isDirectUrl && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-blue-50/80 dark:bg-blue-950/25 border border-blue-200/80 dark:border-blue-900/60 text-xs">
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-1 min-w-0">
+              <span className="font-medium text-blue-900 dark:text-blue-200 shrink-0">
+                Searched “{lastSearchResult.query}”
+                {lastSearchResult.enginesSearched.length > 0
+                  ? ` (${lastSearchResult.enginesSearched.join(', ')})`
+                  : ''}
+                :
+              </span>
+              {lastSearchResult.results.slice(0, 4).map((item) => {
+                const isSelected = item.url === lastSearchResult.resolvedUrl;
+                return (
+                  <button
+                    key={item.url}
+                    type="button"
+                    onClick={() => onSelectSearchCandidate(item.url)}
+                    title={`${item.title} (${item.engine}) — ${item.url}`}
+                    className={`px-2 py-0.5 rounded-lg font-mono text-[11px] transition-colors cursor-pointer truncate max-w-[220px] ${
+                      isSelected
+                        ? 'bg-blue-600 text-white font-medium'
+                        : 'bg-white/80 dark:bg-[#131720] text-neutral-700 dark:text-neutral-300 border border-neutral-200 dark:border-neutral-800 hover:border-blue-500'
+                    }`}
+                  >
+                    {item.domain}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={onDismissSearchResult}
+              aria-label="Dismiss search results"
+              className="p-1 rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Bottom Row: Auto Browse Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5">

@@ -15,11 +15,14 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  SearchEngineOption,
   SessionPreset,
   ToastMessage,
   TrafficAttributionInput,
+  WebsiteResolveResponse,
 } from './types.ts';
 import { api, apiPrefix, isStaticMode, localBackend } from './lib/api.ts';
+import { looksLikeUrlOrDomain, normalizeDirectUrl } from './lib/urlInput.ts';
 import {
   computeLiveFrameBudget,
   createClientMemoryMonitor,
@@ -42,24 +45,22 @@ import { ScraperPanel } from './components/ScraperPanel.tsx';
 import { ScreenshotModal } from './components/ScreenshotModal.tsx';
 import { BridgePanel } from './components/BridgePanel.tsx';
 
-function normalizeUrlInput(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (/^[a-z]+:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
-}
-
 const MAX_LIVE_FRAMES = 12;
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('devices');
   const [models, setModels] = useState<DeviceModel[]>([]);
   const [devices, setDevices] = useState<DeviceSession[]>([]);
+  const devicesRef = useRef<DeviceSession[]>(devices);
+  devicesRef.current = devices;
   const [loading, setLoading] = useState(true);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [endpointVersion, setEndpointVersion] = useState(0);
 
   const [globalUrl, setGlobalUrl] = useState('https://example.com');
+  const [searchEngine, setSearchEngine] = useState<SearchEngineOption>('all');
+  const [isResolvingUrl, setIsResolvingUrl] = useState(false);
+  const [lastSearchResult, setLastSearchResult] = useState<WebsiteResolveResponse | null>(null);
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
   const [scaleMode, setScaleMode] = useState<ScaleMode>('compact');
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(() => {
@@ -477,6 +478,33 @@ export default function App() {
     }
   };
 
+  const startAutoBrowseForDevices = useCallback(
+    (targetDevices: DeviceSession[]) => {
+      const emulatedDevices = targetDevices.filter((d) => d.kind === 'emulated');
+      if (emulatedDevices.length === 0) return false;
+      const instruction =
+        aiInstruction.trim() ||
+        'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
+      aiActiveRef.current = true;
+      setAiActive(true);
+      void api
+        .aiStart({
+          instruction,
+          devices: emulatedDevices.map((d) => ({
+            sessionId: d.id,
+            url: d.current_url,
+            givenUrl: d.current_url,
+            deviceName: d.name,
+            osVersion: d.osVersion,
+            title: d.pageTitle,
+          })),
+        })
+        .catch(() => {});
+      return true;
+    },
+    [aiInstruction]
+  );
+
   const handleAddDevice = async (payload: {
     platform: DevicePlatform;
     model: string;
@@ -487,8 +515,21 @@ export default function App() {
     wdaBase?: string;
     adbBridge?: string;
     attribution?: TrafficAttributionInput;
+    autoBrowse?: boolean;
   }) => {
-    const normalized = normalizeUrlInput(payload.url) || 'https://example.com';
+    const rawInput = payload.url.trim();
+    let normalized = 'https://example.com';
+    if (rawInput) {
+      if (looksLikeUrlOrDomain(rawInput)) {
+        normalized = normalizeDirectUrl(rawInput);
+        setLastSearchResult(null);
+      } else {
+        const resolved = await api.resolveWebsite(rawInput, searchEngine);
+        normalized = resolved.resolvedUrl;
+        setLastSearchResult(resolved);
+        setGlobalUrl(resolved.resolvedUrl);
+      }
+    }
     const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(1200, payload.count ?? 1)) : 1;
 
     if (payload.kind === 'emulated' && qty > 1) {
@@ -500,12 +541,21 @@ export default function App() {
         url: normalized,
         ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
-      setDevices((prev) => [...prev, ...res.devices]);
+      const nextDevices = [...devicesRef.current, ...res.devices];
+      setDevices(nextDevices);
+      if (payload.autoBrowse) {
+        startAutoBrowseForDevices(nextDevices);
+      }
       setPlatformFilter('all');
       setFocusedDeviceId(null);
       setActiveSection('devices');
       window.scrollTo({ top: 0, behavior: 'smooth' });
-      pushToast('success', `Launched ${res.devices.length} devices`);
+      pushToast(
+        'success',
+        payload.autoBrowse
+          ? `Launched ${res.devices.length} devices on ${normalized} — browsing started`
+          : `Launched ${res.devices.length} devices`
+      );
       return;
     }
 
@@ -532,12 +582,21 @@ export default function App() {
         ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
     }
-    setDevices((prev) => [...prev, res.device]);
+    const nextDevices = [...devicesRef.current, res.device];
+    setDevices(nextDevices);
+    if (payload.autoBrowse) {
+      startAutoBrowseForDevices(nextDevices);
+    }
     setPlatformFilter('all');
     setFocusedDeviceId(null);
     setActiveSection('devices');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    pushToast('success', `Launched ${res.device.name}`);
+    pushToast(
+      'success',
+      payload.autoBrowse
+        ? `Launched ${res.device.name} on ${normalized} — browsing started`
+        : `Launched ${res.device.name}`
+    );
   };
 
   const handleRecordLeadEvent = useCallback(
@@ -613,17 +672,29 @@ export default function App() {
   }, [pushToast]);
 
   const handleNavigateDevice = useCallback(
-    async (id: string, rawUrl: string) => {
-      const url = normalizeUrlInput(rawUrl);
-      if (!url) return;
+    async (id: string, rawInput: string) => {
+      const trimmed = rawInput.trim();
+      if (!trimmed) return;
       try {
-        const res = await api.navigate(id, url);
+        let targetUrl: string;
+        let matchedEngine: string | null = null;
+        if (looksLikeUrlOrDomain(trimmed)) {
+          targetUrl = normalizeDirectUrl(trimmed);
+        } else {
+          const resolved = await api.resolveWebsite(trimmed, searchEngine);
+          targetUrl = resolved.resolvedUrl;
+          matchedEngine = resolved.matchedEngine;
+        }
+        const res = await api.navigate(id, targetUrl);
         setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+        if (matchedEngine) {
+          pushToast('success', `Located ${targetUrl} via ${matchedEngine}`);
+        }
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Navigation failed');
       }
     },
-    [pushToast]
+    [pushToast, searchEngine]
   );
 
   const handleChangeLoadMode = useCallback(
@@ -657,18 +728,94 @@ export default function App() {
     [liveFrameBudget]
   );
 
-  const handleOpenAll = async () => {
-    const url = normalizeUrlInput(globalUrl);
-    if (!url || devices.length === 0) return;
-    setGlobalUrl(url);
-    try {
-      const res = await api.navigateAll(url);
+  const openAndOptionallyBrowse = useCallback(
+    async (targetUrl: string, autoBrowse: boolean, label?: string) => {
+      setGlobalUrl(targetUrl);
+      if (devices.length === 0) {
+        const defaultPlatform: DevicePlatform = 'ios';
+        const defaultModel =
+          models.find((m) => m.platform === defaultPlatform && m.model === 'iPhone 15')?.model ||
+          models.find((m) => m.platform === defaultPlatform)?.model ||
+          'iPhone 15';
+        const res = await api.addEmulated({
+          platform: defaultPlatform,
+          model: defaultModel,
+          url: targetUrl,
+        });
+        const nextDevices = [res.device];
+        setDevices(nextDevices);
+        if (autoBrowse) {
+          startAutoBrowseForDevices(nextDevices);
+        }
+        pushToast(
+          'success',
+          label
+            ? `${label} — launched ${res.device.name} & started browsing`
+            : `Launched ${res.device.name} on ${targetUrl}`
+        );
+        return;
+      }
+
+      const res = await api.navigateAll(targetUrl);
       setDevices(res.devices);
-      pushToast('success', `Opened ${url} on ${res.devices.length} devices`);
+      if (autoBrowse) {
+        startAutoBrowseForDevices(res.devices);
+      }
+      pushToast(
+        'success',
+        label
+          ? `${label} — browsing on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+          : `Opened ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+      );
+    },
+    [devices.length, models, pushToast, startAutoBrowseForDevices]
+  );
+
+  const handleOpenAll = async () => {
+    const raw = globalUrl.trim();
+    if (!raw || isResolvingUrl) return;
+    const isNameSearch = !looksLikeUrlOrDomain(raw);
+
+    if (!isNameSearch) {
+      setLastSearchResult(null);
+      const url = normalizeDirectUrl(raw);
+      try {
+        await openAndOptionallyBrowse(url, false);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to broadcast URL');
+      }
+      return;
+    }
+
+    setIsResolvingUrl(true);
+    try {
+      const resolved = await api.resolveWebsite(raw, searchEngine);
+      setLastSearchResult(resolved);
+      await openAndOptionallyBrowse(
+        resolved.resolvedUrl,
+        true,
+        `Located ${resolved.resolvedUrl} via ${resolved.matchedEngine}`
+      );
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to broadcast URL');
+      pushToast('error', err instanceof Error ? err.message : 'Unable to locate website');
+    } finally {
+      setIsResolvingUrl(false);
     }
   };
+
+  const handleSelectSearchCandidate = useCallback(
+    async (candidateUrl: string) => {
+      setLastSearchResult((prev) =>
+        prev ? { ...prev, resolvedUrl: candidateUrl } : prev
+      );
+      try {
+        await openAndOptionallyBrowse(candidateUrl, true, `Switched to ${candidateUrl}`);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to switch website');
+      }
+    },
+    [openAndOptionallyBrowse, pushToast]
+  );
 
   const handleDeviceInput = useCallback(
     async (
@@ -712,29 +859,9 @@ export default function App() {
       pushToast('error', 'Launch at least one phone first');
       return;
     }
-    const emulatedDevices = devices.filter((d) => d.kind === 'emulated');
-    if (emulatedDevices.length === 0) {
+    if (!startAutoBrowseForDevices(devices)) {
       pushToast('error', 'Launch at least one emulated phone to start Auto Browse');
-      return;
     }
-    const instruction =
-      aiInstruction.trim() ||
-      'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
-    aiActiveRef.current = true;
-    setAiActive(true);
-    void api
-      .aiStart({
-        instruction,
-        devices: emulatedDevices.map((d) => ({
-          sessionId: d.id,
-          url: d.current_url,
-          givenUrl: d.current_url,
-          deviceName: d.name,
-          osVersion: d.osVersion,
-          title: d.pageTitle,
-        })),
-      })
-      .catch(() => {});
   };
 
   const handleAiError = useCallback(
@@ -815,7 +942,7 @@ export default function App() {
           devices: emulatedItems.map((item) => ({
             platform: item.platform,
             model: item.model,
-            url: normalizeUrlInput(item.url) || 'https://example.com',
+            url: normalizeDirectUrl(item.url) || 'https://example.com',
             loadMode: item.loadMode === 'direct' ? 'direct' : 'proxy',
           })),
         });
@@ -828,7 +955,7 @@ export default function App() {
     if (realItems.length > 0) {
       const results = await Promise.allSettled(
         realItems.map(async (item) => {
-          const normalized = normalizeUrlInput(item.url) || 'https://example.com';
+          const normalized = normalizeDirectUrl(item.url) || 'https://example.com';
           if (item.platform === 'android') {
             const res = await api.addAndroidReal({
               url: normalized,
@@ -949,6 +1076,12 @@ export default function App() {
           globalUrl={globalUrl}
           onGlobalUrlChange={setGlobalUrl}
           onOpenAll={handleOpenAll}
+          searchEngine={searchEngine}
+          onSearchEngineChange={setSearchEngine}
+          isResolving={isResolvingUrl}
+          lastSearchResult={lastSearchResult}
+          onSelectSearchCandidate={handleSelectSearchCandidate}
+          onDismissSearchResult={() => setLastSearchResult(null)}
           platformFilter={platformFilter}
           onPlatformFilterChange={(f) => {
             setPlatformFilter(f);

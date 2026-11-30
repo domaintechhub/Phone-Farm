@@ -530,6 +530,27 @@ export interface SessionPreset {
   devices: SessionPresetDevice[];
 }
 
+export type SearchEngineOption = 'all' | 'google' | 'bing' | 'safari' | 'duckduckgo';
+
+export interface WebsiteSearchCandidate {
+  url: string;
+  title: string;
+  description?: string;
+  engine: string;
+  domain: string;
+}
+
+export interface WebsiteResolveResponse {
+  query: string;
+  isDirectUrl: boolean;
+  resolvedUrl: string;
+  title?: string;
+  description?: string;
+  matchedEngine: string;
+  enginesSearched: string[];
+  results: WebsiteSearchCandidate[];
+}
+
 export interface ToastMessage {
   id: string;
   type: 'info' | 'success' | 'error';

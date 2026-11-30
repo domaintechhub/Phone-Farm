@@ -15,7 +15,9 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  SearchEngineOption,
   TrafficAttributionInput,
+  WebsiteResolveResponse,
 } from '../types.ts';
 
 import { localBackend } from './localBackend.ts';
@@ -287,6 +289,11 @@ const remoteApi = {
   },
   scrapeAll: (spec: ScrapeSpec) =>
     request<{ results: ScrapeDeviceResult[] }>('/scrape-all', { method: 'POST', json: spec }),
+  resolveWebsite: (query: string, engine: SearchEngineOption = 'all') =>
+    request<WebsiteResolveResponse>('/search/resolve', {
+      method: 'POST',
+      json: { query, engine },
+    }),
   getRealtimeSnapshot: () => request<RealtimeSnapshot>('/realtime/snapshot'),
   proxyUrl: (sessionId: string, targetUrl: string, nonce?: number) => {
     const params = new URLSearchParams({
@@ -324,6 +331,7 @@ const staticApi: typeof remoteApi = {
   recordLeadEvent: localBackend.recordLeadEvent,
   autoQualifyLeads: localBackend.autoQualifyLeads,
   scrapeAll: localBackend.scrapeAll,
+  resolveWebsite: localBackend.resolveWebsite,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStart: unavailable('Auto Browse'),
   aiStop: async () => ({ ok: true, active: false }),

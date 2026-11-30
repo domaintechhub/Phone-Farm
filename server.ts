@@ -25,8 +25,10 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  SearchEngineOption,
   TrafficAttributionInput,
 } from './src/types.ts';
+import { resolveWebsiteInput } from './serverSearch.ts';
 import {
   appendAttributionToUrl,
   applyLeadEventToSession,
@@ -1799,6 +1801,32 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, sessions: sessions.size });
+  });
+
+  app.post('/api/search/resolve', async (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 200) : '';
+    const rawEngine = req.body?.engine;
+    const engine: SearchEngineOption =
+      rawEngine === 'google' ||
+      rawEngine === 'bing' ||
+      rawEngine === 'safari' ||
+      rawEngine === 'duckduckgo'
+        ? rawEngine
+        : 'all';
+
+    if (!query) {
+      res.status(400).json({ error: 'Enter a URL or website name to search.' });
+      return;
+    }
+
+    try {
+      const resolved = await resolveWebsiteInput(query, engine);
+      res.json(resolved);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to locate a matching website.';
+      res.status(404).json({ error: message });
+    }
   });
 
   app.get('/api/models', (_req, res) => {

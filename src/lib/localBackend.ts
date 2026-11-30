@@ -14,9 +14,13 @@ import type {
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  SearchEngineOption,
   TrafficAttributionInput,
+  WebsiteResolveResponse,
+  WebsiteSearchCandidate,
 } from '../types.ts';
 import { DEVICE_MODELS } from './deviceModels.ts';
+import { looksLikeUrlOrDomain, normalizeDirectUrl } from './urlInput.ts';
 import {
   appendAttributionToUrl,
   applyLeadEventToSession,
@@ -766,6 +770,69 @@ export const localBackend = {
       })
     );
     return { results };
+  },
+
+  resolveWebsite: async (
+    rawQuery: string,
+    _engine: SearchEngineOption = 'all'
+  ): Promise<WebsiteResolveResponse> => {
+    const query = rawQuery.trim();
+    if (!query) throw new Error('Enter a URL or website name to search.');
+    if (looksLikeUrlOrDomain(query)) {
+      return {
+        query,
+        isDirectUrl: true,
+        resolvedUrl: normalizeDirectUrl(query),
+        matchedEngine: 'Direct URL',
+        enginesSearched: [],
+        results: [],
+      };
+    }
+
+    const candidates: WebsiteSearchCandidate[] = [];
+    try {
+      const res = await fetch(
+        `https://autocomplete.clearbit.com/v1/companies/suggest?query=${encodeURIComponent(query)}`
+      );
+      if (res.ok) {
+        const list = (await res.json()) as Array<{ name?: string; domain?: string }>;
+        for (const item of list.slice(0, 5)) {
+          if (!item?.domain) continue;
+          candidates.push({
+            url: `https://${item.domain}/`,
+            title: item.name || item.domain,
+            description: `Brand domain (${item.domain})`,
+            engine: 'Brand Index',
+            domain: item.domain,
+          });
+        }
+      }
+    } catch {
+      // ignore network error
+    }
+
+    if (candidates.length === 0) {
+      const slug = query.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!slug) throw new Error(`No matching website found for "${query}".`);
+      const fallbackUrl = `https://${slug}.com/`;
+      candidates.push({
+        url: fallbackUrl,
+        title: query,
+        engine: 'Direct Guess',
+        domain: `${slug}.com`,
+      });
+    }
+
+    return {
+      query,
+      isDirectUrl: false,
+      resolvedUrl: candidates[0].url,
+      title: candidates[0].title,
+      description: candidates[0].description,
+      matchedEngine: candidates[0].engine,
+      enginesSearched: ['Brand Index'],
+      results: candidates,
+    };
   },
 
   aiUnavailable: (): never => {

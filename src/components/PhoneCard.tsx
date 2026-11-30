@@ -23,6 +23,7 @@ import type {
 import { api, isStaticMode } from '../lib/api.ts';
 import { enqueueAiBrowseStep } from '../lib/aiQueue.ts';
 import { formatDuration } from '../lib/format.ts';
+import { looksLikeUrlOrDomain } from '../lib/urlInput.ts';
 import { ResourceSparkline } from './ResourceSparkline.tsx';
 import type { LayoutMode, ScaleMode } from './WorkspaceToolbar.tsx';
 
@@ -739,7 +740,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
           </div>
         )}
 
-        {/* Per-device URL bar */}
+        {/* Per-device URL or website search bar */}
         <form
           onSubmit={handleGo}
           className={`flex items-center gap-1.5 ${isListLayout ? '' : 'order-3'}`}
@@ -748,15 +749,15 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
-            aria-label={`URL for ${device.name}`}
-            placeholder="https://example.com"
+            aria-label={`URL or website name for ${device.name}`}
+            placeholder="URL or website name (e.g. Nike)"
             className="flex-1 min-w-0 min-h-[40px] px-2.5 text-xs font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
           />
           <button
             type="submit"
             className="min-h-[40px] px-3 text-xs font-medium bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Go
+            {urlInput.trim() && !looksLikeUrlOrDomain(urlInput) ? 'Search' : 'Go'}
           </button>
           <button
             type="button"
