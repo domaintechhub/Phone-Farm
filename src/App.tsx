@@ -6,15 +6,25 @@ import type {
   DevicePlatform,
   DeviceSession,
   HeartbeatBatchItem,
+  HeartbeatLeadEventInput,
   HeartbeatPayload,
+  LeadContactInfo,
+  LeadEventType,
   LoadMode,
+  MemoryMitigationType,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
   SessionPreset,
   ToastMessage,
+  TrafficAttributionInput,
 } from './types.ts';
 import { api, apiPrefix, isStaticMode, localBackend } from './lib/api.ts';
+import {
+  computeLiveFrameBudget,
+  createClientMemoryMonitor,
+  readBrowserHeapRatio,
+} from './lib/memoryMonitor.ts';
 import { extractHeartbeatResourceFields } from './lib/resourceMetrics.ts';
 import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
 import { Header, type ActiveSection } from './components/Header.tsx';
@@ -63,6 +73,13 @@ export default function App() {
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
   const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
   const [manualWakeIds, setManualWakeIds] = useState<string[]>([]);
+  const [liveFrameBudget, setLiveFrameBudget] = useState<number>(MAX_LIVE_FRAMES);
+  const [memoryActions, setMemoryActions] = useState<
+    Record<string, { type: MemoryMitigationType; nonce: number }>
+  >({});
+  const memoryActionsRef = useRef(memoryActions);
+  memoryActionsRef.current = memoryActions;
+  const memoryMonitorRef = useRef(createClientMemoryMonitor());
   const cardElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
 
@@ -157,13 +174,41 @@ export default function App() {
 
   const pendingHeartbeatsRef = useRef<Map<string, HeartbeatBatchItem>>(new Map());
 
+  const applyMitigationDispatches = useCallback(
+    (
+      list: Array<{ id: string; action: MemoryMitigationType; nonce: number }>
+    ) => {
+      if (list.length === 0) return;
+      setMemoryActions((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const item of list) {
+          const cur = next[item.id];
+          if (!cur || item.nonce > cur.nonce) {
+            next[item.id] = { type: item.action, nonce: item.nonce };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     const flush = () => {
       const pending = pendingHeartbeatsRef.current;
       if (pending.size === 0) return;
       const batch = Array.from(pending.values());
       pending.clear();
-      void api.heartbeatBatch(batch).catch(() => {});
+      void api
+        .heartbeatBatch(batch)
+        .then((res) => {
+          if (res?.mitigations && res.mitigations.length > 0) {
+            applyMitigationDispatches(res.mitigations);
+          }
+        })
+        .catch(() => {});
     };
 
     const timer = window.setInterval(flush, 1200);
@@ -171,7 +216,77 @@ export default function App() {
       window.clearInterval(timer);
       flush();
     };
-  }, [endpointVersion]);
+  }, [endpointVersion, applyMitigationDispatches]);
+
+  // Memory monitoring loop: processes server memoryGuard directives, checks device samples,
+  // adapts live iframe budget for 1000+ concurrent devices, and triggers server sweeps under pressure.
+  const devicesLengthRef = useRef(0);
+  devicesLengthRef.current = devices.length;
+
+  useEffect(() => {
+    let lastSweepAt = 0;
+    const runCheck = () => {
+      const heapRatio = readBrowserHeapRatio();
+      const nextBudget = computeLiveFrameBudget(devicesLengthRef.current, heapRatio);
+      setLiveFrameBudget((prev) => (prev === nextBudget ? prev : nextBudget));
+
+      const now = Date.now();
+      if (
+        ((typeof heapRatio === 'number' && heapRatio >= 0.8) ||
+          devicesLengthRef.current >= 900) &&
+        now - lastSweepAt >= 20_000
+      ) {
+        lastSweepAt = now;
+        if (typeof heapRatio === 'number' && heapRatio >= 0.8) {
+          setManualWakeIds((prev) => (prev.length > nextBudget ? prev.slice(0, nextBudget) : prev));
+        }
+        void api.sweepMemory().catch(() => {});
+      }
+    };
+
+    runCheck();
+    const timer = window.setInterval(runCheck, 5000);
+    return () => window.clearInterval(timer);
+  }, [devices.length]);
+
+  useEffect(() => {
+    if (!realtime?.activeSessions || realtime.activeSessions.length === 0) return;
+    const monitor = memoryMonitorRef.current;
+    const toDispatch: Array<{ id: string; action: MemoryMitigationType; nonce: number }> = [];
+
+    for (const s of realtime.activeSessions) {
+      const fromServer = monitor.processServerGuard(s.id, s.memoryGuard, s.latestResource);
+      if (fromServer && s.memoryGuard?.pendingAction) {
+        toDispatch.push({
+          id: s.id,
+          action: fromServer.action,
+          nonce: s.memoryGuard.pendingAction.nonce,
+        });
+        continue;
+      }
+
+      if (!s.memoryGuard?.pendingAction && s.latestResource) {
+        const localTrigger = monitor.evaluateLocalSample(s.id, s.latestResource);
+        if (localTrigger) {
+          const nextNonce = (memoryActionsRef.current[s.id]?.nonce ?? 0) + 1;
+          toDispatch.push({
+            id: s.id,
+            action: localTrigger.action,
+            nonce: nextNonce,
+          });
+          if (localTrigger.action === 'soft_refresh') {
+            void api.softRefreshDevice(s.id).catch(() => {});
+          } else {
+            void api.clearDeviceCache(s.id).catch(() => {});
+          }
+        }
+      }
+    }
+
+    if (toDispatch.length > 0) {
+      applyMitigationDispatches(toDispatch);
+    }
+  }, [realtime, applyMitigationDispatches]);
 
   const handleHeartbeat = useCallback(
     (id: string, payload: HeartbeatPayload) => {
@@ -239,6 +354,11 @@ export default function App() {
           memory?: number;
           memMb?: number;
           resourceSample?: HeartbeatPayload['resourceSample'];
+          type?: LeadEventType;
+          label?: string;
+          reason?: string;
+          contact?: LeadContactInfo;
+          timestamp?: number;
         };
       } | null;
       if (!data || data.source !== 'phonefarm-frame' || !data.sessionId) return;
@@ -251,6 +371,17 @@ export default function App() {
           .navigate(targetId, targetUrl)
           .then((res) => {
             setDevices((prev) => prev.map((d) => (d.id === targetId ? res.device : d)));
+          })
+          .catch(() => {});
+      } else if (data.type === 'lead_event' && data.payload?.type) {
+        void api
+          .recordLeadEvent(targetId, {
+            type: data.payload.type,
+            label: data.payload.label,
+            url: data.payload.url,
+            reason: data.payload.reason,
+            contact: data.payload.contact,
+            timestamp: data.payload.timestamp,
           })
           .catch(() => {});
       } else if (data.type === 'loaded') {
@@ -355,9 +486,10 @@ export default function App() {
     mixModels?: boolean;
     wdaBase?: string;
     adbBridge?: string;
+    attribution?: TrafficAttributionInput;
   }) => {
     const normalized = normalizeUrlInput(payload.url) || 'https://example.com';
-    const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(250, payload.count ?? 1)) : 1;
+    const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(1200, payload.count ?? 1)) : 1;
 
     if (payload.kind === 'emulated' && qty > 1) {
       const res = await api.addEmulatedBatch({
@@ -366,6 +498,7 @@ export default function App() {
         model: payload.model,
         mixModels: Boolean(payload.mixModels),
         url: normalized,
+        ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
       setDevices((prev) => [...prev, ...res.devices]);
       setPlatformFilter('all');
@@ -382,18 +515,21 @@ export default function App() {
         platform: payload.platform,
         model: payload.model,
         url: normalized,
+        ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
     } else if (payload.platform === 'android') {
       res = await api.addAndroidReal({
         url: normalized,
         adb_bridge: payload.adbBridge,
         model: payload.model,
+        ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
     } else {
       res = await api.addIosReal({
         wda_base: payload.wdaBase || 'http://127.0.0.1:8100',
         model: payload.model,
         url: normalized,
+        ...(payload.attribution ? { attribution: payload.attribution } : {}),
       });
     }
     setDevices((prev) => [...prev, res.device]);
@@ -404,6 +540,34 @@ export default function App() {
     pushToast('success', `Launched ${res.device.name}`);
   };
 
+  const handleRecordLeadEvent = useCallback(
+    async (sessionId: string, payload: HeartbeatLeadEventInput) => {
+      try {
+        await api.recordLeadEvent(sessionId, payload);
+        pushToast('success', `Recorded ${payload.type.replace(/_/g, ' ')}`);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to record lead event');
+      }
+    },
+    [pushToast]
+  );
+
+  const handleAutoQualifyLeads = useCallback(async () => {
+    try {
+      const res = await api.autoQualifyLeads();
+      if (res.qualifiedCount > 0) {
+        pushToast(
+          'success',
+          `Qualified ${res.qualifiedCount} engaged ${res.qualifiedCount === 1 ? 'lead' : 'leads'}`
+        );
+      } else {
+        pushToast('info', 'No pending engaged leads met qualification thresholds');
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to qualify leads');
+    }
+  }, [pushToast]);
+
   const handleRemoveDevice = useCallback(
     async (id: string) => {
       setDevices((prev) => {
@@ -413,6 +577,13 @@ export default function App() {
       });
       setFocusedDeviceId((cur) => (cur === id ? null : cur));
       setManualWakeIds((prev) => prev.filter((w) => w !== id));
+      memoryMonitorRef.current.markDeviceRemoved(id);
+      setMemoryActions((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       try {
         await api.removeSession(id);
       } catch {
@@ -431,6 +602,8 @@ export default function App() {
     setDevices([]);
     setFocusedDeviceId(null);
     setManualWakeIds([]);
+    setMemoryActions({});
+    memoryMonitorRef.current.resetAll();
     try {
       await api.clearSessions();
       pushToast('info', 'Cleared all devices');
@@ -475,9 +648,14 @@ export default function App() {
     setFocusedDeviceId((cur) => (cur === id ? null : id));
   }, []);
 
-  const handleWakeFrame = useCallback((id: string) => {
-    setManualWakeIds((prev) => [id, ...prev.filter((item) => item !== id)].slice(0, MAX_LIVE_FRAMES));
-  }, []);
+  const handleWakeFrame = useCallback(
+    (id: string) => {
+      setManualWakeIds((prev) =>
+        [id, ...prev.filter((item) => item !== id)].slice(0, liveFrameBudget)
+      );
+    },
+    [liveFrameBudget]
+  );
 
   const handleOpenAll = async () => {
     const url = normalizeUrlInput(globalUrl);
@@ -729,11 +907,11 @@ export default function App() {
     [devices, focusedDeviceId, platformFilter]
   );
 
-  // Budget live iframe instances to MAX_LIVE_FRAMES (prioritizing focused + on-screen cards)
-  // so 100+ devices remain fast and never exhaust browser tab memory.
+  // Budget live iframe instances dynamically (prioritizing focused + on-screen cards)
+  // so 1000+ concurrent devices remain fast and never exhaust browser tab memory.
   const activeFrameIds = useMemo(() => {
     const active = new Set<string>();
-    if (visibleDevices.length <= MAX_LIVE_FRAMES) {
+    if (visibleDevices.length <= liveFrameBudget) {
       for (const d of visibleDevices) active.add(d.id);
       return active;
     }
@@ -742,20 +920,20 @@ export default function App() {
       active.add(focusedDeviceId);
     }
     for (const id of manualWakeIds) {
-      if (active.size >= MAX_LIVE_FRAMES) break;
+      if (active.size >= liveFrameBudget) break;
       if (visibleSet.has(id)) active.add(id);
     }
     for (const d of visibleDevices) {
-      if (active.size >= MAX_LIVE_FRAMES) break;
+      if (active.size >= liveFrameBudget) break;
       if (inViewIds.has(d.id)) active.add(d.id);
     }
     if (active.size === 0) {
-      for (const d of visibleDevices.slice(0, MAX_LIVE_FRAMES)) {
+      for (const d of visibleDevices.slice(0, liveFrameBudget)) {
         active.add(d.id);
       }
     }
     return active;
-  }, [visibleDevices, focusedDeviceId, manualWakeIds, inViewIds]);
+  }, [visibleDevices, focusedDeviceId, manualWakeIds, inViewIds, liveFrameBudget]);
 
   return (
     <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-[#0b0e14] text-neutral-900 dark:text-neutral-100">
@@ -908,6 +1086,7 @@ export default function App() {
                       liveSession={liveSession}
                       serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
                       frameActive={activeFrameIds.has(device.id)}
+                      memoryAction={memoryActions[device.id] ?? null}
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}
                       aiInstruction={aiInstruction}
@@ -930,7 +1109,13 @@ export default function App() {
 
       {activeSection === 'analytics' && (
         <main className="flex-1">
-          <AnalyticsPanel realtime={realtime} sseConnected={sseConnected} />
+          <AnalyticsPanel
+            realtime={realtime}
+            sseConnected={sseConnected}
+            onOpenAddDevice={() => setIsAddOpen(true)}
+            onRecordLeadEvent={handleRecordLeadEvent}
+            onAutoQualifyLeads={handleAutoQualifyLeads}
+          />
         </main>
       )}
 

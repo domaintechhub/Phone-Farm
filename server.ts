@@ -14,13 +14,32 @@ import type {
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatLeadEventInput,
+  LeadEventType,
   LinkPresenceSummary,
   LoadMode,
+  MemoryMitigationType,
+  PageCtaOption,
+  PageFormOption,
   PageLinkOption,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  TrafficAttributionInput,
 } from './src/types.ts';
+import {
+  appendAttributionToUrl,
+  applyLeadEventToSession,
+  autoQualifyEngagedLeads,
+  computeLeadAnalytics,
+  maybeAutoQualifySession,
+  resolveTrafficAttribution,
+} from './src/lib/leadAnalytics.ts';
+import {
+  classifyMemoryPressure,
+  evaluateDeviceMemory,
+  trimNonEssentialDeviceState,
+} from './src/lib/memoryMonitor.ts';
 import {
   appendResourceSample,
   extractResourceSample,
@@ -731,6 +750,14 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
             latestResource: resourceHistory[resourceHistory.length - 1],
           }
         : {}),
+      ...(session.memoryGuard &&
+      (session.memoryGuard.level !== 'normal' ||
+        session.memoryGuard.cleanupCount > 0 ||
+        session.memoryGuard.pendingAction)
+        ? { memoryGuard: session.memoryGuard }
+        : {}),
+      channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
+      leadStage: session.leadStage || 'visitor',
     });
   }
 
@@ -769,6 +796,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     byUrl,
     activeSessions,
     recentHits: recentHits.slice(0, 20),
+    leadAnalytics: computeLeadAnalytics(sessions.values(), now, getEffectiveStatusAndPendingMs),
   };
 }
 
@@ -798,7 +826,7 @@ function flushBroadcastRealtime() {
 
 function broadcastRealtime(immediate = false) {
   if (sseClients.size === 0) return;
-  const minIntervalMs = sessions.size > 15 ? 650 : 220;
+  const minIntervalMs = sessions.size > 200 ? 1200 : sessions.size > 15 ? 650 : 220;
   const elapsed = Date.now() - lastBroadcastAt;
   if (immediate || elapsed >= minIntervalMs) {
     flushBroadcastRealtime();
@@ -940,7 +968,12 @@ async function fetchTargetHtmlCached(
   }
 }
 
-function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string): string {
+function injectBridgeIntoHtml(
+  html: string,
+  baseUrl: string,
+  sessionId: string,
+  referrerUrl = ''
+): string {
   const $ = cheerio.load(html);
   $('meta[http-equiv="Content-Security-Policy"]').remove();
 
@@ -960,6 +993,16 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
   var SID = ${safeInlineJson(sessionId)};
   var HOST = ${safeInlineJson(targetHost)};
   var TARGET_PATH = ${safeInlineJson(targetPathSearchHash)};
+  var REFERRER = ${safeInlineJson(referrerUrl)};
+
+  if (REFERRER) {
+    try {
+      Object.defineProperty(document, 'referrer', {
+        configurable: true,
+        get: function() { return REFERRER; }
+      });
+    } catch (e) {}
+  }
 
   // Align SPA pathname without reloading so client routers render the target route
   try {
@@ -1153,10 +1196,38 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     }
   }
 
+  var LEAD_CTA_RE = /contact|quote|demo|book|schedule|sign\\s*up|signup|get\\s*started|inquir|enquir|request|consult|apply|trial|callback|lead|whatsapp|wa\\.me|call|phone|hire|talk|chat|message|pricing|estimate|appointment|register|subscribe|join|reserve|free|proposal|audit|order|get\\s*in\\s*touch|reach\\s*out/i;
+
+  function isSearchField(el) {
+    if (!el) return false;
+    var fType = (el.getAttribute && (el.getAttribute('type') || '').toLowerCase()) || '';
+    if (fType === 'search') return true;
+    var role = (el.getAttribute && (el.getAttribute('role') || '').toLowerCase()) || '';
+    if (role === 'searchbox') return true;
+    var hint = ((el.getAttribute && el.getAttribute('name')) || '') + ' ' + ((el.getAttribute && el.getAttribute('id')) || '') + ' ' + ((el.getAttribute && el.getAttribute('placeholder')) || '');
+    return /^(s|q|search|query)$/i.test(hint.trim()) || /\\bsearch\\b/i.test(hint);
+  }
+
+  function isSearchForm(form) {
+    if (!form) return false;
+    var role = (form.getAttribute && (form.getAttribute('role') || '').toLowerCase()) || '';
+    if (role === 'search') return true;
+    var action = (form.getAttribute && (form.getAttribute('action') || '').toLowerCase()) || '';
+    if (/\\bsearch\\b|\\?s=/.test(action)) return true;
+    try {
+      var inputs = form.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select');
+      if (inputs.length === 1 && isSearchField(inputs[0])) return true;
+    } catch (e) {}
+    return false;
+  }
+
   function extractPageContext() {
     var textSnippet = '';
     var links = [];
+    var ctas = [];
+    var forms = [];
     var seenHref = Object.create(null);
+    var seenCta = Object.create(null);
     try {
       var rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
       textSnippet = rawText.replace(/\\s+/g, ' ').trim().slice(0, 1000);
@@ -1180,12 +1251,49 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
         } catch (err) {}
       }
     } catch (e) {}
+    try {
+      var ctaNodes = document.querySelectorAll('a[href], button, [role="button"]');
+      for (var ci = 0; ci < ctaNodes.length && ctas.length < 12; ci++) {
+        var cEl = ctaNodes[ci];
+        var cHref = cEl.getAttribute ? (cEl.getAttribute('href') || '') : '';
+        var cText = (cEl.innerText || cEl.textContent || cEl.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (!cText && !cHref) continue;
+        var isDirectContact = cHref.indexOf('tel:') === 0 || cHref.indexOf('mailto:') === 0 || cHref.indexOf('wa.me') !== -1;
+        if (!isDirectContact && !LEAD_CTA_RE.test(cText + ' ' + cHref)) continue;
+        var absCtaHref = undefined;
+        if (cHref && cHref.charAt(0) !== '#' && cHref.indexOf('javascript:') !== 0) {
+          try {
+            absCtaHref = isDirectContact ? cHref : new URL(cHref, BASE_URL).href;
+          } catch (err) {}
+        }
+        var cKey = (cText || absCtaHref || '').slice(0, 80);
+        if (cKey && !seenCta[cKey]) {
+          seenCta[cKey] = true;
+          ctas.push({ text: (cText || 'Contact CTA').slice(0, 80), ...(absCtaHref ? { href: absCtaHref } : {}) });
+        }
+      }
+    } catch (e) {}
+    try {
+      var formNodes = document.querySelectorAll('form');
+      for (var fi = 0; fi < formNodes.length && forms.length < 6; fi++) {
+        var fEl = formNodes[fi];
+        if (isSearchForm(fEl)) continue;
+        var fFields = fEl.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select');
+        if (!fFields || fFields.length === 0) continue;
+        var fLabel = (fEl.getAttribute('aria-label') || fEl.getAttribute('name') || fEl.getAttribute('id') || 'Lead form').replace(/\\s+/g, ' ').trim().slice(0, 80);
+        var hasEmail = Boolean(fEl.querySelector('input[type="email"], input[name*="email" i]'));
+        var hasPhone = Boolean(fEl.querySelector('input[type="tel"], input[name*="phone" i], input[name*="tel" i]'));
+        forms.push({ label: fLabel, hasEmail: hasEmail, hasPhone: hasPhone });
+      }
+    } catch (e) {}
     return {
       url: BASE_URL,
       title: document.title || '',
       scrollPercent: getScrollPercent(),
       textSnippet: textSnippet,
-      links: links
+      links: links,
+      ctas: ctas,
+      forms: forms
     };
   }
 
@@ -1230,8 +1338,147 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
     } catch (e) {}
   }
 
+  var formStartedSent = false;
+  var lastLeadSubmitAt = 0;
+
+  function emitLeadEvent(type, label, reason, contact) {
+    notifyParent('lead_event', {
+      type: type,
+      label: label ? String(label).slice(0, 120) : '',
+      url: BASE_URL,
+      reason: reason ? String(reason).slice(0, 140) : undefined,
+      contact: contact || undefined,
+      timestamp: Date.now()
+    });
+  }
+
+  function extractFormContact(form, formLabel) {
+    var out = {};
+    if (formLabel) out.formName = String(formLabel).slice(0, 80);
+    try {
+      if (!form || !form.querySelectorAll) return out;
+      var fields = form.querySelectorAll('input, textarea, select');
+      for (var i = 0; i < fields.length && i < 30; i++) {
+        var f = fields[i];
+        var fType = (f.getAttribute('type') || '').toLowerCase();
+        if (fType === 'password' || fType === 'hidden' || fType === 'submit' || fType === 'button') continue;
+        var val = (f.value || '').trim();
+        if (!val) continue;
+        var hint = ((f.getAttribute('name') || '') + ' ' + (f.getAttribute('id') || '') + ' ' + (f.getAttribute('placeholder') || '') + ' ' + (f.getAttribute('autocomplete') || '')).toLowerCase();
+        if ((fType === 'email' || hint.indexOf('email') !== -1) && !out.email) {
+          out.email = val.slice(0, 120);
+        } else if ((fType === 'tel' || /phone|mobile|tel/.test(hint)) && !out.phone) {
+          out.phone = val.slice(0, 40);
+        } else if (/company|org|business/.test(hint) && !out.company) {
+          out.company = val.slice(0, 80);
+        } else if (/name|full_name|first/.test(hint) && !out.name) {
+          out.name = val.slice(0, 80);
+        }
+      }
+    } catch (e) {}
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  function getFormLabel(form, fallback) {
+    return (form && (form.getAttribute('aria-label') || form.getAttribute('name') || form.getAttribute('id'))) || fallback || 'Lead form';
+  }
+
+  function emitFormStartOnce(form, fallbackLabel) {
+    if (formStartedSent) return;
+    if (form && isSearchForm(form)) return;
+    formStartedSent = true;
+    emitLeadEvent('form_start', getFormLabel(form, fallbackLabel || 'Lead form'));
+  }
+
+  function emitLeadSubmit(form, fallbackLabel) {
+    if (form && isSearchForm(form)) return;
+    var now = Date.now();
+    if (now - lastLeadSubmitAt < 1500) return;
+    lastLeadSubmitAt = now;
+    var formLabel = getFormLabel(form, fallbackLabel || 'Form submitted');
+    emitFormStartOnce(form, formLabel);
+    emitLeadEvent('generate_lead', formLabel, undefined, extractFormContact(form, formLabel));
+  }
+
+  function mapGa4EventName(name) {
+    if (!name || typeof name !== 'string') return null;
+    var low = name.toLowerCase();
+    if (low === 'generate_lead' || low === 'form_submit' || low === 'sign_up' || low === 'contact' || low === 'lead' || low === 'submit_form' || low === 'conversion' || low === 'book_appointment' || low === 'request_quote') return 'generate_lead';
+    if (low === 'qualify_lead' || low === 'working_lead' || low === 'qualified_lead') return 'qualify_lead';
+    if (low === 'close_convert_lead' || low === 'purchase') return 'close_convert_lead';
+    if (low === 'disqualify_lead') return 'disqualify_lead';
+    if (low === 'close_unconvert_lead') return 'close_unconvert_lead';
+    if (low === 'form_start') return 'form_start';
+    return null;
+  }
+
+  // Observe GA4 / GTM dataLayer events cleanly without interfering with target scripts
+  try {
+    window.dataLayer = window.dataLayer || [];
+    var origPush = window.dataLayer.push;
+    window.dataLayer.push = function() {
+      for (var i = 0; i < arguments.length; i++) {
+        var entry = arguments[i];
+        if (entry && typeof entry === 'object') {
+          var evName = entry.event || (Array.isArray(entry) && entry[0] === 'event' ? entry[1] : null);
+          var mapped = mapGa4EventName(evName);
+          if (mapped) {
+            emitLeadEvent(mapped, String(evName), entry.disqualification_reason || entry.reason);
+          }
+        }
+      }
+      return origPush.apply(this, arguments);
+    };
+  } catch (e) {}
+
+  function onFieldInteract(e) {
+    var el = e.target;
+    if (!el || formStartedSent) return;
+    var tag = (el.tagName || '').toLowerCase();
+    if ((tag === 'input' || tag === 'textarea' || tag === 'select') && !isSearchField(el)) {
+      var fType = (el.getAttribute && (el.getAttribute('type') || '').toLowerCase()) || '';
+      if (fType === 'hidden' || fType === 'submit' || fType === 'button') return;
+      var form = el.closest ? el.closest('form') : null;
+      if (form && isSearchForm(form)) return;
+      emitFormStartOnce(form, 'Lead form');
+    }
+  }
+
+  document.addEventListener('focusin', onFieldInteract, true);
+  document.addEventListener('input', onFieldInteract, true);
+
+  document.addEventListener('submit', function(e) {
+    pendingInteractions += 1;
+    emitLeadSubmit(e.target, 'Form submitted');
+  }, true);
+
   document.addEventListener('click', function(e) {
     pendingInteractions += 1;
+    var cta = e.target && e.target.closest ? e.target.closest('a, button, [role="button"], input[type="submit"], input[type="button"]') : null;
+    if (cta) {
+      var ctaHref = cta.getAttribute ? (cta.getAttribute('href') || '') : '';
+      var ctaText = ((cta.innerText || cta.textContent || cta.value || cta.getAttribute('aria-label') || '') + ' ' + ctaHref).trim();
+      if (ctaHref.indexOf('tel:') === 0 || ctaHref.indexOf('mailto:') === 0 || ctaHref.indexOf('wa.me') !== -1 || LEAD_CTA_RE.test(ctaText)) {
+        emitLeadEvent('cta_click', (cta.innerText || cta.textContent || cta.value || ctaHref || 'Lead CTA').replace(/\\s+/g, ' ').trim());
+      }
+      var parentForm = cta.closest ? cta.closest('form') : null;
+      if (parentForm && !isSearchForm(parentForm)) {
+        var btnType = (cta.getAttribute && (cta.getAttribute('type') || '').toLowerCase()) || '';
+        var btnLabel = (cta.innerText || cta.textContent || cta.value || '').trim();
+        if (btnType === 'submit' || /submit|send|book|request|quote|subscribe|register|apply|confirm|finish|contact|start/i.test(btnLabel)) {
+          var filled = false;
+          try {
+            var inputs = parentForm.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select');
+            for (var fi = 0; fi < inputs.length; fi++) {
+              if ((inputs[fi].value || '').trim()) { filled = true; break; }
+            }
+          } catch (err) {}
+          if (filled) {
+            emitLeadSubmit(parentForm, btnLabel || 'Form submitted');
+          }
+        }
+      }
+    }
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (a) {
       var href = a.getAttribute('href');
@@ -1326,6 +1573,39 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       });
     } else if (d.type === 'request_context') {
       notifyParent('context', extractPageContext());
+    } else if (d.type === 'clear_non_essential_cache') {
+      if (activeScrollRaf) {
+        cancelAnimationFrame(activeScrollRaf);
+        activeScrollRaf = 0;
+      }
+      try {
+        var prefix = '__pf_' + SESSION_ID + '_';
+        if (window.localStorage) {
+          var lsDrop = [];
+          for (var li = 0; li < window.localStorage.length; li++) {
+            var lk = window.localStorage.key(li);
+            if (lk && lk.indexOf(prefix) === 0 && lk.indexOf('__pf_jar_') !== 0) {
+              lsDrop.push(lk);
+            }
+          }
+          for (var lj = 0; lj < lsDrop.length; lj++) {
+            window.localStorage.removeItem(lsDrop[lj]);
+          }
+        }
+        if (window.sessionStorage) {
+          var ssDrop = [];
+          for (var si = 0; si < window.sessionStorage.length; si++) {
+            var sk = window.sessionStorage.key(si);
+            if (sk && sk.indexOf(prefix) === 0) {
+              ssDrop.push(sk);
+            }
+          }
+          for (var sj = 0; sj < ssDrop.length; sj++) {
+            window.sessionStorage.removeItem(ssDrop[sj]);
+          }
+        }
+      } catch (e) {}
+      notifyParent('cache_cleared', { clearedAt: Date.now() });
     } else if (d.type === 'ai_click_url' && d.url) {
       dispatchHumanSignal();
       var matched = null;
@@ -1348,7 +1628,75 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
           matched.click();
         }, 250);
       } else {
+        if (LEAD_CTA_RE.test(d.url)) {
+          emitLeadEvent('cta_click', d.label || d.url);
+        }
         notifyParent('navigate', { url: d.url });
+      }
+    } else if (d.type === 'ai_click_cta') {
+      dispatchHumanSignal();
+      pendingInteractions += 1;
+      var ctaMatch = null;
+      try {
+        var cCandidates = document.querySelectorAll('a[href], button, [role="button"]');
+        var wantLabel = (d.label || '').toLowerCase();
+        for (var k = 0; k < cCandidates.length; k++) {
+          var cand = cCandidates[k];
+          var cHref = cand.getAttribute ? (cand.getAttribute('href') || '') : '';
+          var cTxt = (cand.innerText || cand.textContent || cand.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+          if (d.url && cHref) {
+            try {
+              if (new URL(cHref, BASE_URL).href === d.url) { ctaMatch = cand; break; }
+            } catch (err) {}
+          }
+          if (wantLabel && cTxt.toLowerCase().indexOf(wantLabel) !== -1) { ctaMatch = cand; break; }
+          if (!ctaMatch && (cHref.indexOf('tel:') === 0 || cHref.indexOf('mailto:') === 0 || LEAD_CTA_RE.test(cTxt + ' ' + cHref))) {
+            ctaMatch = cand;
+          }
+        }
+      } catch (e) {}
+      if (ctaMatch) {
+        ctaMatch.scrollIntoView && ctaMatch.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setTimeout(function() {
+          ctaMatch.click();
+        }, 220);
+      } else {
+        emitLeadEvent('cta_click', d.label || d.url || 'Lead CTA');
+        if (d.url && d.url !== BASE_URL) {
+          notifyParent('navigate', { url: d.url });
+        }
+      }
+    } else if (d.type === 'ai_interact_form') {
+      dispatchHumanSignal();
+      pendingInteractions += 1;
+      var targetForm = null;
+      try {
+        var allForms = document.querySelectorAll('form');
+        for (var fi = 0; fi < allForms.length; fi++) {
+          if (!isSearchForm(allForms[fi])) {
+            targetForm = allForms[fi];
+            break;
+          }
+        }
+      } catch (e) {}
+      if (targetForm) {
+        targetForm.scrollIntoView && targetForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        try {
+          var firstInput = targetForm.querySelector('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select');
+          if (firstInput && firstInput.focus) firstInput.focus();
+        } catch (e) {}
+        if (d.submit) {
+          emitLeadSubmit(targetForm, d.label || 'Lead form');
+        } else {
+          emitFormStartOnce(targetForm, d.label || 'Lead form');
+        }
+      } else {
+        if (d.submit) {
+          emitFormStartOnce(null, d.label || 'Lead form');
+          emitLeadEvent('generate_lead', d.label || 'Lead form', undefined, d.label ? { formName: String(d.label).slice(0, 80) } : undefined);
+        } else {
+          emitFormStartOnce(null, d.label || 'Lead form');
+        }
       }
     }
   });
@@ -1531,9 +1879,12 @@ async function startServer() {
     url: string;
     loadMode?: LoadMode;
     wdaBase?: string;
+    attribution?: TrafficAttributionInput;
     skipBroadcast?: boolean;
   }): DeviceSession {
     const now = Date.now();
+    const attributedUrl = appendAttributionToUrl(opts.url, opts.attribution);
+    const attribution = resolveTrafficAttribution(attributedUrl, opts.attribution);
     const session: DeviceSession = {
       id: createSessionId(),
       name: opts.name,
@@ -1542,8 +1893,12 @@ async function startServer() {
       osVersion: opts.spec.osVersion,
       kind: opts.kind,
       screen: opts.spec.screen,
-      current_url: opts.url,
-      history: [opts.url],
+      current_url: attributedUrl,
+      landingUrl: attributedUrl,
+      firstAttribution: attribution,
+      sessionAttribution: attribution,
+      leadStage: 'visitor',
+      history: [attributedUrl],
       historyIndex: 0,
       loadMode: opts.loadMode === 'direct' ? 'direct' : 'proxy',
       ...(opts.wdaBase ? { wda_base: opts.wdaBase } : {}),
@@ -1558,7 +1913,7 @@ async function startServer() {
       interactions: 0,
     };
     sessions.set(session.id, session);
-    recordLinkVisit(session, opts.url, [], 'open', opts.skipBroadcast);
+    recordLinkVisit(session, attributedUrl, [], 'open', opts.skipBroadcast);
     return session;
   }
 
@@ -1567,6 +1922,10 @@ async function startServer() {
     const spec = getModelSpec(platform, req.body?.model);
     const url = normalizeUrl(req.body?.url);
     const loadMode: LoadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
+    const attribution =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
     const session = createDeviceSession({
       name: `${spec.model} #${sessions.size + 1}`,
       platform,
@@ -1574,21 +1933,30 @@ async function startServer() {
       kind: 'emulated',
       url,
       loadMode,
+      attribution,
     });
     res.status(201).json({ device: session });
   });
 
   app.post('/api/devices/batch', (req, res) => {
     const rawItems = Array.isArray(req.body?.devices) ? req.body.devices : null;
+    const batchAttribution =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
     const created: DeviceSession[] = [];
 
     if (rawItems) {
-      const capped = rawItems.slice(0, 300);
+      const capped = rawItems.slice(0, 1500);
       for (const item of capped) {
         const platform: DevicePlatform = item?.platform === 'ios' ? 'ios' : 'android';
         const spec = getModelSpec(platform, typeof item?.model === 'string' ? item.model : undefined);
         const url = normalizeUrl(typeof item?.url === 'string' ? item.url : undefined);
         const loadMode: LoadMode = item?.loadMode === 'direct' ? 'direct' : 'proxy';
+        const itemAttribution =
+          item?.attribution && typeof item.attribution === 'object'
+            ? (item.attribution as TrafficAttributionInput)
+            : batchAttribution;
         created.push(
           createDeviceSession({
             name: `${spec.model} #${sessions.size + 1}`,
@@ -1597,13 +1965,14 @@ async function startServer() {
             kind: 'emulated',
             url,
             loadMode,
+            attribution: itemAttribution,
             skipBroadcast: true,
           })
         );
       }
     } else {
       const rawCount = Number(req.body?.count ?? 1);
-      const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(300, Math.round(rawCount))) : 1;
+      const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(1500, Math.round(rawCount))) : 1;
       const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
       const mixModels = Boolean(req.body?.mixModels);
       const url = normalizeUrl(req.body?.url);
@@ -1623,6 +1992,7 @@ async function startServer() {
             kind: 'emulated',
             url,
             loadMode,
+            attribution: batchAttribution,
             skipBroadcast: true,
           })
         );
@@ -1644,6 +2014,10 @@ async function startServer() {
       return;
     }
     const spec = getModelSpec('android', req.body?.model || 'Pixel 8');
+    const attribution =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
     const session = createDeviceSession({
       name: `${spec.model} (USB)`,
       platform: 'android',
@@ -1651,6 +2025,7 @@ async function startServer() {
       kind: 'real',
       url,
       wdaBase: adbBridge,
+      attribution,
     });
     res.status(201).json({ device: session });
   });
@@ -1674,6 +2049,10 @@ async function startServer() {
 
     const spec = getModelSpec('ios', req.body?.model || 'iPhone 15');
     const url = normalizeUrl(req.body?.url);
+    const attribution =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
     const session = createDeviceSession({
       name: `${spec.model} (WDA)`,
       platform: 'ios',
@@ -1681,6 +2060,7 @@ async function startServer() {
       kind: 'real',
       url,
       wdaBase,
+      attribution,
     });
     res.status(201).json({ device: session });
   });
@@ -1716,7 +2096,12 @@ async function startServer() {
 
   app.post('/api/sessions/navigate-all', (req, res) => {
     const now = Date.now();
-    const url = normalizeUrl(req.body?.url);
+    const attrInput =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
+    const url = appendAttributionToUrl(normalizeUrl(req.body?.url), attrInput);
+    const resolvedAttr = attrInput ? resolveTrafficAttribution(url, attrInput) : null;
     const canon = canonicalUrl(url);
     const updated: DeviceSession[] = [];
 
@@ -1727,6 +2112,9 @@ async function startServer() {
         session.historyIndex = session.history.length - 1;
       }
       session.current_url = url;
+      if (resolvedAttr) {
+        session.sessionAttribution = resolvedAttr;
+      }
       session.lastLoadedAt = now;
       session.pageStartedAt = now;
       session.activeBrowseMs = 0;
@@ -1774,7 +2162,14 @@ async function startServer() {
       return;
     }
     const now = Date.now();
-    const url = normalizeUrl(req.body?.url);
+    const attrInput =
+      req.body?.attribution && typeof req.body.attribution === 'object'
+        ? (req.body.attribution as TrafficAttributionInput)
+        : undefined;
+    const url = appendAttributionToUrl(normalizeUrl(req.body?.url), attrInput);
+    if (attrInput) {
+      session.sessionAttribution = resolveTrafficAttribution(url, attrInput);
+    }
     session.history = session.history.slice(0, session.historyIndex + 1);
     if (session.history[session.history.length - 1] !== url) {
       session.history.push(url);
@@ -1842,12 +2237,109 @@ async function startServer() {
     res.json({ ok: true, device: session });
   });
 
+  function evictProxyCacheForSession(session: DeviceSession): number {
+    let evicted = 0;
+    const key = `${session.platform}:${session.current_url}`;
+    if (proxyHtmlCache.delete(key)) evicted += 1;
+    return evicted;
+  }
+
+  function applySessionMemoryMitigation(
+    session: DeviceSession,
+    action: MemoryMitigationType,
+    reason: string,
+    now = Date.now()
+  ): { trimmed: number; nonce: number } {
+    let trimmed = trimNonEssentialDeviceState(session);
+    if (action === 'soft_refresh') {
+      trimmed += evictProxyCacheForSession(session);
+      sessionRecentUrls.delete(session.id);
+      sessionPageSteps.delete(session.id);
+      session.lastHeartbeatAt = now;
+    }
+    const prevCount = session.memoryGuard?.cleanupCount ?? 0;
+    const nonce = (session.memoryGuard?.pendingAction?.nonce ?? 0) + 1;
+    session.memoryGuard = {
+      level: classifyMemoryPressure(session.latestResource),
+      lastCacheClearAt: now,
+      lastSoftRefreshAt:
+        action === 'soft_refresh' ? now : session.memoryGuard?.lastSoftRefreshAt,
+      cleanupCount: prevCount + 1,
+      pendingAction: {
+        type: action,
+        nonce,
+        reason,
+        triggeredAt: now,
+      },
+    };
+    return { trimmed, nonce };
+  }
+
+  function sweepServerMemoryCaches(aggressive = false): {
+    clearedCaches: number;
+    softRefreshed: number;
+    trimmedItems: number;
+  } {
+    const now = Date.now();
+    let clearedCaches = 0;
+    let softRefreshed = 0;
+    let trimmedItems = 0;
+
+    // Trim expired or excess proxy cache entries
+    const maxProxyEntries = aggressive ? 15 : sessions.size >= 500 ? 25 : PROXY_CACHE_MAX;
+    for (const [k, entry] of proxyHtmlCache.entries()) {
+      if (now - entry.fetchedAt > (aggressive ? 10_000 : PROXY_CACHE_TTL_MS)) {
+        proxyHtmlCache.delete(k);
+        trimmedItems += 1;
+      }
+    }
+    while (proxyHtmlCache.size > maxProxyEntries) {
+      const oldest = proxyHtmlCache.keys().next().value;
+      if (!oldest) break;
+      proxyHtmlCache.delete(oldest);
+      trimmedItems += 1;
+    }
+
+    // Cap per-session recent URL history
+    for (const [sid, list] of sessionRecentUrls.entries()) {
+      if (!sessions.has(sid)) {
+        sessionRecentUrls.delete(sid);
+        trimmedItems += 1;
+      } else if (list.length > 4) {
+        sessionRecentUrls.set(sid, list.slice(-4));
+        trimmedItems += list.length - 4;
+      }
+    }
+
+    for (const session of sessions.values()) {
+      const evalRes = evaluateDeviceMemory({
+        sample: session.latestResource,
+        lastCacheClearAt: session.memoryGuard?.lastCacheClearAt,
+        lastSoftRefreshAt: session.memoryGuard?.lastSoftRefreshAt,
+        now,
+      });
+      if (evalRes.action === 'soft_refresh') {
+        const res = applySessionMemoryMitigation(session, 'soft_refresh', evalRes.reason, now);
+        softRefreshed += 1;
+        trimmedItems += res.trimmed;
+      } else if (evalRes.action === 'clear_cache') {
+        const res = applySessionMemoryMitigation(session, 'clear_cache', evalRes.reason, now);
+        clearedCaches += 1;
+        trimmedItems += res.trimmed;
+      } else if (aggressive || sessions.size >= 500) {
+        trimmedItems += trimNonEssentialDeviceState(session);
+      }
+    }
+
+    return { clearedCaches, softRefreshed, trimmedItems };
+  }
+
   function applySessionHeartbeat(
     session: DeviceSession,
     body: Record<string, unknown>,
     now: number,
     skipBroadcast = false
-  ) {
+  ): { action: MemoryMitigationType; reason: string; nonce: number } | null {
     const visible = Boolean(body?.visible);
     const pageLoaded = Boolean(body?.pageLoaded);
 
@@ -1865,14 +2357,51 @@ async function startServer() {
       if (cleanTitle) session.pageTitle = cleanTitle;
     }
 
+    if (Array.isArray(body?.leadEvents)) {
+      for (const rawEv of body.leadEvents.slice(0, 8)) {
+        if (rawEv && typeof rawEv === 'object' && typeof (rawEv as HeartbeatLeadEventInput).type === 'string') {
+          applyLeadEventToSession(session, rawEv as HeartbeatLeadEventInput, now);
+        }
+      }
+    }
+
     const resourceSample = extractResourceSample(body, now);
+    let mitigation: { action: MemoryMitigationType; reason: string; nonce: number } | null = null;
     if (resourceSample) {
       session.resourceHistory = appendResourceSample(session.resourceHistory, resourceSample, now);
       session.latestResource = resourceSample;
+
+      const evalRes = evaluateDeviceMemory({
+        sample: resourceSample,
+        lastCacheClearAt: session.memoryGuard?.lastCacheClearAt,
+        lastSoftRefreshAt: session.memoryGuard?.lastSoftRefreshAt,
+        now,
+      });
+
+      if (evalRes.action) {
+        const applied = applySessionMemoryMitigation(
+          session,
+          evalRes.action,
+          evalRes.reason,
+          now
+        );
+        mitigation = {
+          action: evalRes.action,
+          reason: evalRes.reason,
+          nonce: applied.nonce,
+        };
+      } else if (session.memoryGuard) {
+        session.memoryGuard.level = evalRes.level;
+      } else if (evalRes.level !== 'normal') {
+        session.memoryGuard = { level: evalRes.level, cleanupCount: 0 };
+      }
     } else if (session.resourceHistory && session.resourceHistory.length > 0) {
       const pruned = pruneResourceHistory(session.resourceHistory, now);
       session.resourceHistory = pruned;
       session.latestResource = pruned.length > 0 ? pruned[pruned.length - 1] : undefined;
+      if (session.memoryGuard) {
+        session.memoryGuard.level = classifyMemoryPressure(session.latestResource);
+      }
     }
 
     const wasLoading = session.browserStatus === 'loading';
@@ -1905,29 +2434,36 @@ async function startServer() {
       session.lastHeartbeatAt = now;
     }
 
+    maybeAutoQualifySession(session, now);
+
     if (pageLoaded && wasLoading) {
       recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'loaded', skipBroadcast);
     } else if (!skipBroadcast) {
       broadcastRealtime();
     }
+    return mitigation;
   }
 
   app.post('/api/sessions/heartbeat-batch', (req, res) => {
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
     const now = Date.now();
     let updated = 0;
-    for (const item of rawItems.slice(0, 400)) {
+    const mitigations: Array<{ id: string; action: MemoryMitigationType; reason: string; nonce: number }> = [];
+    for (const item of rawItems.slice(0, 1500)) {
       if (!item || typeof item !== 'object') continue;
       const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id : '';
       const session = id ? sessions.get(id) : undefined;
       if (!session) continue;
-      applySessionHeartbeat(session, item as Record<string, unknown>, now, true);
+      const mitigation = applySessionHeartbeat(session, item as Record<string, unknown>, now, true);
+      if (mitigation) {
+        mitigations.push({ id: session.id, ...mitigation });
+      }
       updated += 1;
     }
     if (updated > 0) {
       broadcastRealtime();
     }
-    res.json({ ok: true, updated });
+    res.json({ ok: true, updated, mitigations });
   });
 
   app.post('/api/sessions/:id/heartbeat', (req, res) => {
@@ -1936,8 +2472,109 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
-    applySessionHeartbeat(session, (req.body || {}) as Record<string, unknown>, Date.now());
-    res.json({ ok: true });
+    const mitigation = applySessionHeartbeat(session, (req.body || {}) as Record<string, unknown>, Date.now());
+    res.json({ ok: true, mitigation });
+  });
+
+  app.post('/api/sessions/:id/clear-cache', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const { trimmed } = applySessionMemoryMitigation(
+      session,
+      'clear_cache',
+      'Non-essential cache cleared'
+    );
+    broadcastRealtime();
+    res.json({ ok: true, trimmed, device: session });
+  });
+
+  app.post('/api/sessions/:id/soft-refresh', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const { trimmed } = applySessionMemoryMitigation(
+      session,
+      'soft_refresh',
+      'Memory guard soft refresh'
+    );
+    broadcastRealtime();
+    res.json({ ok: true, trimmed, device: session });
+  });
+
+  app.post('/api/memory/sweep', (_req, res) => {
+    const result = sweepServerMemoryCaches(true);
+    broadcastRealtime();
+    res.json({ ok: true, ...result });
+  });
+
+  const VALID_LEAD_EVENT_TYPES = new Set<LeadEventType>([
+    'form_start',
+    'cta_click',
+    'generate_lead',
+    'qualify_lead',
+    'close_convert_lead',
+    'disqualify_lead',
+    'close_unconvert_lead',
+  ]);
+
+  app.post('/api/sessions/:id/lead-event', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const rawType = req.body?.type as LeadEventType;
+    if (!VALID_LEAD_EVENT_TYPES.has(rawType)) {
+      res.status(400).json({ error: 'Invalid lead event type' });
+      return;
+    }
+    const event = applyLeadEventToSession(
+      session,
+      {
+        type: rawType,
+        label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+        url: typeof req.body?.url === 'string' ? req.body.url : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        contact:
+          req.body?.contact && typeof req.body.contact === 'object'
+            ? req.body.contact
+            : undefined,
+      },
+      Date.now()
+    );
+    broadcastRealtime();
+    res.json({ ok: true, event, device: session });
+  });
+
+  app.post('/api/leads/auto-qualify', (req, res) => {
+    const minBrowseMs =
+      typeof req.body?.minBrowseMs === 'number' && Number.isFinite(req.body.minBrowseMs)
+        ? Math.max(0, req.body.minBrowseMs)
+        : undefined;
+    const minScrollPercent =
+      typeof req.body?.minScrollPercent === 'number' && Number.isFinite(req.body.minScrollPercent)
+        ? Math.max(0, Math.min(100, req.body.minScrollPercent))
+        : undefined;
+    const minInteractions =
+      typeof req.body?.minInteractions === 'number' && Number.isFinite(req.body.minInteractions)
+        ? Math.max(0, req.body.minInteractions)
+        : undefined;
+
+    const result = autoQualifyEngagedLeads(sessions.values(), {
+      minBrowseMs,
+      minScrollPercent,
+      minInteractions,
+      now: Date.now(),
+    });
+    if (result.qualifiedCount > 0) {
+      broadcastRealtime(true);
+    }
+    res.json({ ok: true, ...result });
   });
 
   app.get('/api/proxy', async (req, res) => {
@@ -1963,6 +2600,10 @@ async function startServer() {
         recordSiteLinks(targetUrl, discoveredLinks);
         recordSiteLinks(fetched.finalUrl, discoveredLinks);
       }
+      extractAndRecordPageSignals(fetched.html, fetched.finalUrl);
+      if (targetUrl !== fetched.finalUrl) {
+        extractAndRecordPageSignals(fetched.html, targetUrl);
+      }
       if (session) {
         session.detectedTrackers = trackers;
         if (title) session.pageTitle = title;
@@ -1976,7 +2617,9 @@ async function startServer() {
         });
         broadcastRealtime();
       }
-      const modified = injectBridgeIntoHtml(fetched.html, fetched.finalUrl, sessionId);
+      const referrer =
+        session?.sessionAttribution?.referrer || session?.firstAttribution?.referrer || '';
+      const modified = injectBridgeIntoHtml(fetched.html, fetched.finalUrl, sessionId, referrer);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Frame-Options', 'SAMEORIGIN');
       res.send(modified);
@@ -2056,12 +2699,18 @@ async function startServer() {
 
   const siteKnownLinks = new Map<string, Map<string, string>>();
   const siteLinksFetchedAt = new Map<string, number>();
+  const sitePageSignals = new Map<
+    string,
+    { ctas: PageCtaOption[]; forms: PageFormOption[]; updatedAt: number }
+  >();
   const inFlightSiteDiscovery = new Map<string, Promise<void>>();
   const aiClaimedUrls = new Map<string, { url: string; claimedAt: number }>();
   const sessionRecentUrls = new Map<string, string[]>();
   const sessionPageSteps = new Map<string, { url: string; steps: number }>();
   const AI_CLAIM_TTL_MS = 25_000;
   const SITE_LINKS_TTL_MS = 120_000;
+  const SERVER_LEAD_CTA_RE =
+    /contact|quote|demo|book|schedule|sign\s*up|signup|get\s*started|inquir|enquir|request|consult|apply|trial|callback|lead|whatsapp|wa\.me|call|phone|hire|talk|chat|message|pricing|estimate|appointment|register|subscribe|join|reserve|free|proposal|audit|order|get\s*in\s*touch|reach\s*out/i;
 
   function normalizeHost(hostname: string): string {
     return hostname.toLowerCase().replace(/^www\./, '');
@@ -2076,6 +2725,99 @@ async function startServer() {
     } catch {
       return raw.trim();
     }
+  }
+
+  function isLeadIntentUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      return SERVER_LEAD_CTA_RE.test(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      return SERVER_LEAD_CTA_RE.test(rawUrl);
+    }
+  }
+
+  function extractAndRecordPageSignals(html: string, baseUrl: string): {
+    ctas: PageCtaOption[];
+    forms: PageFormOption[];
+  } {
+    const ctas: PageCtaOption[] = [];
+    const forms: PageFormOption[] = [];
+    const seenCta = new Set<string>();
+    try {
+      const $ = cheerio.load(html);
+      $('a[href], button, [role="button"]').each((_, el) => {
+        if (ctas.length >= 12) return false;
+        const rawHref = ($(el).attr('href') || '').trim();
+        const text = (
+          $(el).text() ||
+          $(el).attr('aria-label') ||
+          $(el).attr('title') ||
+          ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        const isDirect =
+          rawHref.startsWith('tel:') ||
+          rawHref.startsWith('mailto:') ||
+          rawHref.includes('wa.me');
+        if (!isDirect && !SERVER_LEAD_CTA_RE.test(`${text} ${rawHref}`)) return;
+        let absHref: string | undefined;
+        if (rawHref && !rawHref.startsWith('#') && !rawHref.startsWith('javascript:')) {
+          try {
+            absHref = isDirect ? rawHref : canonicalUrl(new URL(rawHref, baseUrl).href);
+          } catch {
+            absHref = undefined;
+          }
+        }
+        const key = text || absHref || '';
+        if (key && !seenCta.has(key)) {
+          seenCta.add(key);
+          ctas.push({ text: text || 'Contact CTA', ...(absHref ? { href: absHref } : {}) });
+        }
+      });
+
+      $('form').each((_, el) => {
+        if (forms.length >= 6) return false;
+        const role = ($(el).attr('role') || '').toLowerCase();
+        const action = ($(el).attr('action') || '').toLowerCase();
+        if (role === 'search' || /\bsearch\b|\?s=/.test(action)) return;
+        const fields = $(el).find(
+          'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select'
+        );
+        if (fields.length === 0) return;
+        if (fields.length === 1) {
+          const f0 = fields.first();
+          const t0 = (f0.attr('type') || '').toLowerCase();
+          const hint0 = `${f0.attr('name') || ''} ${f0.attr('id') || ''}`.trim();
+          if (t0 === 'search' || /^(s|q|search|query)$/i.test(hint0)) return;
+        }
+        const label = (
+          $(el).attr('aria-label') ||
+          $(el).attr('name') ||
+          $(el).attr('id') ||
+          'Lead form'
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+        const hasEmail =
+          $(el).find('input[type="email"], input[name*="email" i], input[id*="email" i]').length > 0;
+        const hasPhone =
+          $(el).find('input[type="tel"], input[name*="phone" i], input[name*="tel" i]').length > 0;
+        forms.push({ label, hasEmail, hasPhone });
+      });
+
+      const keyUrl = canonicalUrl(baseUrl);
+      if (sitePageSignals.size >= 120) {
+        const oldest = sitePageSignals.keys().next().value;
+        if (oldest) sitePageSignals.delete(oldest);
+      }
+      sitePageSignals.set(keyUrl, { ctas, forms, updatedAt: Date.now() });
+    } catch {
+      // ignore html signal parse errors
+    }
+    return { ctas, forms };
   }
 
   function extractInternalLinksFromHtml(html: string, baseUrl: string): PageLinkOption[] {
@@ -2186,6 +2928,29 @@ async function startServer() {
         const discovered = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
         recordSiteLinks(targetUrl, discovered);
         recordSiteLinks(fetched.finalUrl, discovered);
+        extractAndRecordPageSignals(fetched.html, fetched.finalUrl);
+        if (targetUrl !== fetched.finalUrl) {
+          extractAndRecordPageSignals(fetched.html, targetUrl);
+        }
+        // Pre-scan up to 2 lead-intent subpages so standby devices know about contact/quote forms
+        const leadSubpages = discovered
+          .filter((l) => l.href !== fetched.finalUrl && isLeadIntentUrl(`${l.text} ${l.href}`))
+          .slice(0, 2);
+        for (const sub of leadSubpages) {
+          if (sitePageSignals.has(canonicalUrl(sub.href))) continue;
+          try {
+            const subRes = await Promise.race([
+              fetchTargetHtmlCached(sub.href, 'android', 'Pixel 8'),
+              new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 1800)),
+            ]);
+            extractAndRecordPageSignals(subRes.html, subRes.finalUrl);
+            if (sub.href !== subRes.finalUrl) {
+              extractAndRecordPageSignals(subRes.html, sub.href);
+            }
+          } catch {
+            // ignore subpage pre-scan timeout
+          }
+        }
       } catch {
         // continue smoothly even if site pre-fetch times out
       } finally {
@@ -2225,6 +2990,10 @@ async function startServer() {
     historyDepth: number;
     links: PageLinkOption[];
     stepsOnPage: number;
+    leadStage?: string;
+    hasCtaClick?: boolean;
+    ctas?: PageCtaOption[];
+    forms?: PageFormOption[];
   }): AiBrowsePlanResponse {
     const pageLabel = opts.title
       ? opts.title.slice(0, 36)
@@ -2240,11 +3009,106 @@ async function startServer() {
     const instr = opts.instruction.toLowerCase();
     const fastPace = /\bfast|quick|rapid\b/.test(instr);
     const slowPace = /\bslow|careful|read\b/.test(instr);
-    const minPause = fastPace ? 1400 : slowPace ? 4000 : 2600;
-    const maxPause = fastPace ? 2200 : slowPace ? 6200 : 4500;
+    const leadFocus = /\blead|cta|contact|form|convert|submit|book|quote|sign\s*up\b/.test(instr);
+    const minPause = fastPace ? 1400 : slowPace ? 4000 : 2400;
+    const maxPause = fastPace ? 2200 : slowPace ? 6000 : 4200;
     const stayOnPage = /\bstay|only this page|no click|don't navigate\b/.test(instr);
 
     const actions: AiBrowseAction[] = [];
+    const curStage = opts.leadStage || 'visitor';
+    const ctas = opts.ctas || [];
+    const forms = opts.forms || [];
+    const ctaSiteLink = opts.links.find((l) => isLeadIntentUrl(`${l.text} ${l.href}`));
+    const onLeadPage = isLeadIntentUrl(opts.url);
+
+    // Natural conversion funnel steps when CTAs / forms / lead-intent pages are present
+    if (curStage === 'form_started' && opts.stepsOnPage >= 1 && Math.random() < (leadFocus ? 0.9 : 0.72)) {
+      const formLabel = forms[0]?.label || 'Lead form';
+      actions.push(
+        {
+          type: 'scroll',
+          dy: randomInt(100, 180),
+          pauseMs: randomInt(1400, 2200),
+          note: `Reviewing ${formLabel}`,
+        },
+        {
+          type: 'submit_lead',
+          label: formLabel,
+          pauseMs: randomInt(1800, 2600),
+          note: `Submitting ${formLabel}`.slice(0, 80),
+        }
+      );
+      return {
+        personaLabel: 'Auto Browse',
+        thought: `Completing ${formLabel}`,
+        actions,
+      };
+    }
+
+    if (
+      (curStage === 'visitor' || curStage === 'engaged') &&
+      !opts.hasCtaClick &&
+      opts.stepsOnPage >= 1 &&
+      (ctas.length > 0 || ctaSiteLink || onLeadPage) &&
+      Math.random() < (leadFocus ? 0.9 : 0.75)
+    ) {
+      const chosenCta = ctas[0] || (ctaSiteLink ? { text: ctaSiteLink.text, href: ctaSiteLink.href } : { text: 'Contact CTA' });
+      const targetHref =
+        !stayOnPage &&
+        chosenCta.href &&
+        (chosenCta.href.startsWith('http://') || chosenCta.href.startsWith('https://')) &&
+        chosenCta.href !== opts.url
+          ? chosenCta.href
+          : undefined;
+      actions.push(
+        {
+          type: 'scroll',
+          dy: randomInt(120, 200),
+          pauseMs: randomInt(1400, 2200),
+          note: `Scanning ${pageLabel}`,
+        },
+        {
+          type: 'click_cta',
+          label: chosenCta.text,
+          ...(targetHref ? { targetUrl: targetHref } : {}),
+          pauseMs: randomInt(1600, 2400),
+          note: `Clicking ${chosenCta.text}`.slice(0, 80),
+        }
+      );
+      return {
+        personaLabel: 'Auto Browse',
+        thought: `Engaging with ${chosenCta.text}`,
+        actions,
+      };
+    }
+
+    if (
+      (curStage === 'visitor' || curStage === 'engaged') &&
+      opts.stepsOnPage >= 1 &&
+      (forms.length > 0 || onLeadPage || opts.hasCtaClick) &&
+      Math.random() < (leadFocus ? 0.88 : 0.68)
+    ) {
+      const formLabel = forms[0]?.label || (onLeadPage ? `${pageLabel} Form` : 'Contact Form');
+      actions.push(
+        {
+          type: 'scroll',
+          dy: randomInt(120, 200),
+          pauseMs: randomInt(1400, 2200),
+          note: `Locating ${formLabel}`,
+        },
+        {
+          type: 'start_form',
+          label: formLabel,
+          pauseMs: randomInt(1800, 2600),
+          note: `Starting ${formLabel}`.slice(0, 80),
+        }
+      );
+      return {
+        personaLabel: 'Auto Browse',
+        thought: `Starting ${formLabel}`,
+        actions,
+      };
+    }
 
     if (opts.scrollPercent >= 78 && opts.links.length === 0) {
       actions.push(
@@ -2351,6 +3215,16 @@ async function startServer() {
       if (now - claim.claimedAt > AI_CLAIM_TTL_MS || !sessions.has(sid)) {
         aiClaimedUrls.delete(sid);
       }
+    }
+
+    // Preserve explicit lead-funnel interaction plans cleanly without overriding them
+    if (
+      basePlan.actions.some(
+        (a) => a.type === 'click_cta' || a.type === 'start_form' || a.type === 'submit_lead'
+      )
+    ) {
+      aiClaimedUrls.set(sessionId, { url: normUrl, claimedAt: now });
+      return basePlan;
     }
 
     const mySession = sessions.get(sessionId);
@@ -2611,6 +3485,17 @@ async function startServer() {
     }
 
     const links = getSiteLinksForUrl(givenHost, url);
+    const liveCtas = Array.isArray(req.body?.ctas)
+      ? (req.body.ctas as PageCtaOption[]).filter((c) => c && typeof c.text === 'string').slice(0, 12)
+      : [];
+    const liveForms = Array.isArray(req.body?.forms)
+      ? (req.body.forms as PageFormOption[]).filter((f) => f && typeof f.label === 'string').slice(0, 6)
+      : [];
+    const cachedSignals = sitePageSignals.get(url) || sitePageSignals.get(givenUrl);
+    const ctas = liveCtas.length > 0 ? liveCtas : (cachedSignals?.ctas || []);
+    const forms = liveForms.length > 0 ? liveForms : (cachedSignals?.forms || []);
+    const session = sessionId ? sessions.get(sessionId) : undefined;
+    const hasCtaClick = Boolean(session?.leadEvents?.some((ev) => ev.type === 'cta_click'));
 
     let stepsOnPage = 1;
     if (sessionId) {
@@ -2629,6 +3514,10 @@ async function startServer() {
       historyDepth,
       links,
       stepsOnPage,
+      leadStage: session?.leadStage,
+      hasCtaClick,
+      ctas,
+      forms,
     });
 
     const coordinated = sessionId
@@ -2669,6 +3558,19 @@ async function startServer() {
       broadcastRealtime();
     }
   }, 1000);
+
+  // 5-second server memory monitor: sweeps non-essential caches & trims state under high fleet load or heap pressure
+  setInterval(() => {
+    if (sessions.size === 0 && proxyHtmlCache.size === 0) return;
+    const mem = process.memoryUsage();
+    const heapRatio = mem.heapTotal > 0 ? mem.heapUsed / mem.heapTotal : 0;
+    const rssMb = mem.rss / 1_048_576;
+    const aggressive = heapRatio >= 0.85 || rssMb >= 768 || sessions.size >= 800;
+    const result = sweepServerMemoryCaches(aggressive);
+    if (result.clearedCaches > 0 || result.softRefreshed > 0) {
+      broadcastRealtime();
+    }
+  }, 5000);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

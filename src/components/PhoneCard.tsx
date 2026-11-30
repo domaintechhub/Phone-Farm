@@ -17,6 +17,7 @@ import type {
   HeartbeatPayload,
   LinkPresenceSummary,
   LoadMode,
+  MemoryMitigationType,
   PageContextSnapshot,
 } from '../types.ts';
 import { api, isStaticMode } from '../lib/api.ts';
@@ -43,6 +44,7 @@ interface PhoneCardProps {
   liveSession?: ActiveBrowserSummary;
   serverNow?: number;
   frameActive?: boolean;
+  memoryAction?: { type: MemoryMitigationType; nonce: number } | null;
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
   aiInstruction: string;
@@ -81,6 +83,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   liveSession,
   serverNow,
   frameActive = true,
+  memoryAction,
   onWakeFrame,
   aiActive,
   aiInstruction,
@@ -106,6 +109,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const prevUrlRef = useRef<string>(device.current_url);
   const aiNavTargetRef = useRef<string | null>(null);
   const wasAiActiveRef = useRef<boolean>(false);
+  const lastHandledMemoryNonceRef = useRef<number>(0);
   const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
@@ -135,6 +139,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         : Math.min(cssWidth, 286);
 
   useEffect(() => {
+    if (!frameActive && device.kind === 'emulated') return;
     const el = screenWrapRef.current;
     if (!el) return;
     const updateWidth = () => {
@@ -145,7 +150,31 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [desiredMaxWidth]);
+  }, [desiredMaxWidth, frameActive, device.kind]);
+
+  // Execute automatic memory-monitor actions (clear non-essential cache or soft refresh)
+  useEffect(() => {
+    const action = memoryAction;
+    if (!action || action.nonce <= lastHandledMemoryNonceRef.current) return;
+    lastHandledMemoryNonceRef.current = action.nonce;
+
+    latestContextRef.current = null;
+    if (recentAiActionsRef.current.length > 2) {
+      recentAiActionsRef.current = recentAiActionsRef.current.slice(-2);
+    }
+
+    if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+      iframeRef.current.contentWindow.postMessage(
+        { target: 'phonefarm-frame', type: 'clear_non_essential_cache' },
+        '*'
+      );
+    }
+
+    if (action.type === 'soft_refresh' && frameActive && device.kind === 'emulated') {
+      setIsLoading(true);
+      setRefreshNonce((n) => n + 1);
+    }
+  }, [memoryAction, frameActive, loadMode, device.kind]);
 
   // Capture live DOM readiness & context updates from this phone's proxied iframe
   useEffect(() => {
@@ -317,6 +346,8 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
             textSnippet: ctx?.textSnippet || '',
             links: ctx?.links || [],
+            ctas: ctx?.ctas || [],
+            forms: ctx?.forms || [],
             historyDepth: meta.historyIndex,
             recentActions: recentAiActionsRef.current.slice(-5),
           }),
@@ -399,6 +430,99 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
               navigated = true;
               await sleep(600);
               break;
+            } else if (action.type === 'click_cta') {
+              const hasBridge =
+                frameActive &&
+                loadMode === 'proxy' &&
+                Boolean(latestContextRef.current) &&
+                Boolean(iframeRef.current?.contentWindow);
+              if (hasBridge && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage(
+                  {
+                    target: 'phonefarm-frame',
+                    type: 'ai_click_cta',
+                    label: action.label,
+                    url: action.targetUrl,
+                  },
+                  '*'
+                );
+                if (action.targetUrl && !urlsEqual(action.targetUrl, device.current_url)) {
+                  aiNavTargetRef.current = action.targetUrl;
+                  navigated = true;
+                  await sleep(600);
+                  break;
+                }
+                await sleep(action.pauseMs ?? 1800);
+              } else {
+                void api
+                  .recordLeadEvent(device.id, {
+                    type: 'cta_click',
+                    label: action.label || 'Lead CTA',
+                    url: action.targetUrl || device.current_url,
+                  })
+                  .catch(() => {});
+                if (action.targetUrl && !urlsEqual(action.targetUrl, device.current_url)) {
+                  aiNavTargetRef.current = action.targetUrl;
+                  await callbacksRef.current.onNavigate(device.id, action.targetUrl);
+                  navigated = true;
+                  await sleep(600);
+                  break;
+                }
+                await sleep(action.pauseMs ?? 1800);
+              }
+            } else if (action.type === 'start_form') {
+              const hasBridge =
+                frameActive &&
+                loadMode === 'proxy' &&
+                Boolean(latestContextRef.current) &&
+                Boolean(iframeRef.current?.contentWindow);
+              if (hasBridge && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage(
+                  {
+                    target: 'phonefarm-frame',
+                    type: 'ai_interact_form',
+                    submit: false,
+                    label: action.label,
+                  },
+                  '*'
+                );
+              } else {
+                void api
+                  .recordLeadEvent(device.id, {
+                    type: 'form_start',
+                    label: action.label || 'Lead form',
+                    url: device.current_url,
+                  })
+                  .catch(() => {});
+              }
+              await sleep(action.pauseMs ?? 2000);
+            } else if (action.type === 'submit_lead') {
+              const hasBridge =
+                frameActive &&
+                loadMode === 'proxy' &&
+                Boolean(latestContextRef.current) &&
+                Boolean(iframeRef.current?.contentWindow);
+              if (hasBridge && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage(
+                  {
+                    target: 'phonefarm-frame',
+                    type: 'ai_interact_form',
+                    submit: true,
+                    label: action.label,
+                  },
+                  '*'
+                );
+              } else {
+                void api
+                  .recordLeadEvent(device.id, {
+                    type: 'generate_lead',
+                    label: action.label || 'Lead form',
+                    url: device.current_url,
+                    contact: action.label ? { formName: action.label } : undefined,
+                  })
+                  .catch(() => {});
+              }
+              await sleep(action.pauseMs ?? 2200);
             } else if (action.type === 'back') {
               const givenUrl = givenUrlRef.current || device.current_url;
               if (deviceMetaRef.current.historyIndex > 0) {
@@ -850,4 +974,55 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   );
 };
 
-export const PhoneCard = React.memo(PhoneCardInner);
+function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boolean {
+  if (
+    prev.device !== next.device ||
+    prev.scaleMode !== next.scaleMode ||
+    prev.layoutMode !== next.layoutMode ||
+    prev.isFocused !== next.isFocused ||
+    prev.frameActive !== next.frameActive ||
+    prev.aiActive !== next.aiActive ||
+    prev.serverNow !== next.serverNow ||
+    prev.memoryAction?.nonce !== next.memoryAction?.nonce ||
+    prev.memoryAction?.type !== next.memoryAction?.type
+  ) {
+    return false;
+  }
+  if (prev.aiActive && prev.aiInstruction !== next.aiInstruction) {
+    return false;
+  }
+  const pTrackers = prev.linkPresence?.detectedTrackers?.length ?? 0;
+  const nTrackers = next.linkPresence?.detectedTrackers?.length ?? 0;
+  if (pTrackers !== nTrackers) return false;
+
+  const pLive = prev.liveSession;
+  const nLive = next.liveSession;
+  if (pLive === nLive) return true;
+  if (!pLive || !nLive) return false;
+
+  if (
+    pLive.status !== nLive.status ||
+    pLive.scrollPercent !== nLive.scrollPercent ||
+    pLive.url !== nLive.url ||
+    Math.floor(pLive.activeBrowseMs / 1000) !== Math.floor(nLive.activeBrowseMs / 1000)
+  ) {
+    return false;
+  }
+  const pHist = pLive.resourceHistory;
+  const nHist = nLive.resourceHistory;
+  if ((pHist?.length ?? 0) !== (nHist?.length ?? 0)) return false;
+  if (pHist && nHist && pHist.length > 0) {
+    const pLast = pHist[pHist.length - 1];
+    const nLast = nHist[nHist.length - 1];
+    if (
+      pLast.timestamp !== nLast.timestamp ||
+      pLast.memoryPercent !== nLast.memoryPercent ||
+      pLast.cpuPercent !== nLast.cpuPercent
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const PhoneCard = React.memo(PhoneCardInner, arePhoneCardPropsEqual);

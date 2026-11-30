@@ -30,6 +30,88 @@ export interface ResourceSample {
   memoryMb?: number;
 }
 
+export type MemoryPressureLevel = 'normal' | 'elevated' | 'critical';
+export type MemoryMitigationType = 'clear_cache' | 'soft_refresh';
+
+export interface DeviceMemoryGuardAction {
+  type: MemoryMitigationType;
+  nonce: number;
+  reason: string;
+  triggeredAt: number;
+}
+
+export interface DeviceMemoryGuardState {
+  level: MemoryPressureLevel;
+  lastCacheClearAt?: number;
+  lastSoftRefreshAt?: number;
+  cleanupCount: number;
+  pendingAction?: DeviceMemoryGuardAction;
+}
+
+export type TrafficChannelGroup =
+  | 'Direct'
+  | 'Organic Search'
+  | 'Paid Search'
+  | 'Organic Social'
+  | 'Paid Social'
+  | 'Referral'
+  | 'Email'
+  | 'Display';
+
+export interface TrafficAttribution {
+  channel: TrafficChannelGroup;
+  source: string;
+  medium: string;
+  campaign?: string;
+  referrer?: string;
+}
+
+export interface TrafficAttributionInput {
+  preset?: string;
+  channel?: TrafficChannelGroup;
+  source?: string;
+  medium?: string;
+  campaign?: string;
+  referrer?: string;
+}
+
+export type LeadStage =
+  | 'visitor'
+  | 'engaged'
+  | 'form_started'
+  | 'lead_acquired'
+  | 'qualified'
+  | 'disqualified'
+  | 'lost';
+
+export type LeadEventType =
+  | 'form_start'
+  | 'cta_click'
+  | 'generate_lead'
+  | 'qualify_lead'
+  | 'close_convert_lead'
+  | 'disqualify_lead'
+  | 'close_unconvert_lead';
+
+export interface LeadContactInfo {
+  name?: string;
+  email?: string;
+  phone?: string;
+  company?: string;
+  formName?: string;
+}
+
+export interface LeadEventRecord {
+  id: string;
+  type: LeadEventType;
+  label: string;
+  url: string;
+  timestamp: number;
+  channel: TrafficChannelGroup;
+  reason?: string;
+  contact?: LeadContactInfo;
+}
+
 export interface DeviceSession {
   id: string;
   name: string;
@@ -39,6 +121,15 @@ export interface DeviceSession {
   kind: DeviceKind;
   screen: DeviceScreen;
   current_url: string;
+  landingUrl?: string;
+  firstAttribution?: TrafficAttribution;
+  sessionAttribution?: TrafficAttribution;
+  leadStage?: LeadStage;
+  leadEvents?: LeadEventRecord[];
+  leadContact?: LeadContactInfo;
+  leadAcquiredAt?: number;
+  leadQualifiedAt?: number;
+  disqualificationReason?: string;
   history: string[];
   historyIndex: number;
   loadMode?: LoadMode;
@@ -57,6 +148,7 @@ export interface DeviceSession {
   interactions: number;
   resourceHistory?: ResourceSample[];
   latestResource?: ResourceSample;
+  memoryGuard?: DeviceMemoryGuardState;
 }
 
 export type ScrapeKind = 'selector' | 'text' | 'html' | 'links' | 'title' | 'meta';
@@ -107,6 +199,9 @@ export interface ActiveBrowserSummary {
   interactions: number;
   resourceHistory?: ResourceSample[];
   latestResource?: ResourceSample;
+  memoryGuard?: DeviceMemoryGuardState;
+  channel?: TrafficChannelGroup;
+  leadStage?: LeadStage;
 }
 
 export interface AnalyticsHitEvent {
@@ -120,6 +215,178 @@ export interface AnalyticsHitEvent {
   detectedTrackers: string[];
 }
 
+export interface LeadOverviewMetrics {
+  totalUsers: number;
+  newUsers: number;
+  returningUsers: number;
+  engagedSessions: number;
+  engagementRate: number;
+  avgEngagementMs: number;
+  ctaClicks: number;
+  formStarts: number;
+  totalLeads: number;
+  qualifiedLeads: number;
+  disqualifiedLeads: number;
+  lostLeads: number;
+  conversionRate: number;
+}
+
+export interface LeadAudienceSegment {
+  id: string;
+  name: string;
+  description: string;
+  users: number;
+  sessions: number;
+  engagedSessions: number;
+  avgBrowseMs: number;
+  leads: number;
+  conversionRate: number;
+}
+
+export interface AcquisitionRow {
+  channel: TrafficChannelGroup;
+  source: string;
+  medium: string;
+  campaign: string;
+  users: number;
+  newUsers: number;
+  sessions: number;
+  activeBrowsers: number;
+  engagedSessions: number;
+  engagementRate: number;
+  avgBrowseMs: number;
+  ctaClicks: number;
+  formStarts: number;
+  leads: number;
+  qualifiedLeads: number;
+  conversionRate: number;
+}
+
+export interface LandingPageRow {
+  url: string;
+  sessions: number;
+  users: number;
+  newUsers: number;
+  engagedSessions: number;
+  avgBrowseMs: number;
+  avgScrollPercent: number;
+  bounceRate: number;
+  leads: number;
+  conversionRate: number;
+}
+
+export interface AcquisitionCohortRow {
+  id: string;
+  label: string;
+  createdAt: number;
+  users: number;
+  activeNow: number;
+  engagedUsers: number;
+  multiStepUsers: number;
+  leads: number;
+  retentionRate: number;
+  leadRate: number;
+}
+
+export type LeadLossCategory =
+  | 'disqualified'
+  | 'form_abandoned'
+  | 'bounce'
+  | 'idle_dropoff';
+
+export interface LeadLossReasonRow {
+  reason: string;
+  category: LeadLossCategory;
+  count: number;
+  sharePercent: number;
+  topChannel: string;
+}
+
+export interface LeadLossSessionItem {
+  deviceId: string;
+  deviceName: string;
+  url: string;
+  channel: TrafficChannelGroup;
+  category: LeadLossCategory;
+  reason: string;
+  browseMs: number;
+  scrollPercent: number;
+}
+
+export interface LeadRecentEventItem extends LeadEventRecord {
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+}
+
+export interface LeadRecordItem {
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  model: string;
+  stage: 'lead_acquired' | 'qualified';
+  acquiredAt: number;
+  qualifiedAt?: number;
+  channel: TrafficChannelGroup;
+  source: string;
+  medium: string;
+  campaign: string;
+  landingUrl: string;
+  conversionUrl: string;
+  browseMs: number;
+  scrollPercent: number;
+  interactions: number;
+  engagementScore: number;
+  contact?: LeadContactInfo;
+  note?: string;
+}
+
+export interface QualifiedChannelRow {
+  channel: TrafficChannelGroup;
+  acquired: number;
+  qualified: number;
+  qualifyRate: number;
+  avgBrowseMs: number;
+  avgScore: number;
+}
+
+export interface LeadAnalyticsSnapshot {
+  overview: LeadOverviewMetrics;
+  audiences: LeadAudienceSegment[];
+  userAcquisition: AcquisitionRow[];
+  trafficAcquisition: AcquisitionRow[];
+  leadAcquisition: {
+    stages: Array<{ stage: string; label: string; count: number; rateFromUsers: number }>;
+    recentEvents: LeadRecentEventItem[];
+  };
+  leadsAcquired: {
+    total: number;
+    awaitingQualification: number;
+    qualifiedCount: number;
+    qualificationRate: number;
+    avgBrowseMs: number;
+    avgScore: number;
+    items: LeadRecordItem[];
+  };
+  qualifiedLeads: {
+    total: number;
+    qualificationRate: number;
+    avgBrowseMs: number;
+    avgScore: number;
+    topChannel: string;
+    byChannel: QualifiedChannelRow[];
+    items: LeadRecordItem[];
+  };
+  landingPages: LandingPageRow[];
+  cohorts: AcquisitionCohortRow[];
+  disqualificationAndLoss: {
+    totalLostOrDisqualified: number;
+    lossRate: number;
+    reasons: LeadLossReasonRow[];
+    affectedSessions: LeadLossSessionItem[];
+  };
+}
+
 export interface RealtimeSnapshot {
   serverNow: number;
   connectedClients: number;
@@ -130,6 +397,16 @@ export interface RealtimeSnapshot {
   byUrl: LinkPresenceSummary[];
   activeSessions: ActiveBrowserSummary[];
   recentHits: AnalyticsHitEvent[];
+  leadAnalytics?: LeadAnalyticsSnapshot;
+}
+
+export interface HeartbeatLeadEventInput {
+  type: LeadEventType;
+  label?: string;
+  url?: string;
+  reason?: string;
+  timestamp?: number;
+  contact?: LeadContactInfo;
 }
 
 export interface HeartbeatPayload {
@@ -147,6 +424,7 @@ export interface HeartbeatPayload {
     memoryMb?: number;
     timestamp?: number;
   };
+  leadEvents?: HeartbeatLeadEventInput[];
 }
 
 export interface HeartbeatBatchItem extends HeartbeatPayload {
@@ -158,19 +436,33 @@ export interface PageLinkOption {
   href: string;
 }
 
+export interface PageCtaOption {
+  text: string;
+  href?: string;
+}
+
+export interface PageFormOption {
+  label: string;
+  hasEmail?: boolean;
+  hasPhone?: boolean;
+}
+
 export interface PageContextSnapshot {
   url: string;
   title: string;
   scrollPercent: number;
   textSnippet: string;
   links: PageLinkOption[];
+  ctas?: PageCtaOption[];
+  forms?: PageFormOption[];
 }
 
 export interface AiBrowseAction {
-  type: 'scroll' | 'pause' | 'click_link' | 'back';
+  type: 'scroll' | 'pause' | 'click_link' | 'back' | 'click_cta' | 'start_form' | 'submit_lead';
   dy?: number;
   pauseMs?: number;
   targetUrl?: string;
+  label?: string;
   note: string;
 }
 
@@ -187,6 +479,8 @@ export interface AiBrowseStepRequest {
   scrollPercent?: number;
   textSnippet?: string;
   links?: PageLinkOption[];
+  ctas?: PageCtaOption[];
+  forms?: PageFormOption[];
   historyDepth?: number;
   recentActions?: string[];
 }

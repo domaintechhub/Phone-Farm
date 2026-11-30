@@ -1,7 +1,7 @@
 import type { HeartbeatPayload, ResourceSample } from '../types.ts';
 
 export const RESOURCE_WINDOW_MS = 60_000;
-const MAX_RESOURCE_SAMPLES = 35;
+const MAX_RESOURCE_SAMPLES = 24;
 
 function toFiniteNumber(val: unknown): number | undefined {
   return typeof val === 'number' && Number.isFinite(val) ? val : undefined;

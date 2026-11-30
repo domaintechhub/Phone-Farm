@@ -1,6 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
-import type { DeviceKind, DeviceModel, DevicePlatform } from '../types.ts';
+import type {
+  DeviceKind,
+  DeviceModel,
+  DevicePlatform,
+  TrafficAttributionInput,
+} from '../types.ts';
+import { TRAFFIC_SOURCE_PRESETS } from '../lib/leadAnalytics.ts';
 
 interface AddDeviceSheetProps {
   isOpen: boolean;
@@ -16,6 +22,7 @@ interface AddDeviceSheetProps {
     mixModels?: boolean;
     wdaBase?: string;
     adbBridge?: string;
+    attribution?: TrafficAttributionInput;
   }) => Promise<void>;
 }
 
@@ -34,6 +41,8 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [mixModels, setMixModels] = useState<boolean>(true);
   const [wdaBase, setWdaBase] = useState<string>('http://127.0.0.1:8100');
   const [adbBridge, setAdbBridge] = useState<string>('');
+  const [trafficPreset, setTrafficPreset] = useState<string>('direct');
+  const [campaign, setCampaign] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,7 +91,15 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
     setError(null);
     setSubmitting(true);
     const safeCount =
-      kind === 'emulated' ? Math.max(1, Math.min(250, Math.round(count || 1))) : 1;
+      kind === 'emulated' ? Math.max(1, Math.min(1200, Math.round(count || 1))) : 1;
+    const selectedPreset = TRAFFIC_SOURCE_PRESETS.find((p) => p.id === trafficPreset);
+    const attribution: TrafficAttributionInput | undefined =
+      selectedPreset && selectedPreset.id !== 'direct'
+        ? {
+            preset: selectedPreset.id,
+            ...(campaign.trim() ? { campaign: campaign.trim() } : {}),
+          }
+        : undefined;
     try {
       await onAdd({
         platform,
@@ -93,6 +110,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         mixModels: safeCount > 1 ? mixModels : false,
         wdaBase: wdaBase.trim(),
         adbBridge: adbBridge.trim(),
+        ...(attribution ? { attribution } : {}),
       });
       onClose();
     } catch (err) {
@@ -270,7 +288,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   Devices to launch
                 </label>
                 <span className="text-[11px] font-mono text-neutral-400 dark:text-neutral-500">
-                  1 – 250
+                  1 – 1200
                 </span>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -278,15 +296,15 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   id="device-count-input"
                   type="number"
                   min={1}
-                  max={250}
+                  max={1200}
                   value={count}
                   onChange={(e) => {
                     const n = parseInt(e.target.value, 10);
-                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(250, n)) : 1);
+                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(1200, n)) : 1);
                   }}
-                  className="w-20 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+                  className="w-24 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
                 />
-                {[1, 10, 25, 50, 100, 150].map((presetQty) => (
+                {[1, 25, 100, 250, 500, 1000].map((presetQty) => (
                   <button
                     key={presetQty}
                     type="button"
@@ -331,6 +349,52 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               placeholder="https://example.com"
               className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
             />
+          </div>
+
+          {/* Traffic attribution & UTM */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="traffic-source-select"
+                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+              >
+                Traffic source
+              </label>
+              <select
+                id="traffic-source-select"
+                value={trafficPreset}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setTrafficPreset(next);
+                  const found = TRAFFIC_SOURCE_PRESETS.find((p) => p.id === next);
+                  setCampaign(found?.campaign || '');
+                }}
+                className="w-full min-h-[40px] px-3 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+              >
+                {TRAFFIC_SOURCE_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="utm-campaign-input"
+                className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5"
+              >
+                Campaign (optional)
+              </label>
+              <input
+                id="utm-campaign-input"
+                type="text"
+                value={campaign}
+                onChange={(e) => setCampaign(e.target.value)}
+                disabled={trafficPreset === 'direct'}
+                placeholder={trafficPreset === 'direct' ? 'Auto from URL UTMs' : 'utm_campaign'}
+                className="w-full min-h-[40px] px-3 text-xs font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 disabled:opacity-50 focus:outline-none focus:border-blue-600"
+              />
+            </div>
           </div>
 
           {error && (

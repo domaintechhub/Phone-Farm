@@ -6,14 +6,30 @@ import type {
   DevicePlatform,
   DeviceSession,
   HeartbeatBatchItem,
+  HeartbeatLeadEventInput,
   HeartbeatPayload,
   LinkPresenceSummary,
   LoadMode,
+  MemoryMitigationType,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  TrafficAttributionInput,
 } from '../types.ts';
 import { DEVICE_MODELS } from './deviceModels.ts';
+import {
+  appendAttributionToUrl,
+  applyLeadEventToSession,
+  autoQualifyEngagedLeads,
+  computeLeadAnalytics,
+  maybeAutoQualifySession,
+  resolveTrafficAttribution,
+} from './leadAnalytics.ts';
+import {
+  classifyMemoryPressure,
+  evaluateDeviceMemory,
+  trimNonEssentialDeviceState,
+} from './memoryMonitor.ts';
 import {
   appendResourceSample,
   extractResourceSample,
@@ -195,6 +211,14 @@ export function buildSnapshot(): RealtimeSnapshot {
             latestResource: resourceHistory[resourceHistory.length - 1],
           }
         : {}),
+      ...(session.memoryGuard &&
+      (session.memoryGuard.level !== 'normal' ||
+        session.memoryGuard.cleanupCount > 0 ||
+        session.memoryGuard.pendingAction)
+        ? { memoryGuard: session.memoryGuard }
+        : {}),
+      channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
+      leadStage: session.leadStage || 'visitor',
     });
   }
 
@@ -233,6 +257,7 @@ export function buildSnapshot(): RealtimeSnapshot {
     byUrl,
     activeSessions,
     recentHits: recentHits.slice(0, 20),
+    leadAnalytics: computeLeadAnalytics(sessions.values(), now, effectiveStatus),
   };
 }
 
@@ -298,10 +323,17 @@ export const localBackend = {
     return () => window.clearInterval(timer);
   },
 
-  addEmulated: async (body: { platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }) => {
+  addEmulated: async (body: {
+    platform: DevicePlatform;
+    model?: string;
+    url?: string;
+    loadMode?: LoadMode;
+    attribution?: TrafficAttributionInput;
+  }) => {
     const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
     const spec = getModelSpec(platform, body.model);
-    const url = normalizeUrl(body.url);
+    const url = appendAttributionToUrl(normalizeUrl(body.url), body.attribution);
+    const attribution = resolveTrafficAttribution(url, body.attribution);
     const now = Date.now();
     const device: DeviceSession = {
       id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
@@ -312,6 +344,10 @@ export const localBackend = {
       kind: 'emulated',
       screen: spec.screen,
       current_url: url,
+      landingUrl: url,
+      firstAttribution: attribution,
+      sessionAttribution: attribution,
+      leadStage: 'visitor',
       history: [url],
       historyIndex: 0,
       loadMode: 'direct',
@@ -338,11 +374,25 @@ export const localBackend = {
     mixModels?: boolean;
     url?: string;
     loadMode?: LoadMode;
-    devices?: Array<{ platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }>;
+    attribution?: TrafficAttributionInput;
+    devices?: Array<{
+      platform: DevicePlatform;
+      model?: string;
+      url?: string;
+      loadMode?: LoadMode;
+      attribution?: TrafficAttributionInput;
+    }>;
   }): Promise<{ devices: DeviceSession[] }> => {
     const created: DeviceSession[] = [];
     const now = Date.now();
-    const pushDevice = (platform: DevicePlatform, spec: DeviceModel, url: string) => {
+    const pushDevice = (
+      platform: DevicePlatform,
+      spec: DeviceModel,
+      rawUrl: string,
+      attrInput?: TrafficAttributionInput
+    ) => {
+      const url = appendAttributionToUrl(rawUrl, attrInput);
+      const attribution = resolveTrafficAttribution(url, attrInput);
       const device: DeviceSession = {
         id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
         name: `${spec.model} #${sessions.size + 1}`,
@@ -352,6 +402,10 @@ export const localBackend = {
         kind: 'emulated',
         screen: spec.screen,
         current_url: url,
+        landingUrl: url,
+        firstAttribution: attribution,
+        sessionAttribution: attribution,
+        leadStage: 'visitor',
         history: [url],
         historyIndex: 0,
         loadMode: 'direct',
@@ -371,20 +425,20 @@ export const localBackend = {
     };
 
     if (Array.isArray(body.devices)) {
-      for (const item of body.devices.slice(0, 300)) {
+      for (const item of body.devices.slice(0, 1500)) {
         const platform: DevicePlatform = item.platform === 'ios' ? 'ios' : 'android';
         const spec = getModelSpec(platform, item.model);
-        pushDevice(platform, spec, normalizeUrl(item.url));
+        pushDevice(platform, spec, normalizeUrl(item.url), item.attribution || body.attribution);
       }
     } else {
-      const count = Math.max(1, Math.min(300, Math.round(body.count ?? 1)));
+      const count = Math.max(1, Math.min(1500, Math.round(body.count ?? 1)));
       const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
       const pool = DEVICE_MODELS.filter((m) => m.platform === platform);
       const baseSpec = getModelSpec(platform, body.model);
       const url = normalizeUrl(body.url);
       for (let i = 0; i < count; i++) {
         const spec = body.mixModels ? pool[i % pool.length] || baseSpec : baseSpec;
-        pushDevice(platform, spec, url);
+        pushDevice(platform, spec, url, body.attribution);
       }
     }
     persist();
@@ -424,8 +478,9 @@ export const localBackend = {
     return { ok: true, device };
   },
 
-  navigateAll: async (rawUrl: string) => {
-    const url = normalizeUrl(rawUrl);
+  navigateAll: async (rawUrl: string, attribution?: TrafficAttributionInput) => {
+    const url = appendAttributionToUrl(normalizeUrl(rawUrl), attribution);
+    const resolvedAttr = attribution ? resolveTrafficAttribution(url, attribution) : null;
     const now = Date.now();
     const updated: DeviceSession[] = [];
     for (const device of sessions.values()) {
@@ -435,6 +490,7 @@ export const localBackend = {
         device.historyIndex = device.history.length - 1;
       }
       device.current_url = url;
+      if (resolvedAttr) device.sessionAttribution = resolvedAttr;
       device.pageTitle = undefined;
       resetPage(device, now);
       recordVisit(device, url, 'open');
@@ -445,9 +501,12 @@ export const localBackend = {
     return { ok: true, devices: updated };
   },
 
-  navigate: async (id: string, rawUrl: string) => {
+  navigate: async (id: string, rawUrl: string, attribution?: TrafficAttributionInput) => {
     const device = getSession(id);
-    const url = normalizeUrl(rawUrl);
+    const url = appendAttributionToUrl(normalizeUrl(rawUrl), attribution);
+    if (attribution) {
+      device.sessionAttribution = resolveTrafficAttribution(url, attribution);
+    }
     device.history = device.history.slice(0, device.historyIndex + 1);
     if (device.history[device.history.length - 1] !== url) {
       device.history.push(url);
@@ -495,15 +554,59 @@ export const localBackend = {
       const title = payload.title.trim().slice(0, 160);
       if (title) device.pageTitle = title;
     }
+    if (Array.isArray(payload.leadEvents)) {
+      for (const ev of payload.leadEvents.slice(0, 8)) {
+        if (ev && typeof ev.type === 'string') {
+          applyLeadEventToSession(device, ev, now);
+        }
+      }
+    }
 
     const resourceSample = extractResourceSample(payload, now);
+    let mitigation: { action: MemoryMitigationType; reason: string; nonce: number } | null = null;
     if (resourceSample) {
       device.resourceHistory = appendResourceSample(device.resourceHistory, resourceSample, now);
       device.latestResource = resourceSample;
+
+      const evalRes = evaluateDeviceMemory({
+        sample: resourceSample,
+        lastCacheClearAt: device.memoryGuard?.lastCacheClearAt,
+        lastSoftRefreshAt: device.memoryGuard?.lastSoftRefreshAt,
+        now,
+      });
+
+      if (evalRes.action) {
+        trimNonEssentialDeviceState(device);
+        const prevCount = device.memoryGuard?.cleanupCount ?? 0;
+        const nonce = (device.memoryGuard?.pendingAction?.nonce ?? 0) + 1;
+        device.memoryGuard = {
+          level: evalRes.level,
+          lastCacheClearAt: now,
+          lastSoftRefreshAt:
+            evalRes.action === 'soft_refresh'
+              ? now
+              : device.memoryGuard?.lastSoftRefreshAt,
+          cleanupCount: prevCount + 1,
+          pendingAction: {
+            type: evalRes.action,
+            nonce,
+            reason: evalRes.reason,
+            triggeredAt: now,
+          },
+        };
+        mitigation = { action: evalRes.action, reason: evalRes.reason, nonce };
+      } else if (device.memoryGuard) {
+        device.memoryGuard.level = evalRes.level;
+      } else if (evalRes.level !== 'normal') {
+        device.memoryGuard = { level: evalRes.level, cleanupCount: 0 };
+      }
     } else if (device.resourceHistory && device.resourceHistory.length > 0) {
       const pruned = pruneResourceHistory(device.resourceHistory, now);
       device.resourceHistory = pruned;
       device.latestResource = pruned.length > 0 ? pruned[pruned.length - 1] : undefined;
+      if (device.memoryGuard) {
+        device.memoryGuard.level = classifyMemoryPressure(device.latestResource);
+      }
     }
 
     const wasLoading = device.browserStatus === 'loading';
@@ -526,19 +629,112 @@ export const localBackend = {
       device.browserStatus = 'idle';
     }
     device.lastHeartbeatAt = now;
+    maybeAutoQualifySession(device, now);
 
     if (payload.pageLoaded && wasLoading) recordVisit(device, device.current_url, 'loaded');
-    return { ok: true };
+    return { ok: true, mitigation };
   },
 
   heartbeatBatch: async (items: HeartbeatBatchItem[]) => {
     let updated = 0;
+    const mitigations: Array<{ id: string; action: MemoryMitigationType; reason: string; nonce: number }> = [];
     for (const item of items) {
       if (!item?.id || !sessions.has(item.id)) continue;
-      await localBackend.heartbeat(item.id, item);
+      const res = await localBackend.heartbeat(item.id, item);
+      if (res.mitigation) {
+        mitigations.push({ id: item.id, ...res.mitigation });
+      }
       updated += 1;
     }
-    return { ok: true, updated };
+    return { ok: true, updated, mitigations };
+  },
+
+  clearDeviceCache: async (id: string) => {
+    const device = getSession(id);
+    const now = Date.now();
+    const trimmed = trimNonEssentialDeviceState(device);
+    const nonce = (device.memoryGuard?.pendingAction?.nonce ?? 0) + 1;
+    device.memoryGuard = {
+      level: classifyMemoryPressure(device.latestResource),
+      lastCacheClearAt: now,
+      lastSoftRefreshAt: device.memoryGuard?.lastSoftRefreshAt,
+      cleanupCount: (device.memoryGuard?.cleanupCount ?? 0) + 1,
+      pendingAction: {
+        type: 'clear_cache',
+        nonce,
+        reason: 'Manual or sweep cache clear',
+        triggeredAt: now,
+      },
+    };
+    return { ok: true, trimmed, device };
+  },
+
+  softRefreshDevice: async (id: string) => {
+    const device = getSession(id);
+    const now = Date.now();
+    const trimmed = trimNonEssentialDeviceState(device);
+    const nonce = (device.memoryGuard?.pendingAction?.nonce ?? 0) + 1;
+    device.memoryGuard = {
+      level: classifyMemoryPressure(device.latestResource),
+      lastCacheClearAt: now,
+      lastSoftRefreshAt: now,
+      cleanupCount: (device.memoryGuard?.cleanupCount ?? 0) + 1,
+      pendingAction: {
+        type: 'soft_refresh',
+        nonce,
+        reason: 'Memory pressure soft refresh',
+        triggeredAt: now,
+      },
+    };
+    return { ok: true, trimmed, device };
+  },
+
+  sweepMemory: async () => {
+    let clearedCaches = 0;
+    let softRefreshed = 0;
+    let trimmedItems = 0;
+    const now = Date.now();
+    for (const device of sessions.values()) {
+      const evalRes = evaluateDeviceMemory({
+        sample: device.latestResource,
+        lastCacheClearAt: device.memoryGuard?.lastCacheClearAt,
+        lastSoftRefreshAt: device.memoryGuard?.lastSoftRefreshAt,
+        now,
+      });
+      if (evalRes.action === 'soft_refresh') {
+        const res = await localBackend.softRefreshDevice(device.id);
+        softRefreshed += 1;
+        trimmedItems += res.trimmed;
+      } else if (evalRes.action === 'clear_cache' || sessions.size >= 500) {
+        const trimmed = trimNonEssentialDeviceState(device);
+        if (evalRes.action === 'clear_cache') {
+          await localBackend.clearDeviceCache(device.id);
+          clearedCaches += 1;
+        }
+        trimmedItems += trimmed;
+      }
+    }
+    return { ok: true, clearedCaches, softRefreshed, trimmedItems };
+  },
+
+  recordLeadEvent: async (id: string, payload: HeartbeatLeadEventInput) => {
+    const device = getSession(id);
+    const event = applyLeadEventToSession(device, payload, Date.now());
+    persist();
+    return { ok: true, event, device };
+  },
+
+  autoQualifyLeads: async (opts?: {
+    minBrowseMs?: number;
+    minScrollPercent?: number;
+    minInteractions?: number;
+  }) => {
+    const result = autoQualifyEngagedLeads(sessions.values(), {
+      ...(opts || {}),
+      now: Date.now(),
+    });
+    if (result.qualifiedCount > 0) persist();
+    return { ok: true, ...result };
   },
 
   // Browsers block cross-origin reads unless the target site sends CORS headers.

@@ -7,11 +7,15 @@ import type {
   DevicePlatform,
   DeviceSession,
   HeartbeatBatchItem,
+  HeartbeatLeadEventInput,
   HeartbeatPayload,
+  LeadEventRecord,
   LoadMode,
+  MemoryMitigationType,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
+  TrafficAttributionInput,
 } from '../types.ts';
 
 import { localBackend } from './localBackend.ts';
@@ -96,6 +100,7 @@ const remoteApi = {
     model?: string;
     url?: string;
     loadMode?: LoadMode;
+    attribution?: TrafficAttributionInput;
   }) => request<{ device: DeviceSession }>('/devices/emulated', { method: 'POST', json: body }),
   addEmulatedBatch: (body: {
     count?: number;
@@ -104,11 +109,18 @@ const remoteApi = {
     mixModels?: boolean;
     url?: string;
     loadMode?: LoadMode;
-    devices?: Array<{ platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }>;
+    attribution?: TrafficAttributionInput;
+    devices?: Array<{
+      platform: DevicePlatform;
+      model?: string;
+      url?: string;
+      loadMode?: LoadMode;
+      attribution?: TrafficAttributionInput;
+    }>;
   }) => request<{ devices: DeviceSession[] }>('/devices/batch', { method: 'POST', json: body }),
-  addAndroidReal: (body: { url?: string; adb_bridge?: string; model?: string }) =>
+  addAndroidReal: (body: { url?: string; adb_bridge?: string; model?: string; attribution?: TrafficAttributionInput }) =>
     request<{ device: DeviceSession }>('/devices/android', { method: 'POST', json: body }),
-  addIosReal: (body: { wda_base: string; model?: string; url?: string }) =>
+  addIosReal: (body: { wda_base: string; model?: string; url?: string; attribution?: TrafficAttributionInput }) =>
     request<{ device: DeviceSession }>('/devices/ios', { method: 'POST', json: body }),
   clearSessions: () =>
     request<{ ok: boolean; removed: number }>('/sessions', { method: 'DELETE' }),
@@ -119,15 +131,15 @@ const remoteApi = {
       `/sessions/${encodeURIComponent(id)}/mode`,
       { method: 'POST', json: { loadMode } }
     ),
-  navigateAll: (url: string) =>
+  navigateAll: (url: string, attribution?: TrafficAttributionInput) =>
     request<{ ok: boolean; devices: DeviceSession[] }>('/sessions/navigate-all', {
       method: 'POST',
-      json: { url },
+      json: attribution ? { url, attribution } : { url },
     }),
-  navigate: (id: string, url: string) =>
+  navigate: (id: string, url: string, attribution?: TrafficAttributionInput) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/navigate`,
-      { method: 'POST', json: { url } }
+      { method: 'POST', json: attribution ? { url, attribution } : { url } }
     ),
   sendInput: (
     id: string,
@@ -138,15 +150,53 @@ const remoteApi = {
       { method: 'POST', json: payload }
     ),
   heartbeat: (id: string, payload: HeartbeatPayload) =>
-    request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/heartbeat`, {
+    request<{
+      ok: boolean;
+      mitigation?: { action: MemoryMitigationType; reason: string; nonce: number } | null;
+    }>(`/sessions/${encodeURIComponent(id)}/heartbeat`, {
       method: 'POST',
       json: payload,
     }),
   heartbeatBatch: (items: HeartbeatBatchItem[]) =>
-    request<{ ok: boolean; updated: number }>('/sessions/heartbeat-batch', {
+    request<{
+      ok: boolean;
+      updated: number;
+      mitigations?: Array<{ id: string; action: MemoryMitigationType; reason: string; nonce: number }>;
+    }>('/sessions/heartbeat-batch', {
       method: 'POST',
       json: { items },
     }),
+  clearDeviceCache: (id: string) =>
+    request<{ ok: boolean; trimmed: number; device: DeviceSession }>(
+      `/sessions/${encodeURIComponent(id)}/clear-cache`,
+      { method: 'POST', json: {} }
+    ),
+  softRefreshDevice: (id: string) =>
+    request<{ ok: boolean; trimmed: number; device: DeviceSession }>(
+      `/sessions/${encodeURIComponent(id)}/soft-refresh`,
+      { method: 'POST', json: {} }
+    ),
+  sweepMemory: () =>
+    request<{
+      ok: boolean;
+      clearedCaches: number;
+      softRefreshed: number;
+      trimmedItems: number;
+    }>('/memory/sweep', { method: 'POST', json: {} }),
+  recordLeadEvent: (id: string, payload: HeartbeatLeadEventInput) =>
+    request<{ ok: boolean; event: LeadEventRecord; device: DeviceSession }>(
+      `/sessions/${encodeURIComponent(id)}/lead-event`,
+      { method: 'POST', json: payload }
+    ),
+  autoQualifyLeads: (opts?: {
+    minBrowseMs?: number;
+    minScrollPercent?: number;
+    minInteractions?: number;
+  }) =>
+    request<{ ok: boolean; qualifiedCount: number; sessionIds: string[] }>(
+      '/leads/auto-qualify',
+      { method: 'POST', json: opts || {} }
+    ),
   aiStart: (payload: AiStartRequest): Promise<AiStartResponse> =>
     request<AiStartResponse>('/ai/start', {
       method: 'POST',
@@ -268,6 +318,11 @@ const staticApi: typeof remoteApi = {
   sendInput: localBackend.sendInput,
   heartbeat: localBackend.heartbeat,
   heartbeatBatch: localBackend.heartbeatBatch,
+  clearDeviceCache: localBackend.clearDeviceCache,
+  softRefreshDevice: localBackend.softRefreshDevice,
+  sweepMemory: localBackend.sweepMemory,
+  recordLeadEvent: localBackend.recordLeadEvent,
+  autoQualifyLeads: localBackend.autoQualifyLeads,
   scrapeAll: localBackend.scrapeAll,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStart: unavailable('Auto Browse'),
