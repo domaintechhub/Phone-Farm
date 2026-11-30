@@ -15,6 +15,10 @@ import type {
   ScrapeDeviceResult,
   ScrapeSpec,
   SearchEngineOption,
+  SearchPagePerformanceRow,
+  SearchPerformanceSnapshot,
+  SearchQueryPerformanceRow,
+  SearchSeoAuditItem,
   TrafficAttributionInput,
   WebsiteResolveResponse,
   WebsiteSearchCandidate,
@@ -53,10 +57,191 @@ interface LinkHit {
   lastActiveAt: number;
 }
 
+interface LocalQueryStat {
+  query: string;
+  engine: string;
+  impressions: number;
+  clicks: number;
+  positionSum: number;
+  topUrl: string;
+  lastSearchedAt: number;
+}
+
+interface LocalPageStat {
+  url: string;
+  domain: string;
+  impressions: number;
+  clicks: number;
+  positionSum: number;
+}
+
 const sessions = new Map<string, DeviceSession>();
 const linkHits = new Map<string, LinkHit>();
 const recentHits: AnalyticsHitEvent[] = [];
+const localSearchQueries = new Map<string, LocalQueryStat>();
+const localSearchPages = new Map<string, LocalPageStat>();
+const localSeoAudits = new Map<string, SearchSeoAuditItem>();
 let nextId = 1;
+
+function recordLocalSearchImpressions(resolved: WebsiteResolveResponse, weight = 1): void {
+  if (resolved.isDirectUrl || resolved.results.length === 0) return;
+  const now = Date.now();
+  const key = resolved.query.trim().toLowerCase();
+  const topPos = resolved.results[0]?.position || 1;
+  const prevQ = localSearchQueries.get(key);
+  if (prevQ) {
+    prevQ.impressions += weight;
+    prevQ.positionSum += topPos * weight;
+    prevQ.engine = resolved.matchedEngine || prevQ.engine;
+    prevQ.topUrl = resolved.resolvedUrl;
+    prevQ.lastSearchedAt = now;
+  } else {
+    localSearchQueries.set(key, {
+      query: resolved.query,
+      engine: resolved.matchedEngine || 'Brand Index',
+      impressions: weight,
+      clicks: 0,
+      positionSum: topPos * weight,
+      topUrl: resolved.resolvedUrl,
+      lastSearchedAt: now,
+    });
+  }
+
+  for (const item of resolved.results) {
+    const pos = item.position || 1;
+    const prevP = localSearchPages.get(item.url);
+    if (prevP) {
+      prevP.impressions += weight;
+      prevP.positionSum += pos * weight;
+    } else {
+      localSearchPages.set(item.url, {
+        url: item.url,
+        domain: item.domain,
+        impressions: weight,
+        clicks: 0,
+        positionSum: pos * weight,
+      });
+    }
+  }
+}
+
+function recordLocalSearchClick(opts: {
+  query?: string;
+  url: string;
+  position?: number;
+  deviceCount?: number;
+}): void {
+  const now = Date.now();
+  const clicks = Math.max(1, Math.min(1500, Math.round(opts.deviceCount || 1)));
+  const pos = Math.max(1, Math.round(opts.position || 1));
+  const cleanQuery = (opts.query || '').trim();
+  const qKey = cleanQuery.toLowerCase();
+
+  if (qKey) {
+    const prevQ = localSearchQueries.get(qKey);
+    if (prevQ) {
+      prevQ.clicks += clicks;
+      if (prevQ.impressions < prevQ.clicks) {
+        const delta = prevQ.clicks - prevQ.impressions;
+        prevQ.impressions += delta;
+        prevQ.positionSum += pos * delta;
+      }
+      prevQ.topUrl = opts.url;
+      prevQ.lastSearchedAt = now;
+    } else {
+      localSearchQueries.set(qKey, {
+        query: cleanQuery,
+        engine: 'Search',
+        impressions: clicks,
+        clicks,
+        positionSum: pos * clicks,
+        topUrl: opts.url,
+        lastSearchedAt: now,
+      });
+    }
+  }
+
+  let domain = opts.url;
+  try {
+    domain = new URL(opts.url).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    domain = opts.url;
+  }
+
+  const prevP = localSearchPages.get(opts.url);
+  if (prevP) {
+    prevP.clicks += clicks;
+    if (prevP.impressions < prevP.clicks) {
+      const delta = prevP.clicks - prevP.impressions;
+      prevP.impressions += delta;
+      prevP.positionSum += pos * delta;
+    }
+  } else {
+    localSearchPages.set(opts.url, {
+      url: opts.url,
+      domain,
+      impressions: clicks,
+      clicks,
+      positionSum: pos * clicks,
+    });
+  }
+}
+
+function buildLocalSearchPerformanceSnapshot(
+  activeSessions: ActiveBrowserSummary[]
+): SearchPerformanceSnapshot {
+  let totalClicks = 0;
+  let totalImpressions = 0;
+  let totalPosWeighted = 0;
+
+  const queries: SearchQueryPerformanceRow[] = Array.from(localSearchQueries.values())
+    .map((q) => ({
+      query: q.query,
+      engine: q.engine,
+      impressions: q.impressions,
+      clicks: q.clicks,
+      ctr: q.impressions > 0 ? Number(((q.clicks / q.impressions) * 100).toFixed(1)) : 0,
+      avgPosition: q.impressions > 0 ? Number((q.positionSum / q.impressions).toFixed(1)) : 0,
+      topUrl: q.topUrl,
+      lastSearchedAt: q.lastSearchedAt,
+    }))
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions || b.lastSearchedAt - a.lastSearchedAt);
+
+  const pages: SearchPagePerformanceRow[] = Array.from(localSearchPages.values())
+    .map((p) => {
+      totalClicks += p.clicks;
+      totalImpressions += p.impressions;
+      totalPosWeighted += p.positionSum;
+      const matching = activeSessions.filter((s) => s.url === p.url);
+      const activeBrowsers = matching.filter((s) => s.status === 'browsing').length;
+      const avgBrowseMs =
+        matching.length > 0
+          ? Math.round(matching.reduce((acc, s) => acc + s.activeBrowseMs, 0) / matching.length)
+          : 0;
+      return {
+        url: p.url,
+        domain: p.domain,
+        impressions: p.impressions,
+        clicks: p.clicks,
+        ctr: p.impressions > 0 ? Number(((p.clicks / p.impressions) * 100).toFixed(1)) : 0,
+        avgPosition: p.impressions > 0 ? Number((p.positionSum / p.impressions).toFixed(1)) : 0,
+        activeBrowsers,
+        avgBrowseMs,
+      };
+    })
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions);
+
+  return {
+    totalClicks,
+    totalImpressions,
+    averageCtr: totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(1)) : 0,
+    averagePosition:
+      totalImpressions > 0 ? Number((totalPosWeighted / totalImpressions).toFixed(1)) : 0,
+    queries,
+    pages,
+    seoAudits: Array.from(localSeoAudits.values()).sort((a, b) => b.auditedAt - a.auditedAt),
+  };
+}
 
 function load(): void {
   try {
@@ -262,6 +447,7 @@ export function buildSnapshot(): RealtimeSnapshot {
     activeSessions,
     recentHits: recentHits.slice(0, 20),
     leadAnalytics: computeLeadAnalytics(sessions.values(), now, effectiveStatus),
+    searchPerformance: buildLocalSearchPerformanceSnapshot(activeSessions),
   };
 }
 
@@ -804,6 +990,7 @@ export const localBackend = {
             description: `Brand domain (${item.domain})`,
             engine: 'Brand Index',
             domain: item.domain,
+            position: candidates.length + 1,
           });
         }
       }
@@ -820,10 +1007,11 @@ export const localBackend = {
         title: query,
         engine: 'Direct Guess',
         domain: `${slug}.com`,
+        position: 1,
       });
     }
 
-    return {
+    const resolved: WebsiteResolveResponse = {
       query,
       isDirectUrl: false,
       resolvedUrl: candidates[0].url,
@@ -833,6 +1021,29 @@ export const localBackend = {
       enginesSearched: ['Brand Index'],
       results: candidates,
     };
+    recordLocalSearchImpressions(resolved, 1);
+    return resolved;
+  },
+
+  recordSearchClick: async (payload: {
+    query?: string;
+    url: string;
+    position?: number;
+    deviceCount?: number;
+  }) => {
+    recordLocalSearchClick(payload);
+    return { ok: true };
+  },
+
+  auditPageSeo: async (_url: string): Promise<{ ok: boolean; audit: SearchSeoAuditItem }> => {
+    throw new Error(BACKEND_ONLY);
+  },
+
+  resetSearchPerformance: async () => {
+    localSearchQueries.clear();
+    localSearchPages.clear();
+    localSeoAudits.clear();
+    return { ok: true };
   },
 
   aiUnavailable: (): never => {

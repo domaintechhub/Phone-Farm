@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import { GoogleGenAI } from '@google/genai';
 import type {
   SearchEngineOption,
+  SearchSeoAuditItem,
   WebsiteResolveResponse,
   WebsiteSearchCandidate,
 } from './src/types.ts';
@@ -615,7 +616,10 @@ function scoreAndRankCandidates(
     const count = perDomain.get(item.candidate.domain) || 0;
     if (count >= 2) continue;
     perDomain.set(item.candidate.domain, count + 1);
-    finalResults.push(item.candidate);
+    finalResults.push({
+      ...item.candidate,
+      position: finalResults.length + 1,
+    });
     if (finalResults.length >= 6) break;
   }
 
@@ -742,4 +746,107 @@ export async function resolveWebsiteInput(
   searchCache.set(cacheKey, { data: result, storedAt: Date.now() });
 
   return result;
+}
+
+export function auditPageSeo(html: string, url: string): SearchSeoAuditItem {
+  const recommendations: string[] = [];
+  let title = '';
+  let metaDescription = '';
+  let hasCanonical = false;
+  let hasViewport = false;
+  let h1Count = 0;
+  let hasSchemaOrg = false;
+  let hasOpenGraph = false;
+
+  try {
+    const $ = cheerio.load(html);
+    title = $('title').first().text().replace(/\s+/g, ' ').trim();
+    metaDescription = (
+      $('meta[name="description"]').attr('content') ||
+      $('meta[property="og:description"]').attr('content') ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    hasCanonical = $('link[rel="canonical"]').length > 0;
+    hasViewport = $('meta[name="viewport"]').length > 0;
+    h1Count = $('h1').length;
+    hasSchemaOrg =
+      $('script[type="application/ld+json"]').length > 0 ||
+      $('[itemscope]').length > 0;
+    hasOpenGraph =
+      $('meta[property="og:title"]').length > 0 &&
+      $('meta[property="og:description"]').length > 0;
+  } catch {
+    // ignore parse errors
+  }
+
+  let score = 100;
+
+  if (!title) {
+    score -= 25;
+    recommendations.push('Add a clear <title> tag (30–60 chars) targeting your primary search keyword.');
+  } else if (title.length < 25) {
+    score -= 10;
+    recommendations.push(`Title is short (${title.length} chars). Expand to 40–60 chars with clear value to lift SERP CTR.`);
+  } else if (title.length > 65) {
+    score -= 8;
+    recommendations.push(`Title may truncate in Google results (${title.length} chars). Tighten under 60 chars.`);
+  }
+
+  if (!metaDescription) {
+    score -= 20;
+    recommendations.push('Missing meta description — add a compelling 120–155 char summary with a call-to-action to raise CTR from 0%.');
+  } else if (metaDescription.length < 70) {
+    score -= 8;
+    recommendations.push(`Meta description is brief (${metaDescription.length} chars). Aim for 120–155 chars.`);
+  } else if (metaDescription.length > 165) {
+    score -= 5;
+    recommendations.push(`Meta description is long (${metaDescription.length} chars) and may clip in search snippets.`);
+  }
+
+  if (h1Count === 0) {
+    score -= 15;
+    recommendations.push('Add one descriptive <h1> heading aligned with the query intent.');
+  } else if (h1Count > 1) {
+    score -= 6;
+    recommendations.push(`Found ${h1Count} <h1> headings — consolidate to one primary <h1>.`);
+  }
+
+  if (!hasCanonical) {
+    score -= 10;
+    recommendations.push('Add a <link rel="canonical"> tag to prevent duplicate URL dilution.');
+  }
+
+  if (!hasViewport) {
+    score -= 10;
+    recommendations.push('Add <meta name="viewport" content="width=device-width, initial-scale=1"> for mobile-first indexing.');
+  }
+
+  if (!hasSchemaOrg) {
+    score -= 10;
+    recommendations.push('Add Schema.org JSON-LD structured data for rich snippets (improves CTR at positions 10–40).');
+  }
+
+  if (!hasOpenGraph) {
+    score -= 10;
+    recommendations.push('Add og:title and og:description tags for social & discover previews.');
+  }
+
+  return {
+    url,
+    title,
+    titleLength: title.length,
+    metaDescription,
+    metaDescriptionLength: metaDescription.length,
+    hasCanonical,
+    hasViewport,
+    hasH1: h1Count > 0,
+    h1Count,
+    hasSchemaOrg,
+    hasOpenGraph,
+    score: Math.max(0, Math.min(100, score)),
+    recommendations,
+    auditedAt: Date.now(),
+  };
 }

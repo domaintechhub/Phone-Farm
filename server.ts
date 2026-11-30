@@ -26,9 +26,14 @@ import type {
   ScrapeDeviceResult,
   ScrapeSpec,
   SearchEngineOption,
+  SearchPagePerformanceRow,
+  SearchPerformanceSnapshot,
+  SearchQueryPerformanceRow,
+  SearchSeoAuditItem,
   TrafficAttributionInput,
+  WebsiteResolveResponse,
 } from './src/types.ts';
-import { resolveWebsiteInput } from './serverSearch.ts';
+import { auditPageSeo, resolveWebsiteInput } from './serverSearch.ts';
 import {
   appendAttributionToUrl,
   applyLeadEventToSession,
@@ -556,6 +561,212 @@ const linkHits = new Map<
 const recentHits: AnalyticsHitEvent[] = [];
 const sseClients = new Map<string, express.Response>();
 
+interface InternalQueryStat {
+  query: string;
+  engine: string;
+  impressions: number;
+  clicks: number;
+  positionSum: number;
+  topUrl: string;
+  lastSearchedAt: number;
+}
+
+interface InternalPageStat {
+  url: string;
+  domain: string;
+  impressions: number;
+  clicks: number;
+  positionSum: number;
+}
+
+const searchQueryStats = new Map<string, InternalQueryStat>();
+const searchPageStats = new Map<string, InternalPageStat>();
+const seoAuditsMap = new Map<string, SearchSeoAuditItem>();
+
+function recordSearchImpressions(resolved: WebsiteResolveResponse, impressionWeight = 1) {
+  if (resolved.isDirectUrl || resolved.results.length === 0) return;
+  const now = Date.now();
+  const key = resolved.query.trim().toLowerCase();
+  const prevQ = searchQueryStats.get(key);
+  const topPos = resolved.results[0]?.position || 1;
+  const addedImp = Math.max(1, impressionWeight);
+
+  if (prevQ) {
+    prevQ.impressions += addedImp;
+    prevQ.positionSum += topPos * addedImp;
+    prevQ.engine = resolved.matchedEngine || prevQ.engine;
+    prevQ.topUrl = resolved.resolvedUrl;
+    prevQ.lastSearchedAt = now;
+  } else {
+    searchQueryStats.set(key, {
+      query: resolved.query,
+      engine: resolved.matchedEngine || 'All',
+      impressions: addedImp,
+      clicks: 0,
+      positionSum: topPos * addedImp,
+      topUrl: resolved.resolvedUrl,
+      lastSearchedAt: now,
+    });
+  }
+
+  for (const item of resolved.results) {
+    const pos = item.position || 1;
+    const prevP = searchPageStats.get(item.url);
+    if (prevP) {
+      prevP.impressions += addedImp;
+      prevP.positionSum += pos * addedImp;
+    } else {
+      searchPageStats.set(item.url, {
+        url: item.url,
+        domain: item.domain,
+        impressions: addedImp,
+        clicks: 0,
+        positionSum: pos * addedImp,
+      });
+    }
+  }
+}
+
+function recordSearchClickEvent(opts: {
+  query?: string;
+  url: string;
+  position?: number;
+  deviceCount?: number;
+}) {
+  const now = Date.now();
+  const clicksToAdd = Math.max(1, Math.min(1500, Math.round(opts.deviceCount || 1)));
+  const pos = Math.max(1, Math.round(opts.position || 1));
+  const cleanQuery = (opts.query || '').trim();
+  const qKey = cleanQuery.toLowerCase();
+
+  if (qKey) {
+    const prevQ = searchQueryStats.get(qKey);
+    if (prevQ) {
+      prevQ.clicks += clicksToAdd;
+      if (prevQ.impressions < prevQ.clicks) {
+        const delta = prevQ.clicks - prevQ.impressions;
+        prevQ.impressions += delta;
+        prevQ.positionSum += pos * delta;
+      }
+      prevQ.topUrl = opts.url;
+      prevQ.lastSearchedAt = now;
+    } else {
+      searchQueryStats.set(qKey, {
+        query: cleanQuery,
+        engine: 'Search',
+        impressions: clicksToAdd,
+        clicks: clicksToAdd,
+        positionSum: pos * clicksToAdd,
+        topUrl: opts.url,
+        lastSearchedAt: now,
+      });
+    }
+  }
+
+  let domain = '';
+  try {
+    domain = new URL(opts.url).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    domain = opts.url;
+  }
+
+  const prevP = searchPageStats.get(opts.url);
+  if (prevP) {
+    prevP.clicks += clicksToAdd;
+    if (prevP.impressions < prevP.clicks) {
+      const delta = prevP.clicks - prevP.impressions;
+      prevP.impressions += delta;
+      prevP.positionSum += pos * delta;
+    }
+  } else {
+    searchPageStats.set(opts.url, {
+      url: opts.url,
+      domain,
+      impressions: clicksToAdd,
+      clicks: clicksToAdd,
+      positionSum: pos * clicksToAdd,
+    });
+  }
+}
+
+function recordSeoAudit(html: string, url: string): SearchSeoAuditItem {
+  const item = auditPageSeo(html, url);
+  if (seoAuditsMap.size >= 30 && !seoAuditsMap.has(url)) {
+    const oldest = seoAuditsMap.keys().next().value;
+    if (oldest) seoAuditsMap.delete(oldest);
+  }
+  seoAuditsMap.set(url, item);
+  return item;
+}
+
+function buildSearchPerformanceSnapshot(
+  activeSessions: ActiveBrowserSummary[]
+): SearchPerformanceSnapshot {
+  let totalClicks = 0;
+  let totalImpressions = 0;
+  let totalPositionWeighted = 0;
+
+  const queries: SearchQueryPerformanceRow[] = Array.from(searchQueryStats.values())
+    .map((q) => {
+      const avgPosition = q.impressions > 0 ? Number((q.positionSum / q.impressions).toFixed(1)) : 0;
+      const ctr = q.impressions > 0 ? Number(((q.clicks / q.impressions) * 100).toFixed(1)) : 0;
+      return {
+        query: q.query,
+        engine: q.engine,
+        impressions: q.impressions,
+        clicks: q.clicks,
+        ctr,
+        avgPosition,
+        topUrl: q.topUrl,
+        lastSearchedAt: q.lastSearchedAt,
+      };
+    })
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions || b.lastSearchedAt - a.lastSearchedAt);
+
+  const pages: SearchPagePerformanceRow[] = Array.from(searchPageStats.values())
+    .map((p) => {
+      totalClicks += p.clicks;
+      totalImpressions += p.impressions;
+      totalPositionWeighted += p.positionSum;
+
+      const matching = activeSessions.filter((s) => s.url === p.url);
+      const activeBrowsers = matching.filter((s) => s.status === 'browsing').length;
+      const avgBrowseMs =
+        matching.length > 0
+          ? Math.round(matching.reduce((acc, s) => acc + s.activeBrowseMs, 0) / matching.length)
+          : 0;
+
+      return {
+        url: p.url,
+        domain: p.domain,
+        impressions: p.impressions,
+        clicks: p.clicks,
+        ctr: p.impressions > 0 ? Number(((p.clicks / p.impressions) * 100).toFixed(1)) : 0,
+        avgPosition: p.impressions > 0 ? Number((p.positionSum / p.impressions).toFixed(1)) : 0,
+        activeBrowsers,
+        avgBrowseMs,
+      };
+    })
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions);
+
+  const averageCtr =
+    totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(1)) : 0;
+  const averagePosition =
+    totalImpressions > 0 ? Number((totalPositionWeighted / totalImpressions).toFixed(1)) : 0;
+
+  const seoAudits = Array.from(seoAuditsMap.values()).sort((a, b) => b.auditedAt - a.auditedAt);
+
+  return {
+    totalClicks,
+    totalImpressions,
+    averageCtr,
+    averagePosition,
+    queries,
+    pages,
+    seoAudits,
+  };
+}
+
 let nextId = 1;
 
 function createSessionId(): string {
@@ -799,6 +1010,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     activeSessions,
     recentHits: recentHits.slice(0, 20),
     leadAnalytics: computeLeadAnalytics(sessions.values(), now, getEffectiveStatusAndPendingMs),
+    searchPerformance: buildSearchPerformanceSnapshot(activeSessions),
   };
 }
 
@@ -1821,12 +2033,59 @@ async function startServer() {
 
     try {
       const resolved = await resolveWebsiteInput(query, engine);
+      if (!resolved.isDirectUrl) {
+        recordSearchImpressions(resolved, 1);
+        broadcastRealtime();
+      }
       res.json(resolved);
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to locate a matching website.';
       res.status(404).json({ error: message });
     }
+  });
+
+  app.post('/api/search/click', (req, res) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 200) : '';
+    const position = typeof req.body?.position === 'number' ? req.body.position : 1;
+    const deviceCount = typeof req.body?.deviceCount === 'number' ? req.body.deviceCount : 1;
+    if (!url || !isSafeExternalHttpUrl(url)) {
+      res.status(400).json({ error: 'Valid public URL is required.' });
+      return;
+    }
+    recordSearchClickEvent({ query, url, position, deviceCount });
+    broadcastRealtime(true);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/search/audit', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'URL is required to run an SEO audit.' });
+      return;
+    }
+    const targetUrl = normalizeUrl(rawUrl);
+    if (!isSafeExternalHttpUrl(targetUrl)) {
+      res.status(400).json({ error: 'Only public http:// or https:// URLs are permitted.' });
+      return;
+    }
+    try {
+      const fetched = await fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 8');
+      const audit = recordSeoAudit(fetched.html, fetched.finalUrl);
+      broadcastRealtime(true);
+      res.json({ ok: true, audit });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to audit page.' });
+    }
+  });
+
+  app.post('/api/search/reset', (_req, res) => {
+    searchQueryStats.clear();
+    searchPageStats.clear();
+    seoAuditsMap.clear();
+    broadcastRealtime(true);
+    res.json({ ok: true });
   });
 
   app.get('/api/models', (_req, res) => {
@@ -2629,6 +2888,7 @@ async function startServer() {
         recordSiteLinks(fetched.finalUrl, discoveredLinks);
       }
       extractAndRecordPageSignals(fetched.html, fetched.finalUrl);
+      recordSeoAudit(fetched.html, fetched.finalUrl);
       if (targetUrl !== fetched.finalUrl) {
         extractAndRecordPageSignals(fetched.html, targetUrl);
       }

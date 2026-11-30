@@ -47,6 +47,47 @@ import { BridgePanel } from './components/BridgePanel.tsx';
 
 const MAX_LIVE_FRAMES = 12;
 
+function buildOrganicSearchAttribution(
+  engineOpt: SearchEngineOption,
+  matchedEngine?: string
+): TrafficAttributionInput {
+  const hint = (matchedEngine || engineOpt || '').toLowerCase();
+  if (hint.includes('bing')) {
+    return {
+      preset: 'organic_search',
+      channel: 'Organic Search',
+      source: 'bing',
+      medium: 'organic',
+      referrer: 'https://www.bing.com/',
+    };
+  }
+  if (hint.includes('duckduckgo')) {
+    return {
+      preset: 'organic_search',
+      channel: 'Organic Search',
+      source: 'duckduckgo',
+      medium: 'organic',
+      referrer: 'https://duckduckgo.com/',
+    };
+  }
+  if (hint.includes('safari') || engineOpt === 'safari') {
+    return {
+      preset: 'organic_search',
+      channel: 'Organic Search',
+      source: 'safari',
+      medium: 'organic',
+      referrer: 'https://www.google.com/',
+    };
+  }
+  return {
+    preset: 'organic_search',
+    channel: 'Organic Search',
+    source: 'google',
+    medium: 'organic',
+    referrer: 'https://www.google.com/',
+  };
+}
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('devices');
   const [models, setModels] = useState<DeviceModel[]>([]);
@@ -519,6 +560,8 @@ export default function App() {
   }) => {
     const rawInput = payload.url.trim();
     let normalized = 'https://example.com';
+    let effectiveAttribution = payload.attribution;
+    let resolvedSearchMeta: { query: string; position: number } | null = null;
     if (rawInput) {
       if (looksLikeUrlOrDomain(rawInput)) {
         normalized = normalizeDirectUrl(rawInput);
@@ -528,9 +571,27 @@ export default function App() {
         normalized = resolved.resolvedUrl;
         setLastSearchResult(resolved);
         setGlobalUrl(resolved.resolvedUrl);
+        if (!effectiveAttribution) {
+          effectiveAttribution = buildOrganicSearchAttribution(searchEngine, resolved.matchedEngine);
+        }
+        resolvedSearchMeta = {
+          query: resolved.query,
+          position: resolved.results[0]?.position || 1,
+        };
       }
     }
     const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(1200, payload.count ?? 1)) : 1;
+
+    if (resolvedSearchMeta) {
+      void api
+        .recordSearchClick({
+          query: resolvedSearchMeta.query,
+          url: normalized,
+          position: resolvedSearchMeta.position,
+          deviceCount: qty,
+        })
+        .catch(() => {});
+    }
 
     if (payload.kind === 'emulated' && qty > 1) {
       const res = await api.addEmulatedBatch({
@@ -539,7 +600,7 @@ export default function App() {
         model: payload.model,
         mixModels: Boolean(payload.mixModels),
         url: normalized,
-        ...(payload.attribution ? { attribution: payload.attribution } : {}),
+        ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
       const nextDevices = [...devicesRef.current, ...res.devices];
       setDevices(nextDevices);
@@ -565,21 +626,21 @@ export default function App() {
         platform: payload.platform,
         model: payload.model,
         url: normalized,
-        ...(payload.attribution ? { attribution: payload.attribution } : {}),
+        ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
     } else if (payload.platform === 'android') {
       res = await api.addAndroidReal({
         url: normalized,
         adb_bridge: payload.adbBridge,
         model: payload.model,
-        ...(payload.attribution ? { attribution: payload.attribution } : {}),
+        ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
     } else {
       res = await api.addIosReal({
         wda_base: payload.wdaBase || 'http://127.0.0.1:8100',
         model: payload.model,
         url: normalized,
-        ...(payload.attribution ? { attribution: payload.attribution } : {}),
+        ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
     }
     const nextDevices = [...devicesRef.current, res.device];
@@ -678,14 +739,24 @@ export default function App() {
       try {
         let targetUrl: string;
         let matchedEngine: string | null = null;
+        let attribution: TrafficAttributionInput | undefined;
         if (looksLikeUrlOrDomain(trimmed)) {
           targetUrl = normalizeDirectUrl(trimmed);
         } else {
           const resolved = await api.resolveWebsite(trimmed, searchEngine);
           targetUrl = resolved.resolvedUrl;
           matchedEngine = resolved.matchedEngine;
+          attribution = buildOrganicSearchAttribution(searchEngine, resolved.matchedEngine);
+          void api
+            .recordSearchClick({
+              query: resolved.query,
+              url: targetUrl,
+              position: resolved.results[0]?.position || 1,
+              deviceCount: 1,
+            })
+            .catch(() => {});
         }
-        const res = await api.navigate(id, targetUrl);
+        const res = await api.navigate(id, targetUrl, attribution);
         setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
         if (matchedEngine) {
           pushToast('success', `Located ${targetUrl} via ${matchedEngine}`);
@@ -729,7 +800,12 @@ export default function App() {
   );
 
   const openAndOptionallyBrowse = useCallback(
-    async (targetUrl: string, autoBrowse: boolean, label?: string) => {
+    async (
+      targetUrl: string,
+      autoBrowse: boolean,
+      label?: string,
+      attribution?: TrafficAttributionInput
+    ) => {
       setGlobalUrl(targetUrl);
       if (devices.length === 0) {
         const defaultPlatform: DevicePlatform = 'ios';
@@ -741,6 +817,7 @@ export default function App() {
           platform: defaultPlatform,
           model: defaultModel,
           url: targetUrl,
+          ...(attribution ? { attribution } : {}),
         });
         const nextDevices = [res.device];
         setDevices(nextDevices);
@@ -756,7 +833,7 @@ export default function App() {
         return;
       }
 
-      const res = await api.navigateAll(targetUrl);
+      const res = await api.navigateAll(targetUrl, attribution);
       setDevices(res.devices);
       if (autoBrowse) {
         startAutoBrowseForDevices(res.devices);
@@ -791,10 +868,20 @@ export default function App() {
     try {
       const resolved = await api.resolveWebsite(raw, searchEngine);
       setLastSearchResult(resolved);
+      const attribution = buildOrganicSearchAttribution(searchEngine, resolved.matchedEngine);
+      void api
+        .recordSearchClick({
+          query: resolved.query,
+          url: resolved.resolvedUrl,
+          position: resolved.results[0]?.position || 1,
+          deviceCount: Math.max(1, devicesRef.current.length),
+        })
+        .catch(() => {});
       await openAndOptionallyBrowse(
         resolved.resolvedUrl,
         true,
-        `Located ${resolved.resolvedUrl} via ${resolved.matchedEngine}`
+        `Located ${resolved.resolvedUrl} via ${resolved.matchedEngine}`,
+        attribution
       );
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Unable to locate website');
@@ -805,17 +892,61 @@ export default function App() {
 
   const handleSelectSearchCandidate = useCallback(
     async (candidateUrl: string) => {
+      const matched = lastSearchResult?.results.find((r) => r.url === candidateUrl);
+      const attribution = buildOrganicSearchAttribution(
+        searchEngine,
+        matched?.engine || lastSearchResult?.matchedEngine
+      );
       setLastSearchResult((prev) =>
         prev ? { ...prev, resolvedUrl: candidateUrl } : prev
       );
+      void api
+        .recordSearchClick({
+          query: lastSearchResult?.query,
+          url: candidateUrl,
+          position: matched?.position || 1,
+          deviceCount: Math.max(1, devicesRef.current.length),
+        })
+        .catch(() => {});
       try {
-        await openAndOptionallyBrowse(candidateUrl, true, `Switched to ${candidateUrl}`);
+        await openAndOptionallyBrowse(
+          candidateUrl,
+          true,
+          `Switched to ${candidateUrl}`,
+          attribution
+        );
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Failed to switch website');
       }
     },
-    [openAndOptionallyBrowse, pushToast]
+    [lastSearchResult, openAndOptionallyBrowse, pushToast, searchEngine]
   );
+
+  const handleAuditSeoUrl = useCallback(
+    async (rawUrl: string) => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return;
+      try {
+        const target = looksLikeUrlOrDomain(trimmed)
+          ? normalizeDirectUrl(trimmed)
+          : (await api.resolveWebsite(trimmed, searchEngine)).resolvedUrl;
+        const res = await api.auditPageSeo(target);
+        pushToast('success', `SEO audit complete for ${res.audit.url} (score ${res.audit.score}/100)`);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to audit URL');
+      }
+    },
+    [pushToast, searchEngine]
+  );
+
+  const handleResetSearchMetrics = useCallback(async () => {
+    try {
+      await api.resetSearchPerformance();
+      pushToast('info', 'Reset search performance metrics');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to reset search metrics');
+    }
+  }, [pushToast]);
 
   const handleDeviceInput = useCallback(
     async (
@@ -1248,6 +1379,8 @@ export default function App() {
             onOpenAddDevice={() => setIsAddOpen(true)}
             onRecordLeadEvent={handleRecordLeadEvent}
             onAutoQualifyLeads={handleAutoQualifyLeads}
+            onAuditSeoUrl={handleAuditSeoUrl}
+            onResetSearchMetrics={handleResetSearchMetrics}
           />
         </main>
       )}

@@ -398,6 +398,7 @@ export interface RealtimeSnapshot {
   activeSessions: ActiveBrowserSummary[];
   recentHits: AnalyticsHitEvent[];
   leadAnalytics?: LeadAnalyticsSnapshot;
+  searchPerformance?: SearchPerformanceSnapshot;
 }
 
 export interface HeartbeatLeadEventInput {
@@ -538,6 +539,7 @@ export interface WebsiteSearchCandidate {
   description?: string;
   engine: string;
   domain: string;
+  position?: number;
 }
 
 export interface WebsiteResolveResponse {
@@ -549,6 +551,55 @@ export interface WebsiteResolveResponse {
   matchedEngine: string;
   enginesSearched: string[];
   results: WebsiteSearchCandidate[];
+}
+
+export interface SearchQueryPerformanceRow {
+  query: string;
+  engine: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  avgPosition: number;
+  topUrl: string;
+  lastSearchedAt: number;
+}
+
+export interface SearchPagePerformanceRow {
+  url: string;
+  domain: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  avgPosition: number;
+  activeBrowsers: number;
+  avgBrowseMs: number;
+}
+
+export interface SearchSeoAuditItem {
+  url: string;
+  title: string;
+  titleLength: number;
+  metaDescription: string;
+  metaDescriptionLength: number;
+  hasCanonical: boolean;
+  hasViewport: boolean;
+  hasH1: boolean;
+  h1Count: number;
+  hasSchemaOrg: boolean;
+  hasOpenGraph: boolean;
+  score: number;
+  recommendations: string[];
+  auditedAt: number;
+}
+
+export interface SearchPerformanceSnapshot {
+  totalClicks: number;
+  totalImpressions: number;
+  averageCtr: number;
+  averagePosition: number;
+  queries: SearchQueryPerformanceRow[];
+  pages: SearchPagePerformanceRow[];
+  seoAudits: SearchSeoAuditItem[];
 }
 
 export interface ToastMessage {

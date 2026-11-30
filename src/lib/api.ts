@@ -16,6 +16,7 @@ import type {
   ScrapeDeviceResult,
   ScrapeSpec,
   SearchEngineOption,
+  SearchSeoAuditItem,
   TrafficAttributionInput,
   WebsiteResolveResponse,
 } from '../types.ts';
@@ -294,6 +295,26 @@ const remoteApi = {
       method: 'POST',
       json: { query, engine },
     }),
+  recordSearchClick: (payload: {
+    query?: string;
+    url: string;
+    position?: number;
+    deviceCount?: number;
+  }) =>
+    request<{ ok: boolean }>('/search/click', {
+      method: 'POST',
+      json: payload,
+    }),
+  auditPageSeo: (url: string) =>
+    request<{ ok: boolean; audit: SearchSeoAuditItem }>('/search/audit', {
+      method: 'POST',
+      json: { url },
+    }),
+  resetSearchPerformance: () =>
+    request<{ ok: boolean }>('/search/reset', {
+      method: 'POST',
+      json: {},
+    }),
   getRealtimeSnapshot: () => request<RealtimeSnapshot>('/realtime/snapshot'),
   proxyUrl: (sessionId: string, targetUrl: string, nonce?: number) => {
     const params = new URLSearchParams({
@@ -332,6 +353,9 @@ const staticApi: typeof remoteApi = {
   autoQualifyLeads: localBackend.autoQualifyLeads,
   scrapeAll: localBackend.scrapeAll,
   resolveWebsite: localBackend.resolveWebsite,
+  recordSearchClick: localBackend.recordSearchClick,
+  auditPageSeo: localBackend.auditPageSeo,
+  resetSearchPerformance: localBackend.resetSearchPerformance,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStart: unavailable('Auto Browse'),
   aiStop: async () => ({ ok: true, active: false }),
