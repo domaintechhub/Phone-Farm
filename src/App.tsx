@@ -36,6 +36,7 @@ import {
   type LayoutMode,
   type PlatformFilter,
   type ScaleMode,
+  type UrlInputMode,
 } from './components/WorkspaceToolbar.tsx';
 import { PhoneCard } from './components/PhoneCard.tsx';
 import { AddDeviceSheet } from './components/AddDeviceSheet.tsx';
@@ -99,6 +100,14 @@ export default function App() {
   const [endpointVersion, setEndpointVersion] = useState(0);
 
   const [globalUrl, setGlobalUrl] = useState('https://example.com');
+  const [urlInputMode, setUrlInputMode] = useState<UrlInputMode>(() => {
+    try {
+      const saved = localStorage.getItem('phonefarm_url_input_mode');
+      return saved === 'direct' ? 'direct' : 'auto_search';
+    } catch {
+      return 'auto_search';
+    }
+  });
   const [searchEngine, setSearchEngine] = useState<SearchEngineOption>('all');
   const [isResolvingUrl, setIsResolvingUrl] = useState(false);
   const [lastSearchResult, setLastSearchResult] = useState<WebsiteResolveResponse | null>(null);
@@ -563,7 +572,7 @@ export default function App() {
     let effectiveAttribution = payload.attribution;
     let resolvedSearchMeta: { query: string; position: number } | null = null;
     if (rawInput) {
-      if (looksLikeUrlOrDomain(rawInput)) {
+      if (urlInputMode === 'direct' || looksLikeUrlOrDomain(rawInput)) {
         normalized = normalizeDirectUrl(rawInput);
         setLastSearchResult(null);
       } else {
@@ -740,7 +749,7 @@ export default function App() {
         let targetUrl: string;
         let matchedEngine: string | null = null;
         let attribution: TrafficAttributionInput | undefined;
-        if (looksLikeUrlOrDomain(trimmed)) {
+        if (urlInputMode === 'direct' || looksLikeUrlOrDomain(trimmed)) {
           targetUrl = normalizeDirectUrl(trimmed);
         } else {
           const resolved = await api.resolveWebsite(trimmed, searchEngine);
@@ -765,7 +774,7 @@ export default function App() {
         pushToast('error', err instanceof Error ? err.message : 'Navigation failed');
       }
     },
-    [pushToast, searchEngine]
+    [pushToast, searchEngine, urlInputMode]
   );
 
   const handleChangeLoadMode = useCallback(
@@ -848,10 +857,22 @@ export default function App() {
     [devices.length, models, pushToast, startAutoBrowseForDevices]
   );
 
+  const handleUrlInputModeChange = useCallback((mode: UrlInputMode) => {
+    setUrlInputMode(mode);
+    if (mode === 'direct') {
+      setLastSearchResult(null);
+    }
+    try {
+      localStorage.setItem('phonefarm_url_input_mode', mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const handleOpenAll = async () => {
     const raw = globalUrl.trim();
     if (!raw || isResolvingUrl) return;
-    const isNameSearch = !looksLikeUrlOrDomain(raw);
+    const isNameSearch = urlInputMode === 'auto_search' && !looksLikeUrlOrDomain(raw);
 
     if (!isNameSearch) {
       setLastSearchResult(null);
@@ -1206,6 +1227,8 @@ export default function App() {
         <WorkspaceToolbar
           globalUrl={globalUrl}
           onGlobalUrlChange={setGlobalUrl}
+          urlInputMode={urlInputMode}
+          onUrlInputModeChange={handleUrlInputModeChange}
           onOpenAll={handleOpenAll}
           searchEngine={searchEngine}
           onSearchEngineChange={setSearchEngine}
