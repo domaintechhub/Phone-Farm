@@ -5,6 +5,7 @@ import type {
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatPayload,
   LoadMode,
   RealtimeSnapshot,
   ScrapeDeviceResult,
@@ -13,6 +14,7 @@ import type {
   ToastMessage,
 } from './types.ts';
 import { api, apiPrefix, isStaticMode, localBackend } from './lib/api.ts';
+import { extractHeartbeatResourceFields } from './lib/resourceMetrics.ts';
 import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
 import { Header, type ActiveSection } from './components/Header.tsx';
 import {
@@ -36,6 +38,8 @@ function normalizeUrlInput(raw: string): string {
   return `https://${trimmed}`;
 }
 
+const MAX_LIVE_FRAMES = 12;
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('devices');
   const [models, setModels] = useState<DeviceModel[]>([]);
@@ -56,6 +60,10 @@ export default function App() {
     }
   });
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
+  const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
+  const [manualWakeIds, setManualWakeIds] = useState<string[]>([]);
+  const cardElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const observerRef = useRef<IntersectionObserver | null>(null);
 
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isPresetsOpen, setIsPresetsOpen] = useState(false);
@@ -147,16 +155,7 @@ export default function App() {
   }, [endpointVersion]);
 
   const handleHeartbeat = useCallback(
-    (
-      id: string,
-      payload: {
-        visible: boolean;
-        pageLoaded?: boolean;
-        scrollPercent?: number;
-        interactionsDelta?: number;
-        title?: string;
-      }
-    ) => {
+    (id: string, payload: HeartbeatPayload) => {
       void api.heartbeat(id, payload).catch(() => {});
     },
     []
@@ -175,10 +174,18 @@ export default function App() {
           visible?: boolean;
           scrollPercent?: number;
           interactionsDelta?: number;
+          cpuPercent?: number;
+          memoryPercent?: number;
+          memoryMb?: number;
+          cpu?: number;
+          memory?: number;
+          memMb?: number;
+          resourceSample?: HeartbeatPayload['resourceSample'];
         };
       } | null;
       if (!data || data.source !== 'phonefarm-frame' || !data.sessionId) return;
       const targetId = data.sessionId;
+      const resourceFields = extractHeartbeatResourceFields(data.payload);
 
       if (data.type === 'navigate' && data.payload?.url) {
         const targetUrl = data.payload.url;
@@ -194,6 +201,7 @@ export default function App() {
           pageLoaded: true,
           scrollPercent: data.payload?.scrollPercent,
           title: data.payload?.title,
+          ...resourceFields,
         });
       } else if (data.type === 'heartbeat' || data.type === 'visibility') {
         handleHeartbeat(targetId, {
@@ -202,12 +210,63 @@ export default function App() {
           scrollPercent: data.payload?.scrollPercent,
           interactionsDelta: data.payload?.interactionsDelta,
           title: data.payload?.title,
+          ...resourceFields,
         });
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
   }, [handleHeartbeat]);
+
+  // Track which device cards are near/in the viewport to budget live iframes cleanly
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setInViewIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const entry of entries) {
+            const id = (entry.target as HTMLElement).dataset.deviceId;
+            if (!id) continue;
+            if (entry.isIntersecting) {
+              if (!next.has(id)) {
+                next.add(id);
+                changed = true;
+              }
+            } else if (next.has(id)) {
+              next.delete(id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+      { rootMargin: '400px 0px', threshold: 0 }
+    );
+    observerRef.current = observer;
+    for (const el of cardElsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+    };
+  }, []);
+
+  const registerCardRef = useCallback((id: string, el: HTMLElement | null) => {
+    const prevEl = cardElsRef.current.get(id);
+    if (prevEl && observerRef.current) {
+      observerRef.current.unobserve(prevEl);
+    }
+    if (el) {
+      el.dataset.deviceId = id;
+      cardElsRef.current.set(id, el);
+      observerRef.current?.observe(el);
+    } else {
+      cardElsRef.current.delete(id);
+    }
+  }, []);
 
   const handleLayoutModeChange = (mode: LayoutMode) => {
     setLayoutMode(mode);
@@ -234,10 +293,31 @@ export default function App() {
     model: string;
     kind: DeviceKind;
     url: string;
+    count?: number;
+    mixModels?: boolean;
     wdaBase?: string;
     adbBridge?: string;
   }) => {
     const normalized = normalizeUrlInput(payload.url) || 'https://example.com';
+    const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(250, payload.count ?? 1)) : 1;
+
+    if (payload.kind === 'emulated' && qty > 1) {
+      const res = await api.addEmulatedBatch({
+        count: qty,
+        platform: payload.platform,
+        model: payload.model,
+        mixModels: Boolean(payload.mixModels),
+        url: normalized,
+      });
+      setDevices((prev) => [...prev, ...res.devices]);
+      setPlatformFilter('all');
+      setFocusedDeviceId(null);
+      setActiveSection('devices');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      pushToast('success', `Launched ${res.devices.length} devices`);
+      return;
+    }
+
     let res: { device: DeviceSession };
     if (payload.kind === 'emulated') {
       res = await api.addEmulated({
@@ -266,17 +346,40 @@ export default function App() {
     pushToast('success', `Launched ${res.device.name}`);
   };
 
-  const handleRemoveDevice = async (id: string) => {
-    const target = devices.find((d) => d.id === id);
-    setDevices((prev) => prev.filter((d) => d.id !== id));
-    if (focusedDeviceId === id) setFocusedDeviceId(null);
-    try {
-      await api.removeSession(id);
-      if (target) pushToast('info', `Removed ${target.name}`);
-    } catch {
-      // ignore if already deleted
+  const handleRemoveDevice = useCallback(
+    async (id: string) => {
+      setDevices((prev) => {
+        const target = prev.find((d) => d.id === id);
+        if (target) pushToast('info', `Removed ${target.name}`);
+        return prev.filter((d) => d.id !== id);
+      });
+      setFocusedDeviceId((cur) => (cur === id ? null : cur));
+      setManualWakeIds((prev) => prev.filter((w) => w !== id));
+      try {
+        await api.removeSession(id);
+      } catch {
+        // ignore if already deleted
+      }
+    },
+    [pushToast]
+  );
+
+  const handleClearAll = useCallback(async () => {
+    if (aiActiveRef.current) {
+      aiActiveRef.current = false;
+      setAiActive(false);
+      void api.aiStop().catch(() => {});
     }
-  };
+    setDevices([]);
+    setFocusedDeviceId(null);
+    setManualWakeIds([]);
+    try {
+      await api.clearSessions();
+      pushToast('info', 'Cleared all devices');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to clear devices');
+    }
+  }, [pushToast]);
 
   const handleNavigateDevice = useCallback(
     async (id: string, rawUrl: string) => {
@@ -292,34 +395,40 @@ export default function App() {
     [pushToast]
   );
 
-  const handleChangeLoadMode = async (id: string, mode: LoadMode) => {
-    try {
-      const res = await api.setLoadMode(id, mode);
-      setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
-      pushToast(
-        'info',
-        mode === 'direct'
-          ? 'Switched to Direct mode'
-          : 'Switched to Proxy mode'
-      );
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Failed to change mode');
-    }
-  };
+  const handleChangeLoadMode = useCallback(
+    async (id: string, mode: LoadMode) => {
+      try {
+        const res = await api.setLoadMode(id, mode);
+        setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+        pushToast(
+          'info',
+          mode === 'direct'
+            ? 'Switched to Direct mode'
+            : 'Switched to Proxy mode'
+        );
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to change mode');
+      }
+    },
+    [pushToast]
+  );
+
+  const handleToggleFocus = useCallback((id: string) => {
+    setFocusedDeviceId((cur) => (cur === id ? null : id));
+  }, []);
+
+  const handleWakeFrame = useCallback((id: string) => {
+    setManualWakeIds((prev) => [id, ...prev.filter((item) => item !== id)].slice(0, MAX_LIVE_FRAMES));
+  }, []);
 
   const handleOpenAll = async () => {
     const url = normalizeUrlInput(globalUrl);
     if (!url || devices.length === 0) return;
     setGlobalUrl(url);
     try {
-      const updated = await Promise.all(
-        devices.map(async (d) => {
-          const res = await api.navigate(d.id, url);
-          return res.device;
-        })
-      );
-      setDevices(updated);
-      pushToast('success', `Opened ${url} on ${updated.length} devices`);
+      const res = await api.navigateAll(url);
+      setDevices(res.devices);
+      pushToast('success', `Opened ${url} on ${res.devices.length} devices`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to broadcast URL');
     }
@@ -454,45 +563,59 @@ export default function App() {
       void api.aiStop().catch(() => {});
     }
     setFocusedDeviceId(null);
+    setManualWakeIds([]);
 
-    await Promise.allSettled(devices.map((d) => api.removeSession(d.id)));
+    await api.clearSessions().catch(() => {});
 
-    const results = await Promise.allSettled(
-      preset.devices.map(async (item) => {
-        const normalized = normalizeUrlInput(item.url) || 'https://example.com';
-        if (item.kind === 'emulated') {
-          const res = await api.addEmulated({
-            platform: item.platform,
-            model: item.model,
-            url: normalized,
-            loadMode: item.loadMode === 'direct' ? 'direct' : 'proxy',
-          });
-          return res.device;
-        }
-        if (item.platform === 'android') {
-          const res = await api.addAndroidReal({
-            url: normalized,
-            adb_bridge: item.wdaBase,
-            model: item.model,
-          });
-          return res.device;
-        }
-        const res = await api.addIosReal({
-          wda_base: item.wdaBase || 'http://127.0.0.1:8100',
-          model: item.model,
-          url: normalized,
-        });
-        return res.device;
-      })
-    );
+    const emulatedItems = preset.devices.filter((d) => d.kind === 'emulated');
+    const realItems = preset.devices.filter((d) => d.kind !== 'emulated');
 
     const restoredDevices: DeviceSession[] = [];
     let failedCount = 0;
-    for (const r of results) {
-      if (r.status === 'fulfilled') {
-        restoredDevices.push(r.value);
-      } else {
-        failedCount += 1;
+
+    if (emulatedItems.length > 0) {
+      try {
+        const batchRes = await api.addEmulatedBatch({
+          devices: emulatedItems.map((item) => ({
+            platform: item.platform,
+            model: item.model,
+            url: normalizeUrlInput(item.url) || 'https://example.com',
+            loadMode: item.loadMode === 'direct' ? 'direct' : 'proxy',
+          })),
+        });
+        restoredDevices.push(...batchRes.devices);
+      } catch {
+        failedCount += emulatedItems.length;
+      }
+    }
+
+    if (realItems.length > 0) {
+      const results = await Promise.allSettled(
+        realItems.map(async (item) => {
+          const normalized = normalizeUrlInput(item.url) || 'https://example.com';
+          if (item.platform === 'android') {
+            const res = await api.addAndroidReal({
+              url: normalized,
+              adb_bridge: item.wdaBase,
+              model: item.model,
+            });
+            return res.device;
+          }
+          const res = await api.addIosReal({
+            wda_base: item.wdaBase || 'http://127.0.0.1:8100',
+            model: item.model,
+            url: normalized,
+          });
+          return res.device;
+        })
+      );
+
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          restoredDevices.push(r.value);
+        } else {
+          failedCount += 1;
+        }
       }
     }
 
@@ -538,11 +661,43 @@ export default function App() {
     return map;
   }, [realtime]);
 
-  const visibleDevices = devices.filter((d) => {
-    if (focusedDeviceId) return d.id === focusedDeviceId;
-    if (platformFilter === 'all') return true;
-    return d.platform === platformFilter;
-  });
+  const visibleDevices = useMemo(
+    () =>
+      devices.filter((d) => {
+        if (focusedDeviceId) return d.id === focusedDeviceId;
+        if (platformFilter === 'all') return true;
+        return d.platform === platformFilter;
+      }),
+    [devices, focusedDeviceId, platformFilter]
+  );
+
+  // Budget live iframe instances to MAX_LIVE_FRAMES (prioritizing focused + on-screen cards)
+  // so 100+ devices remain fast and never exhaust browser tab memory.
+  const activeFrameIds = useMemo(() => {
+    const active = new Set<string>();
+    if (visibleDevices.length <= MAX_LIVE_FRAMES) {
+      for (const d of visibleDevices) active.add(d.id);
+      return active;
+    }
+    const visibleSet = new Set(visibleDevices.map((d) => d.id));
+    if (focusedDeviceId && visibleSet.has(focusedDeviceId)) {
+      active.add(focusedDeviceId);
+    }
+    for (const id of manualWakeIds) {
+      if (active.size >= MAX_LIVE_FRAMES) break;
+      if (visibleSet.has(id)) active.add(id);
+    }
+    for (const d of visibleDevices) {
+      if (active.size >= MAX_LIVE_FRAMES) break;
+      if (inViewIds.has(d.id)) active.add(d.id);
+    }
+    if (active.size === 0) {
+      for (const d of visibleDevices.slice(0, MAX_LIVE_FRAMES)) {
+        active.add(d.id);
+      }
+    }
+    return active;
+  }, [visibleDevices, focusedDeviceId, manualWakeIds, inViewIds]);
 
   return (
     <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-[#0b0e14] text-neutral-900 dark:text-neutral-100">
@@ -570,6 +725,8 @@ export default function App() {
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           deviceCount={devices.length}
+          liveFrameCount={activeFrameIds.size}
+          onClearAll={handleClearAll}
           realtime={realtime}
           sseConnected={sseConnected}
           aiActive={aiActive}
@@ -658,43 +815,56 @@ export default function App() {
                     : visibleDevices.length === 1
                       ? 'max-w-[360px] mx-auto'
                       : visibleDevices.length === 2
-                        ? 'columns-1 sm:columns-2 max-w-3xl mx-auto gap-5 sm:gap-6'
+                        ? 'grid grid-cols-1 sm:grid-cols-2 items-start max-w-3xl mx-auto gap-5 sm:gap-6'
                         : scaleMode === 'actual'
-                          ? 'columns-1 lg:columns-2 xl:columns-3 gap-5 sm:gap-6'
-                          : 'columns-1 sm:columns-2 lg:columns-3 gap-5 sm:gap-6'
+                          ? 'grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 items-start gap-5 sm:gap-6'
+                          : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 items-start gap-5 sm:gap-6'
               }
             >
-              {visibleDevices.map((device) => (
-                <div
-                  key={device.id}
-                  className={
-                    focusedDeviceId || layoutMode === 'list'
-                      ? 'w-full'
-                      : 'break-inside-avoid mb-5 sm:mb-6'
-                  }
-                >
-                  <PhoneCard
-                    device={device}
-                    scaleMode={scaleMode}
-                    layoutMode={layoutMode}
-                    isFocused={focusedDeviceId === device.id}
-                    linkPresence={presenceByUrl.get(device.current_url)}
-                    liveSession={liveSessionById.get(device.id)}
-                    aiActive={aiActive}
-                    aiInstruction={aiInstruction}
-                    onAiError={handleAiError}
-                    onToggleFocus={(id) =>
-                      setFocusedDeviceId((cur) => (cur === id ? null : id))
+              {visibleDevices.map((device) => {
+                const liveSession = liveSessionById.get(device.id);
+                const hasResourceSamples = Boolean(
+                  liveSession?.resourceHistory?.length || device.resourceHistory?.length
+                );
+                return (
+                  <div
+                    key={device.id}
+                    ref={(el) => registerCardRef(device.id, el)}
+                    style={
+                      visibleDevices.length > 12 && !focusedDeviceId
+                        ? {
+                            contentVisibility: 'auto',
+                            containIntrinsicSize:
+                              layoutMode === 'list' ? 'auto 160px' : 'auto 540px',
+                          }
+                        : undefined
                     }
-                    onNavigate={handleNavigateDevice}
-                    onChangeLoadMode={handleChangeLoadMode}
-                    onInput={handleDeviceInput}
-                    onHeartbeat={handleHeartbeat}
-                    onScreenshot={setSnapshotDevice}
-                    onRemove={handleRemoveDevice}
-                  />
-                </div>
-              ))}
+                    className="w-full"
+                  >
+                    <PhoneCard
+                      device={device}
+                      scaleMode={scaleMode}
+                      layoutMode={layoutMode}
+                      isFocused={focusedDeviceId === device.id}
+                      linkPresence={presenceByUrl.get(device.current_url)}
+                      liveSession={liveSession}
+                      serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
+                      frameActive={activeFrameIds.has(device.id)}
+                      onWakeFrame={handleWakeFrame}
+                      aiActive={aiActive}
+                      aiInstruction={aiInstruction}
+                      onAiError={handleAiError}
+                      onToggleFocus={handleToggleFocus}
+                      onNavigate={handleNavigateDevice}
+                      onChangeLoadMode={handleChangeLoadMode}
+                      onInput={handleDeviceInput}
+                      onHeartbeat={handleHeartbeat}
+                      onScreenshot={setSnapshotDevice}
+                      onRemove={handleRemoveDevice}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
         </main>

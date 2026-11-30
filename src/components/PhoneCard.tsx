@@ -14,12 +14,15 @@ import {
 import type {
   ActiveBrowserSummary,
   DeviceSession,
+  HeartbeatPayload,
   LinkPresenceSummary,
   LoadMode,
   PageContextSnapshot,
 } from '../types.ts';
 import { api, isStaticMode } from '../lib/api.ts';
+import { enqueueAiBrowseStep } from '../lib/aiQueue.ts';
 import { formatDuration } from '../lib/format.ts';
+import { ResourceSparkline } from './ResourceSparkline.tsx';
 import type { LayoutMode, ScaleMode } from './WorkspaceToolbar.tsx';
 
 function openPhoneWindow(url: string, width: number, height: number): void {
@@ -38,6 +41,9 @@ interface PhoneCardProps {
   isFocused: boolean;
   linkPresence?: LinkPresenceSummary;
   liveSession?: ActiveBrowserSummary;
+  serverNow?: number;
+  frameActive?: boolean;
+  onWakeFrame?: (id: string) => void;
   aiActive: boolean;
   aiInstruction: string;
   onAiError: (message: string) => void;
@@ -48,16 +54,7 @@ interface PhoneCardProps {
     id: string,
     payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
   ) => Promise<void>;
-  onHeartbeat: (
-    id: string,
-    payload: {
-      visible: boolean;
-      pageLoaded?: boolean;
-      scrollPercent?: number;
-      interactionsDelta?: number;
-      title?: string;
-    }
-  ) => void;
+  onHeartbeat: (id: string, payload: HeartbeatPayload) => void;
   onScreenshot: (device: DeviceSession) => void;
   onRemove: (id: string) => void;
 }
@@ -75,13 +72,16 @@ function urlsEqual(a?: string | null, b?: string | null): boolean {
   }
 }
 
-export const PhoneCard: React.FC<PhoneCardProps> = ({
+const PhoneCardInner: React.FC<PhoneCardProps> = ({
   device,
   scaleMode,
   layoutMode,
   isFocused,
   linkPresence,
   liveSession,
+  serverNow,
+  frameActive = true,
+  onWakeFrame,
   aiActive,
   aiInstruction,
   onAiError,
@@ -95,7 +95,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState(device.current_url);
   const [refreshNonce, setRefreshNonce] = useState(1);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(frameActive);
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const [aiStatusText, setAiStatusText] = useState<string | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -110,13 +110,17 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 
   useEffect(() => {
     setUrlInput(device.current_url);
-    setIsLoading(true);
     latestContextRef.current = null;
+    if (!frameActive) {
+      setIsLoading(false);
+      return;
+    }
+    setIsLoading(true);
     const fallback = window.setTimeout(() => {
       setIsLoading(false);
     }, 2500);
     return () => window.clearTimeout(fallback);
-  }, [device.current_url, loadMode]);
+  }, [device.current_url, loadMode, frameActive]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
   const cssHeight = Math.round(device.screen.height / device.screen.scale);
@@ -168,6 +172,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
 
   // In Direct mode (cross-origin iframe) or for real devices, track live open viewport visibility heartbeats
   useEffect(() => {
+    if (!frameActive && device.kind === 'emulated') return;
     if (device.kind === 'emulated' && loadMode !== 'direct') return;
     if (isLoading && device.kind === 'emulated') return;
 
@@ -248,21 +253,21 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     }
   }, [aiActive, device.current_url]);
 
-  // AI Human Browsing loop powered by Gemini on the server
+  // AI Human Browsing loop powered by Gemini on the server (throttled for 100+ devices)
   useEffect(() => {
     if (!aiActive) {
       setAiStatusText(null);
       return;
     }
-    if (isLoading || device.kind !== 'emulated') {
-      setAiStatusText(isLoading ? 'Waiting for page load…' : null);
+    if ((frameActive && isLoading) || device.kind !== 'emulated') {
+      setAiStatusText(frameActive && isLoading ? 'Waiting for page load…' : null);
       return;
     }
 
     let cancelled = false;
 
     const fetchNextPlan = () => {
-      if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+      if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
         iframeRef.current.contentWindow.postMessage(
           { target: 'phonefarm-frame', type: 'request_context' },
           '*'
@@ -271,28 +276,36 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
       const givenUrl = givenUrlRef.current || device.current_url;
       const ctx = latestContextRef.current;
       const meta = deviceMetaRef.current;
-      return api.aiBrowseStep({
-        sessionId: device.id,
-        instruction:
-          meta.aiInstruction.trim() ||
-          'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
-        deviceName: meta.name,
-        platform: meta.platform,
-        model: meta.model,
-        osVersion: meta.osVersion,
-        url: device.current_url,
-        givenUrl,
-        title: ctx?.title || meta.pageTitle || '',
-        scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
-        textSnippet: ctx?.textSnippet || '',
-        links: ctx?.links || [],
-        historyDepth: meta.historyIndex,
-        recentActions: recentAiActionsRef.current.slice(-5),
-      });
+      return enqueueAiBrowseStep(
+        () =>
+          api.aiBrowseStep({
+            sessionId: device.id,
+            instruction:
+              meta.aiInstruction.trim() ||
+              'Act as real humans browsing naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
+            deviceName: meta.name,
+            platform: meta.platform,
+            model: meta.model,
+            osVersion: meta.osVersion,
+            url: device.current_url,
+            givenUrl,
+            title: ctx?.title || meta.pageTitle || '',
+            scrollPercent: ctx?.scrollPercent ?? meta.scrollPercent,
+            textSnippet: ctx?.textSnippet || '',
+            links: ctx?.links || [],
+            historyDepth: meta.historyIndex,
+            recentActions: recentAiActionsRef.current.slice(-5),
+          }),
+        () => cancelled
+      );
     };
 
     const run = async () => {
-      setAiStatusText('Starting auto browse…');
+      setAiStatusText(frameActive ? 'Starting auto browse…' : 'Auto browsing (standby)…');
+      if (!frameActive) {
+        await sleep(Math.floor(Math.random() * 1500));
+        if (cancelled) return;
+      }
       let nextPlanPromise = fetchNextPlan();
 
       while (!cancelled) {
@@ -392,7 +405,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [aiActive, device.id, device.current_url, device.kind, loadMode, isLoading]);
+  }, [aiActive, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
 
   const scaleFactor = containerWidth / cssWidth;
 
@@ -453,6 +466,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
   const liveStatus = liveSession?.status ?? device.browserStatus ?? 'loading';
   const liveDurationMs = liveSession?.activeBrowseMs ?? device.activeBrowseMs ?? 0;
   const scrollPct = liveSession?.scrollPercent ?? device.scrollPercent ?? 0;
+  const resourceSamples = liveSession?.resourceHistory ?? device.resourceHistory;
 
   return (
     <article
@@ -600,11 +614,19 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
           </button>
         </form>
 
+        {/* 60-second CPU / Memory sparkline (only shown when heartbeat provides resource data) */}
+        <ResourceSparkline
+          samples={resourceSamples}
+          nowMs={serverNow}
+          compact={isListLayout}
+          className={isListLayout ? '' : 'order-5'}
+        />
+
         {/* Detected page scripts */}
         {trackers.length > 0 && (
           <p
             className={`text-[11px] font-mono text-neutral-500 dark:text-neutral-400 truncate ${
-              isListLayout ? '' : 'order-5'
+              isListLayout ? '' : 'order-6'
             }`}
           >
             Detected:{' '}
@@ -615,7 +637,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
         {/* Action Controls */}
         <div
           className={`grid grid-cols-4 gap-1.5 pt-1 ${
-            isListLayout ? 'sm:max-w-xs' : 'order-6'
+            isListLayout ? 'sm:max-w-xs' : 'order-7'
           }`}
         >
           <button
@@ -721,6 +743,34 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 className="w-full h-full object-contain bg-white"
                 referrerPolicy="no-referrer"
               />
+            ) : !frameActive ? (
+              <div className="w-full h-full bg-neutral-50 dark:bg-[#0b0e14] flex flex-col items-center justify-center p-3 text-center gap-2">
+                {!isListLayout && (
+                  <>
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+                      Standby viewport
+                    </div>
+                    <div className="text-xs font-mono text-neutral-600 dark:text-neutral-300 truncate max-w-full px-2">
+                      {(() => {
+                        try {
+                          return new URL(device.current_url).hostname;
+                        } catch {
+                          return device.current_url;
+                        }
+                      })()}
+                    </div>
+                    {onWakeFrame && (
+                      <button
+                        type="button"
+                        onClick={() => onWakeFrame(device.id)}
+                        className="mt-1 px-3 py-1.5 text-[11px] font-medium rounded-lg bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:border-blue-500 transition-colors cursor-pointer"
+                      >
+                        Load viewport
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             ) : (
               <div
                 className="origin-top-left"
@@ -740,7 +790,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 />
               </div>
             )}
-            {isStaticMode() && device.kind === 'emulated' && !isListLayout && (
+            {isStaticMode() && device.kind === 'emulated' && frameActive && !isListLayout && (
               <button
                 type="button"
                 onClick={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
@@ -749,7 +799,7 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
                 Blank? Open in phone window
               </button>
             )}
-            {isLoading && device.kind === 'emulated' && (
+            {isLoading && frameActive && device.kind === 'emulated' && (
               <div
                 aria-live="polite"
                 className="absolute inset-0 bg-white/85 dark:bg-[#0b0e14]/85 flex flex-col items-center justify-center gap-2 pointer-events-none z-10"
@@ -768,3 +818,5 @@ export const PhoneCard: React.FC<PhoneCardProps> = ({
     </article>
   );
 };
+
+export const PhoneCard = React.memo(PhoneCardInner);

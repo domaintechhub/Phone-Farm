@@ -23,6 +23,13 @@ export interface DetectedTracker {
   scriptUrl?: string;
 }
 
+export interface ResourceSample {
+  timestamp: number;
+  cpuPercent?: number;
+  memoryPercent?: number;
+  memoryMb?: number;
+}
+
 export interface DeviceSession {
   id: string;
   name: string;
@@ -48,6 +55,8 @@ export interface DeviceSession {
   totalBrowseMs: number;
   scrollPercent: number;
   interactions: number;
+  resourceHistory?: ResourceSample[];
+  latestResource?: ResourceSample;
 }
 
 export type ScrapeKind = 'selector' | 'text' | 'html' | 'links' | 'title' | 'meta';
@@ -95,6 +104,8 @@ export interface ActiveBrowserSummary {
   lastHeartbeatAt: number;
   scrollPercent: number;
   interactions: number;
+  resourceHistory?: ResourceSample[];
+  latestResource?: ResourceSample;
 }
 
 export interface AnalyticsHitEvent {
@@ -126,6 +137,15 @@ export interface HeartbeatPayload {
   scrollPercent?: number;
   interactionsDelta?: number;
   title?: string;
+  cpuPercent?: number;
+  memoryPercent?: number;
+  memoryMb?: number;
+  resourceSample?: {
+    cpuPercent?: number;
+    memoryPercent?: number;
+    memoryMb?: number;
+    timestamp?: number;
+  };
 }
 
 export interface PageLinkOption {

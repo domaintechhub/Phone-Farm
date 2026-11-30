@@ -13,6 +13,11 @@ import type {
   ScrapeSpec,
 } from '../types.ts';
 import { DEVICE_MODELS } from './deviceModels.ts';
+import {
+  appendResourceSample,
+  extractResourceSample,
+  pruneResourceHistory,
+} from './resourceMetrics.ts';
 
 // Browser-only replacement for server.ts, used when the app is hosted as a static site.
 // Pages load directly in iframes (no proxy), so sites that forbid framing will not render.
@@ -158,6 +163,15 @@ export function buildSnapshot(): RealtimeSnapshot {
     }
     entry.lastActiveAt = Math.max(entry.lastActiveAt, session.lastHeartbeatAt || 0, session.lastLoadedAt || 0);
 
+    const resourceHistory = pruneResourceHistory(session.resourceHistory, now);
+    if (resourceHistory.length > 0) {
+      session.resourceHistory = resourceHistory;
+      session.latestResource = resourceHistory[resourceHistory.length - 1];
+    } else if (session.resourceHistory && session.resourceHistory.length > 0) {
+      session.resourceHistory = [];
+      session.latestResource = undefined;
+    }
+
     activeSessions.push({
       id: session.id,
       name: session.name,
@@ -172,6 +186,12 @@ export function buildSnapshot(): RealtimeSnapshot {
       lastHeartbeatAt: session.lastHeartbeatAt,
       scrollPercent: session.scrollPercent,
       interactions: session.interactions,
+      ...(resourceHistory.length > 0
+        ? {
+            resourceHistory,
+            latestResource: resourceHistory[resourceHistory.length - 1],
+          }
+        : {}),
     });
   }
 
@@ -303,12 +323,79 @@ export const localBackend = {
     return { device };
   },
 
+  addEmulatedBatch: async (body: {
+    count?: number;
+    platform?: DevicePlatform;
+    model?: string;
+    mixModels?: boolean;
+    url?: string;
+    loadMode?: LoadMode;
+    devices?: Array<{ platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }>;
+  }): Promise<{ devices: DeviceSession[] }> => {
+    const created: DeviceSession[] = [];
+    const now = Date.now();
+    const pushDevice = (platform: DevicePlatform, spec: DeviceModel, url: string) => {
+      const device: DeviceSession = {
+        id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `${spec.model} #${sessions.size + 1}`,
+        platform,
+        model: spec.model,
+        osVersion: spec.osVersion,
+        kind: 'emulated',
+        screen: spec.screen,
+        current_url: url,
+        history: [url],
+        historyIndex: 0,
+        loadMode: 'direct',
+        createdAt: now,
+        lastLoadedAt: now,
+        browserStatus: 'loading',
+        pageStartedAt: now,
+        lastHeartbeatAt: 0,
+        activeBrowseMs: 0,
+        totalBrowseMs: 0,
+        scrollPercent: 0,
+        interactions: 0,
+      };
+      sessions.set(device.id, device);
+      recordVisit(device, url, 'open');
+      created.push(device);
+    };
+
+    if (Array.isArray(body.devices)) {
+      for (const item of body.devices.slice(0, 300)) {
+        const platform: DevicePlatform = item.platform === 'ios' ? 'ios' : 'android';
+        const spec = getModelSpec(platform, item.model);
+        pushDevice(platform, spec, normalizeUrl(item.url));
+      }
+    } else {
+      const count = Math.max(1, Math.min(300, Math.round(body.count ?? 1)));
+      const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
+      const pool = DEVICE_MODELS.filter((m) => m.platform === platform);
+      const baseSpec = getModelSpec(platform, body.model);
+      const url = normalizeUrl(body.url);
+      for (let i = 0; i < count; i++) {
+        const spec = body.mixModels ? pool[i % pool.length] || baseSpec : baseSpec;
+        pushDevice(platform, spec, url);
+      }
+    }
+    persist();
+    return { devices: created };
+  },
+
   addAndroidReal: async (): Promise<{ device: DeviceSession }> => {
     throw new Error(BACKEND_ONLY);
   },
 
   addIosReal: async (): Promise<{ device: DeviceSession }> => {
     throw new Error(BACKEND_ONLY);
+  },
+
+  clearSessions: async () => {
+    const removed = sessions.size;
+    sessions.clear();
+    persist();
+    return { ok: true, removed };
   },
 
   removeSession: async (id: string) => {
@@ -321,6 +408,27 @@ export const localBackend = {
     const device = getSession(id);
     device.loadMode = 'direct';
     return { ok: true, device };
+  },
+
+  navigateAll: async (rawUrl: string) => {
+    const url = normalizeUrl(rawUrl);
+    const now = Date.now();
+    const updated: DeviceSession[] = [];
+    for (const device of sessions.values()) {
+      device.history = device.history.slice(0, device.historyIndex + 1);
+      if (device.history[device.history.length - 1] !== url) {
+        device.history.push(url);
+        device.historyIndex = device.history.length - 1;
+      }
+      device.current_url = url;
+      device.pageTitle = undefined;
+      resetPage(device, now);
+      recordVisit(device, url, 'open');
+      updated.push(device);
+    }
+    updated.sort((a, b) => a.createdAt - b.createdAt);
+    persist();
+    return { ok: true, devices: updated };
   },
 
   navigate: async (id: string, rawUrl: string) => {
@@ -365,6 +473,16 @@ export const localBackend = {
     if (typeof payload.title === 'string') {
       const title = payload.title.trim().slice(0, 160);
       if (title) device.pageTitle = title;
+    }
+
+    const resourceSample = extractResourceSample(payload, now);
+    if (resourceSample) {
+      device.resourceHistory = appendResourceSample(device.resourceHistory, resourceSample, now);
+      device.latestResource = resourceSample;
+    } else if (device.resourceHistory && device.resourceHistory.length > 0) {
+      const pruned = pruneResourceHistory(device.resourceHistory, now);
+      device.resourceHistory = pruned;
+      device.latestResource = pruned.length > 0 ? pruned[pruned.length - 1] : undefined;
     }
 
     const wasLoading = device.browserStatus === 'loading';

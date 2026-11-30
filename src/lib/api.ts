@@ -96,10 +96,21 @@ const remoteApi = {
     url?: string;
     loadMode?: LoadMode;
   }) => request<{ device: DeviceSession }>('/devices/emulated', { method: 'POST', json: body }),
+  addEmulatedBatch: (body: {
+    count?: number;
+    platform?: DevicePlatform;
+    model?: string;
+    mixModels?: boolean;
+    url?: string;
+    loadMode?: LoadMode;
+    devices?: Array<{ platform: DevicePlatform; model?: string; url?: string; loadMode?: LoadMode }>;
+  }) => request<{ devices: DeviceSession[] }>('/devices/batch', { method: 'POST', json: body }),
   addAndroidReal: (body: { url?: string; adb_bridge?: string; model?: string }) =>
     request<{ device: DeviceSession }>('/devices/android', { method: 'POST', json: body }),
   addIosReal: (body: { wda_base: string; model?: string; url?: string }) =>
     request<{ device: DeviceSession }>('/devices/ios', { method: 'POST', json: body }),
+  clearSessions: () =>
+    request<{ ok: boolean; removed: number }>('/sessions', { method: 'DELETE' }),
   removeSession: (id: string) =>
     request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setLoadMode: (id: string, loadMode: LoadMode) =>
@@ -107,6 +118,11 @@ const remoteApi = {
       `/sessions/${encodeURIComponent(id)}/mode`,
       { method: 'POST', json: { loadMode } }
     ),
+  navigateAll: (url: string) =>
+    request<{ ok: boolean; devices: DeviceSession[] }>('/sessions/navigate-all', {
+      method: 'POST',
+      json: { url },
+    }),
   navigate: (id: string, url: string) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/navigate`,
@@ -235,10 +251,13 @@ const staticApi: typeof remoteApi = {
   getModels: localBackend.getModels,
   getSessions: localBackend.getSessions,
   addEmulated: localBackend.addEmulated,
+  addEmulatedBatch: localBackend.addEmulatedBatch,
   addAndroidReal: localBackend.addAndroidReal,
   addIosReal: localBackend.addIosReal,
+  clearSessions: localBackend.clearSessions,
   removeSession: localBackend.removeSession,
   setLoadMode: localBackend.setLoadMode,
+  navigateAll: localBackend.navigateAll,
   navigate: localBackend.navigate,
   sendInput: localBackend.sendInput,
   heartbeat: localBackend.heartbeat,

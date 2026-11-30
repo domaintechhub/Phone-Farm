@@ -100,7 +100,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
             No phone browsers are open. Launch one or more phones to time real-time browsing sessions.
           </div>
         ) : (
-          <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
+          <div className="divide-y divide-neutral-200 dark:divide-neutral-800 max-h-[460px] overflow-y-auto">
             {activeSessions.map((session) => (
               <div
                 key={session.id}

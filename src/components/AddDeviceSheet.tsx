@@ -12,6 +12,8 @@ interface AddDeviceSheetProps {
     model: string;
     kind: DeviceKind;
     url: string;
+    count?: number;
+    mixModels?: boolean;
     wdaBase?: string;
     adbBridge?: string;
   }) => Promise<void>;
@@ -28,6 +30,8 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [kind, setKind] = useState<DeviceKind>('emulated');
   const [model, setModel] = useState<string>('iPhone 15');
   const [url, setUrl] = useState<string>(defaultUrl);
+  const [count, setCount] = useState<number>(1);
+  const [mixModels, setMixModels] = useState<boolean>(true);
   const [wdaBase, setWdaBase] = useState<string>('http://127.0.0.1:8100');
   const [adbBridge, setAdbBridge] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
@@ -77,12 +81,16 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
     e.preventDefault();
     setError(null);
     setSubmitting(true);
+    const safeCount =
+      kind === 'emulated' ? Math.max(1, Math.min(250, Math.round(count || 1))) : 1;
     try {
       await onAdd({
         platform,
         model,
         kind,
         url: url.trim() || 'https://example.com',
+        count: safeCount,
+        mixModels: safeCount > 1 ? mixModels : false,
         wdaBase: wdaBase.trim(),
         adbBridge: adbBridge.trim(),
       });
@@ -252,6 +260,61 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
             </div>
           )}
 
+          {kind === 'emulated' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="device-count-input"
+                  className="text-xs font-medium text-neutral-600 dark:text-neutral-400"
+                >
+                  Devices to launch
+                </label>
+                <span className="text-[11px] font-mono text-neutral-400 dark:text-neutral-500">
+                  1 – 250
+                </span>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  id="device-count-input"
+                  type="number"
+                  min={1}
+                  max={250}
+                  value={count}
+                  onChange={(e) => {
+                    const n = parseInt(e.target.value, 10);
+                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(250, n)) : 1);
+                  }}
+                  className="w-20 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+                />
+                {[1, 10, 25, 50, 100, 150].map((presetQty) => (
+                  <button
+                    key={presetQty}
+                    type="button"
+                    onClick={() => setCount(presetQty)}
+                    className={`min-h-[36px] px-2.5 text-xs font-mono tabular-nums rounded-lg border transition-colors cursor-pointer ${
+                      count === presetQty
+                        ? 'bg-blue-600 border-blue-600 text-white'
+                        : 'bg-neutral-50 dark:bg-[#0b0e14] border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                    }`}
+                  >
+                    {presetQty}
+                  </button>
+                ))}
+              </div>
+              {count > 1 && (
+                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300 pt-0.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={mixModels}
+                    onChange={(e) => setMixModels(e.target.checked)}
+                    className="rounded border-neutral-300 dark:border-neutral-700 text-blue-600 focus:ring-blue-600"
+                  />
+                  <span>Mix {platform === 'ios' ? 'iPhone' : 'Android'} models across batch</span>
+                </label>
+              )}
+            </div>
+          )}
+
           {/* Initial URL */}
           <div>
             <label
@@ -292,7 +355,11 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               disabled={submitting}
               className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
             >
-              {submitting ? 'Launching…' : 'Launch phone'}
+              {submitting
+                ? 'Launching…'
+                : kind === 'emulated' && count > 1
+                  ? `Launch ${count} phones`
+                  : 'Launch phone'}
             </button>
           </div>
         </form>
