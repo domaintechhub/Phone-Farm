@@ -5,6 +5,7 @@ import type {
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatBatchItem,
   HeartbeatPayload,
   LoadMode,
   RealtimeSnapshot,
@@ -154,9 +155,66 @@ export default function App() {
     };
   }, [endpointVersion]);
 
+  const pendingHeartbeatsRef = useRef<Map<string, HeartbeatBatchItem>>(new Map());
+
+  useEffect(() => {
+    const flush = () => {
+      const pending = pendingHeartbeatsRef.current;
+      if (pending.size === 0) return;
+      const batch = Array.from(pending.values());
+      pending.clear();
+      void api.heartbeatBatch(batch).catch(() => {});
+    };
+
+    const timer = window.setInterval(flush, 1200);
+    return () => {
+      window.clearInterval(timer);
+      flush();
+    };
+  }, [endpointVersion]);
+
   const handleHeartbeat = useCallback(
     (id: string, payload: HeartbeatPayload) => {
-      void api.heartbeat(id, payload).catch(() => {});
+      const pending = pendingHeartbeatsRef.current;
+      const prev = pending.get(id);
+      const mergedInteractions =
+        (prev?.interactionsDelta ?? 0) + (payload.interactionsDelta ?? 0);
+      pending.set(id, {
+        id,
+        visible: payload.visible,
+        pageLoaded: Boolean(prev?.pageLoaded || payload.pageLoaded),
+        ...(payload.scrollPercent !== undefined
+          ? { scrollPercent: payload.scrollPercent }
+          : prev?.scrollPercent !== undefined
+            ? { scrollPercent: prev.scrollPercent }
+            : {}),
+        ...(mergedInteractions > 0 ? { interactionsDelta: mergedInteractions } : {}),
+        ...(payload.title !== undefined
+          ? { title: payload.title }
+          : prev?.title !== undefined
+            ? { title: prev.title }
+            : {}),
+        ...(payload.cpuPercent !== undefined
+          ? { cpuPercent: payload.cpuPercent }
+          : prev?.cpuPercent !== undefined
+            ? { cpuPercent: prev.cpuPercent }
+            : {}),
+        ...(payload.memoryPercent !== undefined
+          ? { memoryPercent: payload.memoryPercent }
+          : prev?.memoryPercent !== undefined
+            ? { memoryPercent: prev.memoryPercent }
+            : {}),
+        ...(payload.memoryMb !== undefined
+          ? { memoryMb: payload.memoryMb }
+          : prev?.memoryMb !== undefined
+            ? { memoryMb: prev.memoryMb }
+            : {}),
+        ...(payload.resourceSample !== undefined
+          ? { resourceSample: payload.resourceSample }
+          : prev?.resourceSample !== undefined
+            ? { resourceSample: prev.resourceSample }
+            : {}),
+      });
     },
     []
   );
@@ -437,7 +495,7 @@ export default function App() {
   const handleDeviceInput = useCallback(
     async (
       id: string,
-      payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
+      payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
     ) => {
       try {
         const res = await api.sendInput(id, payload);

@@ -1,7 +1,7 @@
 // Global concurrency limiter for Auto Browse steps so 100+ devices
 // never saturate browser HTTP connection pools or overwhelm the server.
 
-const MAX_CONCURRENT_AI_STEPS = 4;
+const MAX_CONCURRENT_AI_STEPS = 8;
 
 interface QueuedTask<T> {
   run: () => Promise<T>;

@@ -100,6 +100,7 @@ export interface ActiveBrowserSummary {
   loadMode: LoadMode;
   status: BrowserStatus;
   activeBrowseMs: number;
+  totalBrowseMs: number;
   pageStartedAt: number;
   lastHeartbeatAt: number;
   scrollPercent: number;
@@ -146,6 +147,10 @@ export interface HeartbeatPayload {
     memoryMb?: number;
     timestamp?: number;
   };
+}
+
+export interface HeartbeatBatchItem extends HeartbeatPayload {
+  id: string;
 }
 
 export interface PageLinkOption {

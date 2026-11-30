@@ -5,6 +5,7 @@ import type {
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatBatchItem,
   HeartbeatPayload,
   LinkPresenceSummary,
   LoadMode,
@@ -23,7 +24,7 @@ import {
 // Pages load directly in iframes (no proxy), so sites that forbid framing will not render.
 
 const STORAGE_KEY = 'phonefarm_local_sessions';
-const BROWSER_TIMEOUT_MS = 6500;
+const BROWSER_TIMEOUT_MS = 12_000;
 const BACKEND_ONLY = 'This feature needs the PhoneFarm server and is not available in the static site.';
 
 interface LinkHit {
@@ -105,6 +106,7 @@ function resetPage(session: DeviceSession, now: number): void {
   session.activeBrowseMs = 0;
   session.lastHeartbeatAt = 0;
   session.scrollPercent = 0;
+  session.interactions = 0;
   session.browserStatus = 'loading';
 }
 
@@ -117,7 +119,7 @@ function getSession(id: string): DeviceSession {
 function effectiveStatus(session: DeviceSession, now: number): { status: BrowserStatus; pendingMs: number } {
   if (session.browserStatus === 'browsing') {
     if (session.lastHeartbeatAt > 0 && now - session.lastHeartbeatAt <= BROWSER_TIMEOUT_MS) {
-      return { status: 'browsing', pendingMs: Math.min(Math.max(0, now - session.lastHeartbeatAt), 2500) };
+      return { status: 'browsing', pendingMs: Math.min(Math.max(0, now - session.lastHeartbeatAt), 5000) };
     }
     session.browserStatus = 'idle';
     return { status: 'idle', pendingMs: 0 };
@@ -182,6 +184,7 @@ export function buildSnapshot(): RealtimeSnapshot {
       loadMode: 'direct',
       status,
       activeBrowseMs: session.activeBrowseMs + pendingMs,
+      totalBrowseMs: session.totalBrowseMs + pendingMs,
       pageStartedAt: session.pageStartedAt,
       lastHeartbeatAt: session.lastHeartbeatAt,
       scrollPercent: session.scrollPercent,
@@ -195,6 +198,10 @@ export function buildSnapshot(): RealtimeSnapshot {
     });
   }
 
+  for (const url of linkHits.keys()) {
+    ensureUrl(url);
+  }
+
   activeSessions.sort((a, b) => {
     if (a.status === 'browsing' && b.status !== 'browsing') return -1;
     if (a.status !== 'browsing' && b.status === 'browsing') return 1;
@@ -205,12 +212,13 @@ export function buildSnapshot(): RealtimeSnapshot {
     (a, b) =>
       b.activeBrowsers - a.activeBrowsers ||
       b.activeDevices - a.activeDevices ||
+      b.totalBrowseMs - a.totalBrowseMs ||
       b.lastActiveAt - a.lastActiveAt
   );
 
   let totalOpens = 0;
-  let totalBrowseMs = pendingTotal;
-  for (const item of linkHits.values()) {
+  let totalBrowseMs = 0;
+  for (const item of byUrl) {
     totalOpens += item.totalHits;
     totalBrowseMs += item.totalBrowseMs;
   }
@@ -394,12 +402,18 @@ export const localBackend = {
   clearSessions: async () => {
     const removed = sessions.size;
     sessions.clear();
+    linkHits.clear();
+    recentHits.length = 0;
     persist();
     return { ok: true, removed };
   },
 
   removeSession: async (id: string) => {
     if (!sessions.delete(id)) throw new Error('Session not found');
+    if (sessions.size === 0) {
+      linkHits.clear();
+      recentHits.length = 0;
+    }
     persist();
     return { ok: true };
   },
@@ -447,9 +461,16 @@ export const localBackend = {
     return { ok: true, device };
   },
 
-  sendInput: async (id: string, payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }) => {
+  sendInput: async (
+    id: string,
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
+  ) => {
     const device = getSession(id);
     device.interactions += 1;
+    if (payload.type === 'scroll' && payload.standby && typeof payload.dy === 'number' && Number.isFinite(payload.dy)) {
+      const deltaPct = Math.round((payload.dy / 1600) * 100);
+      device.scrollPercent = Math.max(0, Math.min(100, device.scrollPercent + deltaPct));
+    }
     if (payload.type === 'back' && device.historyIndex > 0) {
       device.historyIndex -= 1;
       device.current_url = device.history[device.historyIndex];
@@ -489,7 +510,7 @@ export const localBackend = {
     if (payload.visible) {
       let deltaMs = 0;
       if (device.browserStatus === 'browsing' && device.lastHeartbeatAt > 0) {
-        deltaMs = Math.max(0, Math.min(now - device.lastHeartbeatAt, 5000));
+        deltaMs = Math.max(0, Math.min(now - device.lastHeartbeatAt, 8000));
       }
       device.activeBrowseMs += deltaMs;
       device.totalBrowseMs += deltaMs;
@@ -508,6 +529,16 @@ export const localBackend = {
 
     if (payload.pageLoaded && wasLoading) recordVisit(device, device.current_url, 'loaded');
     return { ok: true };
+  },
+
+  heartbeatBatch: async (items: HeartbeatBatchItem[]) => {
+    let updated = 0;
+    for (const item of items) {
+      if (!item?.id || !sessions.has(item.id)) continue;
+      await localBackend.heartbeat(item.id, item);
+      updated += 1;
+    }
+    return { ok: true, updated };
   },
 
   // Browsers block cross-origin reads unless the target site sends CORS headers.

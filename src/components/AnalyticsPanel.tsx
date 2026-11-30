@@ -16,6 +16,8 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const activeBrowsersCount = realtime?.activeBrowsers ?? 0;
   const totalOpensCount = realtime?.totalOpens ?? 0;
   const totalBrowseMs = realtime?.totalBrowseMs ?? 0;
+  const avgBrowseMs = openViewportsCount > 0 ? Math.round(totalBrowseMs / openViewportsCount) : 0;
+  const idleViewportsCount = Math.max(0, openViewportsCount - activeBrowsersCount);
   const activeSessions = realtime?.activeSessions ?? [];
 
   return (
@@ -51,7 +53,9 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
               ? 'No phones launched yet'
               : activeBrowsersCount === 0
                 ? 'Viewports idle or loading'
-                : `${activeBrowsersCount} ${activeBrowsersCount === 1 ? 'browser' : 'browsers'} actively browsing now`}
+                : idleViewportsCount === 0
+                  ? `All ${activeBrowsersCount} ${activeBrowsersCount === 1 ? 'browser' : 'browsers'} active`
+                  : `${activeBrowsersCount} browsing · ${idleViewportsCount} idle/standby`}
           </div>
         </div>
 
@@ -62,10 +66,12 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
             {formatDuration(totalBrowseMs)}
           </div>
-          <div className="text-xs text-neutral-400 dark:text-neutral-500 mt-1">
+          <div className="text-xs text-neutral-400 dark:text-neutral-500 mt-1 tabular-nums">
             {totalBrowseMs === 0
               ? 'Starts counting when a page loads'
-              : 'Real elapsed viewport browse time'}
+              : openViewportsCount > 1
+                ? `Avg ${formatDuration(avgBrowseMs)} per viewport across ${openViewportsCount}`
+                : 'Real elapsed viewport browse time'}
           </div>
         </div>
 
@@ -135,7 +141,14 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                 </div>
 
                 <div className="flex items-center gap-3 text-xs font-mono tabular-nums shrink-0 text-neutral-700 dark:text-neutral-300 pl-4 sm:pl-0">
-                  <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                  <span
+                    className="font-semibold text-neutral-900 dark:text-neutral-100"
+                    title={
+                      session.totalBrowseMs > session.activeBrowseMs
+                        ? `Current page: ${formatDuration(session.activeBrowseMs)} · Session total: ${formatDuration(session.totalBrowseMs)}`
+                        : undefined
+                    }
+                  >
                     {formatDuration(session.activeBrowseMs)}
                   </span>
                   <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">·</span>

@@ -510,7 +510,7 @@ const DEVICE_MODELS: DeviceModel[] = [
   },
 ];
 
-const BROWSER_TIMEOUT_MS = 9000;
+const BROWSER_TIMEOUT_MS = 12_000;
 const PROXY_CACHE_TTL_MS = 20_000;
 const PROXY_CACHE_MAX = 60;
 
@@ -646,7 +646,7 @@ function getEffectiveStatusAndPendingMs(
 ): { status: BrowserStatus; pendingMs: number } {
   if (session.browserStatus === 'browsing') {
     if (session.lastHeartbeatAt > 0 && now - session.lastHeartbeatAt <= BROWSER_TIMEOUT_MS) {
-      const pendingMs = Math.min(Math.max(0, now - session.lastHeartbeatAt), 2500);
+      const pendingMs = Math.min(Math.max(0, now - session.lastHeartbeatAt), 5000);
       return { status: 'browsing', pendingMs };
     }
     session.browserStatus = 'idle';
@@ -720,6 +720,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       loadMode: session.loadMode === 'direct' ? 'direct' : 'proxy',
       status,
       activeBrowseMs: session.activeBrowseMs + pendingMs,
+      totalBrowseMs: session.totalBrowseMs + pendingMs,
       pageStartedAt: session.pageStartedAt,
       lastHeartbeatAt: session.lastHeartbeatAt,
       scrollPercent: session.scrollPercent,
@@ -733,6 +734,10 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     });
   }
 
+  for (const url of linkHits.keys()) {
+    ensureUrl(url);
+  }
+
   activeSessions.sort((a, b) => {
     if (a.status === 'browsing' && b.status !== 'browsing') return -1;
     if (a.status !== 'browsing' && b.status === 'browsing') return 1;
@@ -743,12 +748,13 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     (a, b) =>
       b.activeBrowsers - a.activeBrowsers ||
       b.activeDevices - a.activeDevices ||
+      b.totalBrowseMs - a.totalBrowseMs ||
       b.lastActiveAt - a.lastActiveAt
   );
 
   let totalOpens = 0;
-  let totalBrowseMs = totalPendingBrowseMs;
-  for (const item of linkHits.values()) {
+  let totalBrowseMs = 0;
+  for (const item of byUrl) {
     totalOpens += item.totalHits;
     totalBrowseMs += item.totalBrowseMs;
   }
@@ -1094,11 +1100,44 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
   var BASE_URL = ${safeInlineJson(baseUrl)};
   var pendingInteractions = 0;
   var lastScrollMark = 0;
+  var suppressScrollEventsUntil = 0;
   var sentLoaded = false;
+
+  function findScrollableContainer() {
+    var root = document.scrollingElement || document.documentElement || document.body;
+    if (root && root.scrollHeight - (window.innerHeight || root.clientHeight || 0) > 16) {
+      return null;
+    }
+    try {
+      var candidates = document.querySelectorAll('main, [role="main"], #__next, #root, #app, div');
+      var best = null;
+      var bestRoom = 16;
+      for (var i = 0; i < candidates.length && i < 150; i++) {
+        var el = candidates[i];
+        var room = el.scrollHeight - el.clientHeight;
+        if (room > bestRoom && el.clientHeight >= 200) {
+          var style = window.getComputedStyle(el);
+          if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+            bestRoom = room;
+            best = el;
+          }
+        }
+      }
+      return best;
+    } catch (e) {
+      return null;
+    }
+  }
 
   function getScrollPercent() {
     try {
-      var doc = document.documentElement;
+      var container = findScrollableContainer();
+      if (container) {
+        var cMax = container.scrollHeight - container.clientHeight;
+        if (cMax <= 0) return 0;
+        return Math.max(0, Math.min(100, Math.round((container.scrollTop / cMax) * 100)));
+      }
+      var doc = document.scrollingElement || document.documentElement;
       var body = document.body;
       var scrollTop = window.pageYOffset || (doc && doc.scrollTop) || (body && body.scrollTop) || 0;
       var scrollHeight = Math.max(
@@ -1208,6 +1247,7 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
 
   window.addEventListener('scroll', function() {
     var now = Date.now();
+    if (now < suppressScrollEventsUntil) return;
     if (now - lastScrollMark > 600) {
       lastScrollMark = now;
       pendingInteractions += 1;
@@ -1239,8 +1279,9 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       cancelAnimationFrame(activeScrollRaf);
       activeScrollRaf = 0;
     }
-    var startX = window.pageXOffset || document.documentElement.scrollLeft || 0;
-    var startY = window.pageYOffset || document.documentElement.scrollTop || 0;
+    var container = findScrollableContainer();
+    var startX = container ? container.scrollLeft : (window.pageXOffset || document.documentElement.scrollLeft || 0);
+    var startY = container ? container.scrollTop : (window.pageYOffset || document.documentElement.scrollTop || 0);
     var startTime = null;
 
     function step(ts) {
@@ -1250,10 +1291,15 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       var eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
       var targetX = startX + (dx || 0) * eased;
       var targetY = startY + (dy || 0) * eased;
-      try {
-        window.scrollTo({ left: targetX, top: targetY, behavior: 'instant' });
-      } catch (err) {
-        window.scrollTo(targetX, targetY);
+      if (container) {
+        container.scrollTop = targetY;
+        container.scrollLeft = targetX;
+      } else {
+        try {
+          window.scrollTo({ left: targetX, top: targetY, behavior: 'instant' });
+        } catch (err) {
+          window.scrollTo(targetX, targetY);
+        }
       }
       if (t < 1) {
         activeScrollRaf = requestAnimationFrame(step);
@@ -1273,6 +1319,7 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       dispatchHumanSignal();
       pendingInteractions += 1;
       var glideMs = d.type === 'ai_scroll' ? 1150 : 480;
+      suppressScrollEventsUntil = Date.now() + glideMs + 250;
       smoothHumanScroll(d.dx || 0, d.dy || 0, glideMs, function() {
         sendHeartbeat();
         notifyParent('context', extractPageContext());
@@ -1281,7 +1328,6 @@ function injectBridgeIntoHtml(html: string, baseUrl: string, sessionId: string):
       notifyParent('context', extractPageContext());
     } else if (d.type === 'ai_click_url' && d.url) {
       dispatchHumanSignal();
-      pendingInteractions += 1;
       var matched = null;
       try {
         var anchors = document.querySelectorAll('a[href]');
@@ -1642,6 +1688,8 @@ async function startServer() {
   app.delete('/api/sessions', (_req, res) => {
     const removed = sessions.size;
     sessions.clear();
+    linkHits.clear();
+    recentHits.length = 0;
     aiClaimedUrls.clear();
     sessionRecentUrls.clear();
     sessionPageSteps.clear();
@@ -1657,6 +1705,11 @@ async function startServer() {
     }
     aiClaimedUrls.delete(req.params.id);
     sessionRecentUrls.delete(req.params.id);
+    sessionPageSteps.delete(req.params.id);
+    if (sessions.size === 0) {
+      linkHits.clear();
+      recentHits.length = 0;
+    }
     broadcastRealtime(true);
     res.json({ ok: true });
   });
@@ -1679,6 +1732,7 @@ async function startServer() {
       session.activeBrowseMs = 0;
       session.lastHeartbeatAt = 0;
       session.scrollPercent = 0;
+      session.interactions = 0;
       session.browserStatus = 'loading';
       session.pageTitle = undefined;
 
@@ -1732,6 +1786,7 @@ async function startServer() {
     session.activeBrowseMs = 0;
     session.lastHeartbeatAt = 0;
     session.scrollPercent = 0;
+    session.interactions = 0;
     session.browserStatus = 'loading';
     session.pageTitle = undefined;
 
@@ -1757,6 +1812,15 @@ async function startServer() {
     }
     const type = req.body?.type;
     session.interactions += 1;
+    if (
+      type === 'scroll' &&
+      Boolean(req.body?.standby) &&
+      typeof req.body?.dy === 'number' &&
+      Number.isFinite(req.body.dy)
+    ) {
+      const deltaPct = Math.round((req.body.dy / 1600) * 100);
+      session.scrollPercent = Math.max(0, Math.min(100, session.scrollPercent + deltaPct));
+    }
     if (type === 'back') {
       if (session.historyIndex > 0) {
         const now = Date.now();
@@ -1767,6 +1831,7 @@ async function startServer() {
         session.activeBrowseMs = 0;
         session.lastHeartbeatAt = 0;
         session.scrollPercent = 0;
+        session.interactions = 0;
         session.browserStatus = 'loading';
         recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'open');
       }
@@ -1777,32 +1842,30 @@ async function startServer() {
     res.json({ ok: true, device: session });
   });
 
-  app.post('/api/sessions/:id/heartbeat', (req, res) => {
-    const session = sessions.get(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: 'Session not found' });
-      return;
+  function applySessionHeartbeat(
+    session: DeviceSession,
+    body: Record<string, unknown>,
+    now: number,
+    skipBroadcast = false
+  ) {
+    const visible = Boolean(body?.visible);
+    const pageLoaded = Boolean(body?.pageLoaded);
+
+    if (typeof body?.scrollPercent === 'number' && Number.isFinite(body.scrollPercent)) {
+      session.scrollPercent = Math.max(0, Math.min(100, Math.round(body.scrollPercent)));
     }
 
-    const now = Date.now();
-    const visible = Boolean(req.body?.visible);
-    const pageLoaded = Boolean(req.body?.pageLoaded);
-
-    if (typeof req.body?.scrollPercent === 'number' && Number.isFinite(req.body.scrollPercent)) {
-      session.scrollPercent = Math.max(0, Math.min(100, Math.round(req.body.scrollPercent)));
-    }
-
-    if (typeof req.body?.interactionsDelta === 'number' && Number.isFinite(req.body.interactionsDelta)) {
-      const deltaInteractions = Math.max(0, Math.min(50, Math.round(req.body.interactionsDelta)));
+    if (typeof body?.interactionsDelta === 'number' && Number.isFinite(body.interactionsDelta)) {
+      const deltaInteractions = Math.max(0, Math.min(20, Math.round(body.interactionsDelta)));
       session.interactions += deltaInteractions;
     }
 
-    if (typeof req.body?.title === 'string') {
-      const cleanTitle = req.body.title.trim().slice(0, 160);
+    if (typeof body?.title === 'string') {
+      const cleanTitle = body.title.trim().slice(0, 160);
       if (cleanTitle) session.pageTitle = cleanTitle;
     }
 
-    const resourceSample = extractResourceSample(req.body, now);
+    const resourceSample = extractResourceSample(body, now);
     if (resourceSample) {
       session.resourceHistory = appendResourceSample(session.resourceHistory, resourceSample, now);
       session.latestResource = resourceSample;
@@ -1817,7 +1880,7 @@ async function startServer() {
     if (visible) {
       let deltaMs = 0;
       if (session.browserStatus === 'browsing' && session.lastHeartbeatAt > 0) {
-        deltaMs = Math.max(0, Math.min(now - session.lastHeartbeatAt, 5000));
+        deltaMs = Math.max(0, Math.min(now - session.lastHeartbeatAt, 8000));
       }
       session.activeBrowseMs += deltaMs;
       session.totalBrowseMs += deltaMs;
@@ -1843,11 +1906,37 @@ async function startServer() {
     }
 
     if (pageLoaded && wasLoading) {
-      recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'loaded');
-    } else {
+      recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'loaded', skipBroadcast);
+    } else if (!skipBroadcast) {
       broadcastRealtime();
     }
+  }
 
+  app.post('/api/sessions/heartbeat-batch', (req, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const now = Date.now();
+    let updated = 0;
+    for (const item of rawItems.slice(0, 400)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id : '';
+      const session = id ? sessions.get(id) : undefined;
+      if (!session) continue;
+      applySessionHeartbeat(session, item as Record<string, unknown>, now, true);
+      updated += 1;
+    }
+    if (updated > 0) {
+      broadcastRealtime();
+    }
+    res.json({ ok: true, updated });
+  });
+
+  app.post('/api/sessions/:id/heartbeat', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    applySessionHeartbeat(session, (req.body || {}) as Record<string, unknown>, Date.now());
     res.json({ ok: true });
   });
 
@@ -1967,6 +2056,7 @@ async function startServer() {
 
   const siteKnownLinks = new Map<string, Map<string, string>>();
   const siteLinksFetchedAt = new Map<string, number>();
+  const inFlightSiteDiscovery = new Map<string, Promise<void>>();
   const aiClaimedUrls = new Map<string, { url: string; claimedAt: number }>();
   const sessionRecentUrls = new Map<string, string[]>();
   const sessionPageSteps = new Map<string, { url: string; steps: number }>();
@@ -2076,23 +2166,34 @@ async function startServer() {
     } catch {
       return;
     }
+    const existingFlight = inFlightSiteDiscovery.get(host);
+    if (existingFlight) {
+      await existingFlight;
+      return;
+    }
     const lastFetchedHostAt = siteLinksFetchedAt.get(host) || 0;
     const existing = siteKnownLinks.get(host);
     if (Date.now() - lastFetchedHostAt <= SITE_LINKS_TTL_MS && existing && existing.size > 0) {
       return;
     }
     siteLinksFetchedAt.set(host, Date.now());
-    try {
-      const fetched = await Promise.race([
-        fetchTargetHtml(targetUrl, 'android', 'Pixel 8'),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
-      ]);
-      const discovered = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
-      recordSiteLinks(targetUrl, discovered);
-      recordSiteLinks(fetched.finalUrl, discovered);
-    } catch {
-      // continue smoothly even if site pre-fetch times out
-    }
+    const promise = (async () => {
+      try {
+        const fetched = await Promise.race([
+          fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 8'),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+        ]);
+        const discovered = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
+        recordSiteLinks(targetUrl, discovered);
+        recordSiteLinks(fetched.finalUrl, discovered);
+      } catch {
+        // continue smoothly even if site pre-fetch times out
+      } finally {
+        inFlightSiteDiscovery.delete(host);
+      }
+    })();
+    inFlightSiteDiscovery.set(host, promise);
+    await promise;
   }
 
   function getSiteLinksForUrl(givenHost: string, currentUrl: string): PageLinkOption[] {
@@ -2194,7 +2295,7 @@ async function startServer() {
     // After reading through a page (or reaching bottom), visit another page on the same site
     const shouldExploreNext =
       !stayOnPage &&
-      (opts.scrollPercent >= 70 || opts.stepsOnPage >= 3) &&
+      (opts.scrollPercent >= 78 || opts.stepsOnPage >= 4) &&
       (opts.links.length > 0 || opts.historyDepth > 0);
 
     if (shouldExploreNext && opts.links.length > 0) {
@@ -2212,13 +2313,13 @@ async function startServer() {
       actions.push({
         type: 'click_link',
         targetUrl: chosen.href,
-        pauseMs: randomInt(1400, 2000),
+        pauseMs: randomInt(1600, 2400),
         note: `Opening ${chosen.text}`.slice(0, 80),
       });
     } else if (shouldExploreNext && opts.historyDepth > 0) {
       actions.push({
         type: 'back',
-        pauseMs: randomInt(1400, 2000),
+        pauseMs: randomInt(1600, 2400),
         note: 'Returning to previous page',
       });
     } else {
@@ -2296,7 +2397,7 @@ async function startServer() {
     if (
       normUrl !== normGivenUrl &&
       otherOnGivenUrl === 0 &&
-      (stepsOnPage >= 3 || scrollPercent >= 70) &&
+      (stepsOnPage >= 4 || scrollPercent >= 78) &&
       !justLeftGivenUrl
     ) {
       aiClaimedUrls.set(sessionId, { url: normGivenUrl, claimedAt: now });
@@ -2304,8 +2405,8 @@ async function startServer() {
         personaLabel: basePlan.personaLabel,
         thought: 'Returning to main page',
         actions: [
-          { type: 'scroll', dy: 160, pauseMs: 2200, note: 'Finishing this page' },
-          { type: 'click_link', targetUrl: normGivenUrl, pauseMs: 1400, note: 'Opening main URL' },
+          { type: 'scroll', dy: 160, pauseMs: 2400, note: 'Finishing this page' },
+          { type: 'click_link', targetUrl: normGivenUrl, pauseMs: 1600, note: 'Opening main URL' },
         ],
       };
     }
@@ -2317,7 +2418,7 @@ async function startServer() {
         const wasRecent = recent.has(c.href) ? 1 : 0;
         return { ...c, occ, wasRecent };
       })
-      .sort((a, b) => a.occ - a.occ || a.wasRecent - b.wasRecent);
+      .sort((a, b) => a.occ - b.occ || a.wasRecent - b.wasRecent);
 
     const bestTarget = ranked[0];
 
@@ -2325,7 +2426,6 @@ async function startServer() {
     if (
       currentConflict > 0 &&
       bestTarget &&
-      bestTarget.occ <= currentConflict &&
       bestTarget.occ === 0
     ) {
       aiClaimedUrls.set(sessionId, { url: bestTarget.href, claimedAt: now });
@@ -2342,7 +2442,7 @@ async function startServer() {
           {
             type: 'click_link',
             targetUrl: bestTarget.href,
-            pauseMs: 1400,
+            pauseMs: 1600,
             note: `Opening ${bestTarget.text}`.slice(0, 80),
           },
         ],
@@ -2355,8 +2455,10 @@ async function startServer() {
     const filteredActions: AiBrowseAction[] = [];
     for (const act of basePlan.actions) {
       if (act.type === 'click_link') {
+        const leastOccupiedPool = ranked.slice(0, Math.min(3, ranked.length));
         const target =
           ranked.find((c) => c.occ === 0) ||
+          leastOccupiedPool[Math.floor(Math.random() * leastOccupiedPool.length)] ||
           ranked.find((c) => c.href === act.targetUrl) ||
           ranked[0];
         if (target) {

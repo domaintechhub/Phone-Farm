@@ -52,7 +52,7 @@ interface PhoneCardProps {
   onChangeLoadMode: (id: string, mode: LoadMode) => Promise<void>;
   onInput: (
     id: string,
-    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
   ) => Promise<void>;
   onHeartbeat: (id: string, payload: HeartbeatPayload) => void;
   onScreenshot: (device: DeviceSession) => void;
@@ -170,9 +170,33 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     return () => window.removeEventListener('message', onMessage);
   }, [device.id]);
 
-  // In Direct mode (cross-origin iframe) or for real devices, track live open viewport visibility heartbeats
+  // In Direct mode (cross-origin iframe), Standby Auto Browse, or real devices, track live heartbeats cleanly
   useEffect(() => {
-    if (!frameActive && device.kind === 'emulated') return;
+    if (device.kind === 'emulated' && !frameActive) {
+      if (!aiActive) {
+        if (device.browserStatus === 'loading' || device.browserStatus === 'browsing') {
+          onHeartbeat(device.id, { visible: false, pageLoaded: true });
+        }
+        return;
+      }
+      const pingStandby = () => {
+        onHeartbeat(device.id, {
+          visible: document.visibilityState === 'visible',
+          pageLoaded: true,
+        });
+      };
+      const initTimer = window.setTimeout(pingStandby, Math.floor(Math.random() * 1000));
+      const timer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          onHeartbeat(device.id, { visible: true });
+        }
+      }, 3500);
+      return () => {
+        window.clearTimeout(initTimer);
+        window.clearInterval(timer);
+      };
+    }
+
     if (device.kind === 'emulated' && loadMode !== 'direct') return;
     if (isLoading && device.kind === 'emulated') return;
 
@@ -188,7 +212,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       if (document.visibilityState === 'visible') {
         ping(false);
       }
-    }, 2000);
+    }, 2500);
 
     const onVisibility = () => ping(false);
     document.addEventListener('visibilitychange', onVisibility);
@@ -197,7 +221,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [device.id, device.kind, loadMode, isLoading, onHeartbeat]);
+  }, [device.id, device.kind, device.browserStatus, frameActive, aiActive, loadMode, isLoading, onHeartbeat]);
 
   const callbacksRef = useRef({ onNavigate, onInput, onAiError, onHeartbeat });
   callbacksRef.current = { onNavigate, onInput, onAiError, onHeartbeat };
@@ -346,19 +370,25 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
             if (action.type === 'scroll') {
               const dy = action.dy ?? 300;
-              if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+              if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
                 iframeRef.current.contentWindow.postMessage(
                   { target: 'phonefarm-frame', type: 'ai_scroll', dx: 0, dy },
                   '*'
                 );
+              } else {
+                void callbacksRef.current.onInput(device.id, {
+                  type: 'scroll',
+                  dx: 0,
+                  dy,
+                  standby: true,
+                });
               }
-              void callbacksRef.current.onInput(device.id, { type: 'scroll', dx: 0, dy });
               await sleep(action.pauseMs ?? 1500);
             } else if (action.type === 'pause') {
               await sleep(action.pauseMs ?? 1800);
             } else if (action.type === 'click_link' && action.targetUrl) {
               aiNavTargetRef.current = action.targetUrl;
-              if (loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+              if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
                 iframeRef.current.contentWindow.postMessage(
                   { target: 'phonefarm-frame', type: 'ai_click_url', url: action.targetUrl },
                   '*'
@@ -435,13 +465,14 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   };
 
   const handleScroll = (dy: number) => {
-    if (iframeRef.current?.contentWindow) {
+    if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
       iframeRef.current.contentWindow.postMessage(
         { target: 'phonefarm-frame', type: 'scroll', dx: 0, dy },
         '*'
       );
+      return;
     }
-    void onInput(device.id, { type: 'scroll', dx: 0, dy });
+    void onInput(device.id, { type: 'scroll', dx: 0, dy, standby: true });
   };
 
   const handleBack = () => {

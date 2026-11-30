@@ -6,6 +6,7 @@ import type {
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  HeartbeatBatchItem,
   HeartbeatPayload,
   LoadMode,
   RealtimeSnapshot,
@@ -130,7 +131,7 @@ const remoteApi = {
     ),
   sendInput: (
     id: string,
-    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number }
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
   ) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/input`,
@@ -140,6 +141,11 @@ const remoteApi = {
     request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/heartbeat`, {
       method: 'POST',
       json: payload,
+    }),
+  heartbeatBatch: (items: HeartbeatBatchItem[]) =>
+    request<{ ok: boolean; updated: number }>('/sessions/heartbeat-batch', {
+      method: 'POST',
+      json: { items },
     }),
   aiStart: (payload: AiStartRequest): Promise<AiStartResponse> =>
     request<AiStartResponse>('/ai/start', {
@@ -261,6 +267,7 @@ const staticApi: typeof remoteApi = {
   navigate: localBackend.navigate,
   sendInput: localBackend.sendInput,
   heartbeat: localBackend.heartbeat,
+  heartbeatBatch: localBackend.heartbeatBatch,
   scrapeAll: localBackend.scrapeAll,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStart: unavailable('Auto Browse'),
