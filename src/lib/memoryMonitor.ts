@@ -130,14 +130,20 @@ export function computeLiveFrameBudget(
   deviceCount: number,
   browserHeapRatio?: number
 ): number {
+  let heapCap = 12;
   if (typeof browserHeapRatio === 'number') {
-    if (browserHeapRatio >= 0.85) return 3;
-    if (browserHeapRatio >= 0.72) return 4;
-    if (browserHeapRatio >= 0.6) return 8;
+    if (browserHeapRatio >= 0.85) heapCap = 3;
+    else if (browserHeapRatio >= 0.72) heapCap = 4;
+    else if (browserHeapRatio >= 0.6) heapCap = 6;
   }
-  if (deviceCount >= 700) return 4;
-  if (deviceCount >= 250) return 8;
-  return 12;
+
+  let countCap = 12;
+  if (deviceCount >= 700) countCap = 4;
+  else if (deviceCount >= 350) countCap = 5;
+  else if (deviceCount >= 200) countCap = 6;
+  else if (deviceCount >= 100) countCap = 8;
+
+  return Math.min(heapCap, countCap);
 }
 
 export function readBrowserHeapRatio(): number | undefined {

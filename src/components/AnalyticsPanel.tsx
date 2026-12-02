@@ -6,6 +6,7 @@ import type {
   RealtimeSnapshot,
 } from '../types.ts';
 import { formatDuration } from '../lib/format.ts';
+import { SearchKpiCards } from './SearchKpiCards.tsx';
 
 type AnalyticsReportView =
   | 'live_activity'
@@ -501,55 +502,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           {/* 0. SEARCH PERFORMANCE & SEO AUDIT */}
           {activeView === 'search_performance' && (
             <div className="space-y-6">
-              {/* Search Console-style 4-card KPI bar */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 rounded-2xl overflow-hidden shadow-sm border border-neutral-200 dark:border-neutral-800">
-                <div className="p-5 bg-[#4285F4] text-white">
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-white/90">
-                    <span>Total clicks</span>
-                    {sseConnected && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-white/90 animate-pulse" aria-hidden="true" />
-                    )}
-                  </div>
-                  <div className="font-display text-3xl font-semibold tabular-nums mt-1.5">
-                    {searchPerf?.totalClicks ?? 0}
-                  </div>
-                  <div className="text-[11px] text-white/80 mt-1">
-                    Organic search opens across fleet
-                  </div>
-                </div>
-
-                <div className="p-5 bg-[#5E35B1] text-white">
-                  <div className="text-xs font-medium text-white/90">Total impressions</div>
-                  <div className="font-display text-3xl font-semibold tabular-nums mt-1.5">
-                    {searchPerf?.totalImpressions ?? 0}
-                  </div>
-                  <div className="text-[11px] text-white/80 mt-1">
-                    Multi-engine search appearances
-                  </div>
-                </div>
-
-                <div className="p-5 bg-[#00897B] text-white">
-                  <div className="text-xs font-medium text-white/90">Average CTR</div>
-                  <div className="font-display text-3xl font-semibold tabular-nums mt-1.5">
-                    {formatRate(searchPerf?.averageCtr ?? 0)}
-                  </div>
-                  <div className="text-[11px] text-white/80 mt-1">
-                    Live click-through rate
-                  </div>
-                </div>
-
-                <div className="p-5 bg-[#FB8C00] text-neutral-950">
-                  <div className="text-xs font-medium text-neutral-900/85">Average position</div>
-                  <div className="font-display text-3xl font-semibold tabular-nums mt-1.5">
-                    {searchPerf && searchPerf.averagePosition > 0
-                      ? searchPerf.averagePosition.toFixed(1)
-                      : '—'}
-                  </div>
-                  <div className="text-[11px] text-neutral-900/75 mt-1">
-                    Mean rank across resolved results
-                  </div>
-                </div>
-              </div>
+              <SearchKpiCards searchPerf={searchPerf} sseConnected={sseConnected} />
 
               {/* Honest scope note + live Audit / Reset controls */}
               <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 sm:p-5 space-y-4">

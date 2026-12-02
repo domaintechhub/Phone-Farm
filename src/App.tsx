@@ -459,36 +459,57 @@ export default function App() {
   }, [handleHeartbeat]);
 
   // Track which device cards are near/in the viewport to budget live iframes cleanly
+  // (debounced to prevent mounting/aborting frames mid-scroll across 200+ cards)
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setInViewIds((prev) => {
-          let changed = false;
-          const next = new Set(prev);
-          for (const entry of entries) {
-            const id = (entry.target as HTMLElement).dataset.deviceId;
-            if (!id) continue;
-            if (entry.isIntersecting) {
-              if (!next.has(id)) {
-                next.add(id);
-                changed = true;
-              }
-            } else if (next.has(id)) {
-              next.delete(id);
+    const pendingVisibility = new Map<string, boolean>();
+    let flushTimer: number | null = null;
+
+    const flushVisibility = () => {
+      flushTimer = null;
+      if (pendingVisibility.size === 0) return;
+      const updates = Array.from(pendingVisibility.entries());
+      pendingVisibility.clear();
+      setInViewIds((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const [id, visible] of updates) {
+          if (visible) {
+            if (!next.has(id)) {
+              next.add(id);
               changed = true;
             }
+          } else if (next.has(id)) {
+            next.delete(id);
+            changed = true;
           }
-          return changed ? next : prev;
-        });
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.deviceId;
+          if (!id) continue;
+          pendingVisibility.set(id, entry.isIntersecting);
+        }
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+        }
+        flushTimer = window.setTimeout(flushVisibility, 120);
       },
-      { rootMargin: '400px 0px', threshold: 0 }
+      { rootMargin: '320px 0px', threshold: 0 }
     );
     observerRef.current = observer;
     for (const el of cardElsRef.current.values()) {
       observer.observe(el);
     }
     return () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+      }
       observer.disconnect();
       observerRef.current = null;
     };
@@ -1373,6 +1394,7 @@ export default function App() {
                       liveSession={liveSession}
                       serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
                       frameActive={activeFrameIds.has(device.id)}
+                      highDensity={devices.length >= 40}
                       memoryAction={memoryActions[device.id] ?? null}
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}

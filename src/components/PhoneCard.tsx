@@ -45,6 +45,7 @@ interface PhoneCardProps {
   liveSession?: ActiveBrowserSummary;
   serverNow?: number;
   frameActive?: boolean;
+  highDensity?: boolean;
   memoryAction?: { type: MemoryMitigationType; nonce: number } | null;
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
@@ -84,6 +85,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   liveSession,
   serverNow,
   frameActive = true,
+  highDensity = false,
   memoryAction,
   onWakeFrame,
   aiActive,
@@ -102,6 +104,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const [isLoading, setIsLoading] = useState(frameActive);
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const [aiStatusText, setAiStatusText] = useState<string | null>(null);
+  const [srcReady, setSrcReady] = useState(!highDensity || isFocused);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
   const latestContextRef = useRef<PageContextSnapshot | null>(null);
@@ -118,14 +121,32 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     latestContextRef.current = null;
     if (!frameActive) {
       setIsLoading(false);
+      setSrcReady(false);
       return;
     }
     setIsLoading(true);
+    let staggerTimer: number | null = null;
+    if (highDensity && !isFocused) {
+      setSrcReady(false);
+      let hash = 0;
+      for (let i = 0; i < device.id.length; i++) {
+        hash = (hash * 31 + device.id.charCodeAt(i)) | 0;
+      }
+      const staggerMs = (Math.abs(hash) % 6) * 110;
+      staggerTimer = window.setTimeout(() => {
+        setSrcReady(true);
+      }, staggerMs);
+    } else {
+      setSrcReady(true);
+    }
     const fallback = window.setTimeout(() => {
       setIsLoading(false);
-    }, 2500);
-    return () => window.clearTimeout(fallback);
-  }, [device.current_url, loadMode, frameActive]);
+    }, 7000);
+    return () => {
+      if (staggerTimer !== null) window.clearTimeout(staggerTimer);
+      window.clearTimeout(fallback);
+    };
+  }, [device.id, device.current_url, loadMode, frameActive, highDensity, isFocused]);
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
   const cssHeight = Math.round(device.screen.height / device.screen.scale);
@@ -352,14 +373,15 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             historyDepth: meta.historyIndex,
             recentActions: recentAiActionsRef.current.slice(-5),
           }),
-        () => cancelled
+        () => cancelled,
+        frameActive
       );
     };
 
     const run = async () => {
       setAiStatusText(frameActive ? 'Starting auto browse…' : 'Auto browsing (standby)…');
       if (!frameActive) {
-        await sleep(Math.floor(Math.random() * 1500));
+        await sleep(Math.floor(Math.random() * 4000));
         if (cancelled) return;
       }
       let nextPlanPromise = fetchNextPlan();
@@ -396,7 +418,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             });
 
             const isLastAction = i === actions.length - 1;
-            if (isLastAction && !hasNavigation && !prefetched) {
+            if (isLastAction && !hasNavigation && !prefetched && frameActive) {
               prefetched = fetchNextPlan();
             }
 
@@ -936,14 +958,18 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                   transform: `scale(${scaleFactor})`,
                 }}
               >
-                <iframe
-                  ref={iframeRef}
-                  src={frameSrc}
-                  title={`${device.name} viewport`}
-                  onLoad={handleFrameLoad}
-                  className="w-full h-full border-0 bg-white pt-6"
-                  sandbox="allow-scripts allow-forms allow-same-origin"
-                />
+                {srcReady ? (
+                  <iframe
+                    ref={iframeRef}
+                    src={frameSrc}
+                    title={`${device.name} viewport`}
+                    onLoad={handleFrameLoad}
+                    className="w-full h-full border-0 bg-white pt-6"
+                    sandbox="allow-scripts allow-forms allow-same-origin"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-white" />
+                )}
               </div>
             )}
             {isStaticMode() && device.kind === 'emulated' && frameActive && !isListLayout && (
@@ -982,6 +1008,7 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.layoutMode !== next.layoutMode ||
     prev.isFocused !== next.isFocused ||
     prev.frameActive !== next.frameActive ||
+    prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||
     prev.serverNow !== next.serverNow ||
     prev.memoryAction?.nonce !== next.memoryAction?.nonce ||

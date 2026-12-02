@@ -52,6 +52,11 @@ import {
   extractResourceSample,
   pruneResourceHistory,
 } from './src/lib/resourceMetrics.ts';
+import {
+  buildSearchPeriods,
+  pushSearchMetricEvent,
+  type SearchMetricEvent,
+} from './src/lib/searchMetrics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -537,8 +542,10 @@ const DEVICE_MODELS: DeviceModel[] = [
 ];
 
 const BROWSER_TIMEOUT_MS = 12_000;
-const PROXY_CACHE_TTL_MS = 20_000;
-const PROXY_CACHE_MAX = 60;
+const PROXY_CACHE_TTL_MS = 60_000;
+const PROXY_CACHE_MAX = 240;
+const MAX_OUTBOUND_GLOBAL = 10;
+const MAX_OUTBOUND_PER_HOST = 2;
 
 interface CachedFetchEntry {
   html: string;
@@ -582,6 +589,7 @@ interface InternalPageStat {
 const searchQueryStats = new Map<string, InternalQueryStat>();
 const searchPageStats = new Map<string, InternalPageStat>();
 const seoAuditsMap = new Map<string, SearchSeoAuditItem>();
+const searchTimelineEvents: SearchMetricEvent[] = [];
 
 function recordSearchImpressions(resolved: WebsiteResolveResponse, impressionWeight = 1) {
   if (resolved.isDirectUrl || resolved.results.length === 0) return;
@@ -609,8 +617,10 @@ function recordSearchImpressions(resolved: WebsiteResolveResponse, impressionWei
     });
   }
 
+  let batchPosSum = 0;
   for (const item of resolved.results) {
     const pos = item.position || 1;
+    batchPosSum += pos * addedImp;
     const prevP = searchPageStats.get(item.url);
     if (prevP) {
       prevP.impressions += addedImp;
@@ -625,6 +635,13 @@ function recordSearchImpressions(resolved: WebsiteResolveResponse, impressionWei
       });
     }
   }
+
+  pushSearchMetricEvent(searchTimelineEvents, {
+    timestamp: now,
+    type: 'impression',
+    count: resolved.results.length * addedImp,
+    positionSum: batchPosSum,
+  });
 }
 
 function recordSearchClickEvent(opts: {
@@ -670,6 +687,7 @@ function recordSearchClickEvent(opts: {
     domain = opts.url;
   }
 
+  let backfilledImpressions = 0;
   const prevP = searchPageStats.get(opts.url);
   if (prevP) {
     prevP.clicks += clicksToAdd;
@@ -677,6 +695,7 @@ function recordSearchClickEvent(opts: {
       const delta = prevP.clicks - prevP.impressions;
       prevP.impressions += delta;
       prevP.positionSum += pos * delta;
+      backfilledImpressions = delta;
     }
   } else {
     searchPageStats.set(opts.url, {
@@ -686,12 +705,28 @@ function recordSearchClickEvent(opts: {
       clicks: clicksToAdd,
       positionSum: pos * clicksToAdd,
     });
+    backfilledImpressions = clicksToAdd;
   }
+
+  if (backfilledImpressions > 0) {
+    pushSearchMetricEvent(searchTimelineEvents, {
+      timestamp: now,
+      type: 'impression',
+      count: backfilledImpressions,
+      positionSum: pos * backfilledImpressions,
+    });
+  }
+  pushSearchMetricEvent(searchTimelineEvents, {
+    timestamp: now,
+    type: 'click',
+    count: clicksToAdd,
+    positionSum: pos * clicksToAdd,
+  });
 }
 
 function recordSeoAudit(html: string, url: string): SearchSeoAuditItem {
   const item = auditPageSeo(html, url);
-  if (seoAuditsMap.size >= 30 && !seoAuditsMap.has(url)) {
+  if (seoAuditsMap.size >= 120 && !seoAuditsMap.has(url)) {
     const oldest = seoAuditsMap.keys().next().value;
     if (oldest) seoAuditsMap.delete(oldest);
   }
@@ -700,7 +735,8 @@ function recordSeoAudit(html: string, url: string): SearchSeoAuditItem {
 }
 
 function buildSearchPerformanceSnapshot(
-  activeSessions: ActiveBrowserSummary[]
+  activeSessions: ActiveBrowserSummary[],
+  now = Date.now()
 ): SearchPerformanceSnapshot {
   let totalClicks = 0;
   let totalImpressions = 0;
@@ -755,12 +791,14 @@ function buildSearchPerformanceSnapshot(
     totalImpressions > 0 ? Number((totalPositionWeighted / totalImpressions).toFixed(1)) : 0;
 
   const seoAudits = Array.from(seoAuditsMap.values()).sort((a, b) => b.auditedAt - a.auditedAt);
+  const periods = buildSearchPeriods(searchTimelineEvents, now);
 
   return {
     totalClicks,
     totalImpressions,
     averageCtr,
     averagePosition,
+    periods,
     queries,
     pages,
     seoAudits,
@@ -942,6 +980,9 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       session.latestResource = undefined;
     }
 
+    const highFleet = sessions.size >= 200;
+    const compactHistory = highFleet && resourceHistory.length > 2 ? resourceHistory.slice(-2) : resourceHistory;
+
     activeSessions.push({
       id: session.id,
       name: session.name,
@@ -959,7 +1000,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       interactions: session.interactions,
       ...(resourceHistory.length > 0
         ? {
-            resourceHistory,
+            resourceHistory: compactHistory,
             latestResource: resourceHistory[resourceHistory.length - 1],
           }
         : {}),
@@ -1040,7 +1081,8 @@ function flushBroadcastRealtime() {
 
 function broadcastRealtime(immediate = false) {
   if (sseClients.size === 0) return;
-  const minIntervalMs = sessions.size > 200 ? 1200 : sessions.size > 15 ? 650 : 220;
+  const minIntervalMs =
+    sessions.size >= 500 ? 2200 : sessions.size >= 200 ? 1600 : sessions.size > 15 ? 650 : 220;
   const elapsed = Date.now() - lastBroadcastAt;
   if (immediate || elapsed >= minIntervalMs) {
     flushBroadcastRealtime();
@@ -1088,26 +1130,79 @@ function recordLinkVisit(
   }
 }
 
-async function fetchTargetHtml(
-  targetUrl: string,
-  platform: DevicePlatform,
-  model: string
-): Promise<{ html: string; finalUrl: string; status: number }> {
-  if (!isSafeExternalHttpUrl(targetUrl)) {
-    throw new Error('Only public http:// or https:// URLs are permitted.');
+interface QueuedOutboundFetch {
+  host: string;
+  run: () => Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+}
+
+let outboundGlobalInFlight = 0;
+const outboundPerHostInFlight = new Map<string, number>();
+const outboundFetchQueue: QueuedOutboundFetch[] = [];
+
+function pumpOutboundQueue() {
+  if (outboundGlobalInFlight >= MAX_OUTBOUND_GLOBAL || outboundFetchQueue.length === 0) {
+    return;
   }
+  for (let i = 0; i < outboundFetchQueue.length && outboundGlobalInFlight < MAX_OUTBOUND_GLOBAL; ) {
+    const task = outboundFetchQueue[i];
+    const hostCount = outboundPerHostInFlight.get(task.host) || 0;
+    if (hostCount >= MAX_OUTBOUND_PER_HOST) {
+      i += 1;
+      continue;
+    }
+    outboundFetchQueue.splice(i, 1);
+    outboundGlobalInFlight += 1;
+    outboundPerHostInFlight.set(task.host, hostCount + 1);
+    task
+      .run()
+      .then((res) => task.resolve(res))
+      .catch((err) => task.reject(err))
+      .finally(() => {
+        outboundGlobalInFlight = Math.max(0, outboundGlobalInFlight - 1);
+        const curHostCount = (outboundPerHostInFlight.get(task.host) || 1) - 1;
+        if (curHostCount <= 0) {
+          outboundPerHostInFlight.delete(task.host);
+        } else {
+          outboundPerHostInFlight.set(task.host, curHostCount);
+        }
+        pumpOutboundQueue();
+      });
+  }
+}
 
-  const spec = getModelSpec(platform, model);
+function enqueueOutboundFetch<T>(targetUrl: string, run: () => Promise<T>): Promise<T> {
+  let host = 'default';
+  try {
+    host = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '') || 'default';
+  } catch {
+    host = 'default';
+  }
+  return new Promise<T>((resolve, reject) => {
+    outboundFetchQueue.push({
+      host,
+      run,
+      resolve: resolve as (value: unknown) => void,
+      reject,
+    });
+    pumpOutboundQueue();
+  });
+}
+
+async function fetchTargetHtmlOnce(
+  targetUrl: string,
+  userAgent: string
+): Promise<{ html: string; finalUrl: string; status: number }> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-
+  const timeout = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(targetUrl, {
       method: 'GET',
       redirect: 'follow',
       signal: controller.signal,
       headers: {
-        'User-Agent': spec.userAgent,
+        'User-Agent': userAgent,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       },
@@ -1134,6 +1229,41 @@ async function fetchTargetHtml(
   }
 }
 
+async function fetchTargetHtml(
+  targetUrl: string,
+  platform: DevicePlatform,
+  model: string
+): Promise<{ html: string; finalUrl: string; status: number }> {
+  if (!isSafeExternalHttpUrl(targetUrl)) {
+    throw new Error('Only public http:// or https:// URLs are permitted.');
+  }
+
+  const spec = getModelSpec(platform, model);
+  return enqueueOutboundFetch(targetUrl, async () => {
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await fetchTargetHtmlOnce(targetUrl, spec.userAgent);
+        if (
+          attempt === 0 &&
+          (result.status === 429 || (result.status >= 500 && result.status <= 504))
+        ) {
+          await new Promise((r) => setTimeout(r, 450 + Math.floor(Math.random() * 250)));
+          continue;
+        }
+        return result;
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 250)));
+          continue;
+        }
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Unable to fetch target URL');
+  });
+}
+
 async function fetchTargetHtmlCached(
   targetUrl: string,
   platform: DevicePlatform,
@@ -1152,26 +1282,36 @@ async function fetchTargetHtmlCached(
   }
 
   const promise = (async () => {
-    const fetched = await fetchTargetHtml(targetUrl, platform, model);
-    const trackers = detectThirdPartyTrackers(fetched.html);
-    let title = '';
     try {
-      title = cheerio.load(fetched.html)('title').first().text().trim();
-    } catch {
-      title = '';
+      const fetched = await fetchTargetHtml(targetUrl, platform, model);
+      if (cached && (fetched.status === 429 || fetched.status >= 500)) {
+        return { ...cached, fetchedAt: Date.now() };
+      }
+      const trackers = detectThirdPartyTrackers(fetched.html);
+      let title = '';
+      try {
+        title = cheerio.load(fetched.html)('title').first().text().trim();
+      } catch {
+        title = '';
+      }
+      const entry: CachedFetchEntry = {
+        ...fetched,
+        trackers,
+        title,
+        fetchedAt: Date.now(),
+      };
+      if (proxyHtmlCache.size >= PROXY_CACHE_MAX) {
+        const oldestKey = proxyHtmlCache.keys().next().value;
+        if (oldestKey) proxyHtmlCache.delete(oldestKey);
+      }
+      proxyHtmlCache.set(key, entry);
+      return entry;
+    } catch (err) {
+      if (cached) {
+        return { ...cached, fetchedAt: Date.now() };
+      }
+      throw err;
     }
-    const entry: CachedFetchEntry = {
-      ...fetched,
-      trackers,
-      title,
-      fetchedAt: Date.now(),
-    };
-    if (proxyHtmlCache.size >= PROXY_CACHE_MAX) {
-      const oldestKey = proxyHtmlCache.keys().next().value;
-      if (oldestKey) proxyHtmlCache.delete(oldestKey);
-    }
-    proxyHtmlCache.set(key, entry);
-    return entry;
   })();
 
   inFlightFetches.set(key, promise);
@@ -1189,7 +1329,12 @@ function injectBridgeIntoHtml(
   referrerUrl = ''
 ): string {
   const $ = cheerio.load(html);
-  $('meta[http-equiv="Content-Security-Policy"]').remove();
+  $('meta[http-equiv]').each((_, el) => {
+    const eq = ($(el).attr('http-equiv') || '').trim().toLowerCase();
+    if (eq === 'content-security-policy' || eq === 'refresh') {
+      $(el).remove();
+    }
+  });
 
   let targetPathSearchHash = '/';
   let targetHost = 'site';
@@ -1225,40 +1370,58 @@ function injectBridgeIntoHtml(
     }
   } catch (e) {}
 
-  // Per-phone isolated Storage adapter backed by native localStorage or memory
+  // Per-phone isolated Storage adapter backed by O(1) memory index + graceful native fallback
   function createIsolatedStorage(prefix, backing) {
     var mem = Object.create(null);
-    function keys() {
-      var list = [];
-      try {
-        for (var i = 0; i < backing.length; i++) {
-          var k = backing.key(i);
-          if (k && k.indexOf(prefix) === 0) list.push(k.slice(prefix.length));
-        }
-        return list;
-      } catch (e) {
-        return Object.keys(mem);
-      }
+    var backingAllowed = true;
+    try {
+      if (!backing || backing.length > 400) backingAllowed = false;
+    } catch (e) {
+      backingAllowed = false;
+    }
+    function memKeys() {
+      return Object.keys(mem);
     }
     return {
-      get length() { return keys().length; },
-      key: function(idx) { var list = keys(); return idx >= 0 && idx < list.length ? list[idx] : null; },
+      get length() { return memKeys().length; },
+      key: function(idx) { var list = memKeys(); return idx >= 0 && idx < list.length ? list[idx] : null; },
       getItem: function(k) {
-        try { return backing.getItem(prefix + String(k)); } catch (e) {
-          var key = String(k);
-          return Object.prototype.hasOwnProperty.call(mem, key) ? mem[key] : null;
+        var key = String(k);
+        if (Object.prototype.hasOwnProperty.call(mem, key)) return mem[key];
+        if (backingAllowed) {
+          try {
+            var v = backing.getItem(prefix + key);
+            if (v !== null) {
+              mem[key] = v;
+              return v;
+            }
+          } catch (e) {
+            backingAllowed = false;
+          }
         }
+        return null;
       },
       setItem: function(k, v) {
-        try { backing.setItem(prefix + String(k), String(v)); } catch (e) { mem[String(k)] = String(v); }
+        var key = String(k);
+        var val = String(v);
+        mem[key] = val;
+        if (backingAllowed) {
+          try { backing.setItem(prefix + key, val); } catch (e) { backingAllowed = false; }
+        }
       },
       removeItem: function(k) {
-        try { backing.removeItem(prefix + String(k)); } catch (e) { delete mem[String(k)]; }
+        var key = String(k);
+        delete mem[key];
+        if (backingAllowed) {
+          try { backing.removeItem(prefix + key); } catch (e) { backingAllowed = false; }
+        }
       },
       clear: function() {
-        var list = keys();
-        for (var i = 0; i < list.length; i++) {
-          try { backing.removeItem(prefix + list[i]); } catch (e) {}
+        var list = memKeys();
+        if (backingAllowed) {
+          for (var i = 0; i < list.length; i++) {
+            try { backing.removeItem(prefix + list[i]); } catch (e) {}
+          }
         }
         mem = Object.create(null);
       }
@@ -2084,6 +2247,7 @@ async function startServer() {
     searchQueryStats.clear();
     searchPageStats.clear();
     seoAuditsMap.clear();
+    searchTimelineEvents.length = 0;
     broadcastRealtime(true);
     res.json({ ok: true });
   });
@@ -2573,9 +2737,10 @@ async function startServer() {
     let trimmedItems = 0;
 
     // Trim expired or excess proxy cache entries
-    const maxProxyEntries = aggressive ? 15 : sessions.size >= 500 ? 25 : PROXY_CACHE_MAX;
+    const maxProxyEntries = aggressive ? 30 : sessions.size >= 500 ? 80 : PROXY_CACHE_MAX;
+    const ttlLimit = aggressive ? 20_000 : PROXY_CACHE_TTL_MS;
     for (const [k, entry] of proxyHtmlCache.entries()) {
-      if (now - entry.fetchedAt > (aggressive ? 10_000 : PROXY_CACHE_TTL_MS)) {
+      if (now - entry.fetchedAt > ttlLimit) {
         proxyHtmlCache.delete(k);
         trimmedItems += 1;
       }
@@ -2881,16 +3046,24 @@ async function startServer() {
       } catch {
         hostKey = '';
       }
+      const now = Date.now();
       const cachedAt = hostKey ? siteLinksFetchedAt.get(hostKey) || 0 : 0;
-      if (!hostKey || Date.now() - cachedAt > SITE_LINKS_TTL_MS) {
+      if (!hostKey || now - cachedAt > SITE_LINKS_TTL_MS) {
         const discoveredLinks = extractInternalLinksFromHtml(fetched.html, fetched.finalUrl);
         recordSiteLinks(targetUrl, discoveredLinks);
         recordSiteLinks(fetched.finalUrl, discoveredLinks);
       }
-      extractAndRecordPageSignals(fetched.html, fetched.finalUrl);
-      recordSeoAudit(fetched.html, fetched.finalUrl);
-      if (targetUrl !== fetched.finalUrl) {
-        extractAndRecordPageSignals(fetched.html, targetUrl);
+      const canonFinal = canonicalUrl(fetched.finalUrl);
+      const cachedSignal = sitePageSignals.get(canonFinal);
+      if (!cachedSignal || now - cachedSignal.updatedAt > PROXY_CACHE_TTL_MS) {
+        extractAndRecordPageSignals(fetched.html, fetched.finalUrl);
+        if (targetUrl !== fetched.finalUrl) {
+          extractAndRecordPageSignals(fetched.html, targetUrl);
+        }
+      }
+      const existingAudit = seoAuditsMap.get(fetched.finalUrl);
+      if (!existingAudit || now - existingAudit.auditedAt > PROXY_CACHE_TTL_MS) {
+        recordSeoAudit(fetched.html, fetched.finalUrl);
       }
       if (session) {
         session.detectedTrackers = trackers;
@@ -3097,7 +3270,7 @@ async function startServer() {
       });
 
       const keyUrl = canonicalUrl(baseUrl);
-      if (sitePageSignals.size >= 120) {
+      if (sitePageSignals.size >= 400) {
         const oldest = sitePageSignals.keys().next().value;
         if (oldest) sitePageSignals.delete(oldest);
       }
@@ -3157,7 +3330,7 @@ async function startServer() {
       siteLinksFetchedAt.set(host, Date.now());
       let hostMap = siteKnownLinks.get(host);
       if (!hostMap) {
-        if (siteKnownLinks.size >= 30) {
+        if (siteKnownLinks.size >= 200) {
           const oldestHost = siteKnownLinks.keys().next().value;
           if (oldestHost) {
             siteKnownLinks.delete(oldestHost);
@@ -3667,7 +3840,7 @@ async function startServer() {
     const rawTargets = Array.isArray(req.body?.devices) ? req.body.devices : [];
     const urlsToWarm = new Set<string>();
 
-    for (const item of rawTargets.slice(0, 20)) {
+    for (const item of rawTargets.slice(0, 200)) {
       if (!item || typeof item.url !== 'string') continue;
       const rawUrl = normalizeUrl(item.url);
       if (isSafeExternalHttpUrl(rawUrl)) {
@@ -3679,6 +3852,7 @@ async function startServer() {
           urlsToWarm.add(canonicalUrl(rawGiven));
         }
       }
+      if (urlsToWarm.size >= 40) break;
     }
 
     if (urlsToWarm.size === 0) {
@@ -3687,6 +3861,7 @@ async function startServer() {
         const url = canonicalUrl(session.current_url);
         if (isSafeExternalHttpUrl(url)) {
           urlsToWarm.add(url);
+          if (urlsToWarm.size >= 40) break;
         }
       }
     }
@@ -3698,9 +3873,15 @@ async function startServer() {
       startedAt: aiSessionStartedAt,
     });
 
-    for (const targetUrl of urlsToWarm) {
-      void ensureSiteLinksDiscovered(targetUrl);
-    }
+    const warmQueue = Array.from(urlsToWarm);
+    const warmWorkers = Array.from({ length: Math.min(3, warmQueue.length) }, async () => {
+      while (warmQueue.length > 0) {
+        const nextUrl = warmQueue.shift();
+        if (!nextUrl) break;
+        await ensureSiteLinksDiscovered(nextUrl);
+      }
+    });
+    void Promise.all(warmWorkers);
   });
 
   app.post('/api/ai/stop', (_req, res) => {
@@ -3824,8 +4005,9 @@ async function startServer() {
   });
 
   // 1-second real-time presence ticker: checks active heartbeat timeouts and streams live browse timers
+  let searchTickCounter = 0;
   setInterval(() => {
-    if (sessions.size === 0 || sseClients.size === 0) return;
+    if (sseClients.size === 0) return;
     const now = Date.now();
     let hasLiveOrTransition = false;
     for (const session of sessions.values()) {
@@ -3842,7 +4024,8 @@ async function startServer() {
         hasLiveOrTransition = true;
       }
     }
-    if (hasLiveOrTransition) {
+    searchTickCounter = (searchTickCounter + 1) % 5;
+    if (hasLiveOrTransition || (searchTimelineEvents.length > 0 && searchTickCounter === 0)) {
       broadcastRealtime();
     }
   }, 1000);

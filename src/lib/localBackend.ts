@@ -43,6 +43,11 @@ import {
   extractResourceSample,
   pruneResourceHistory,
 } from './resourceMetrics.ts';
+import {
+  buildSearchPeriods,
+  pushSearchMetricEvent,
+  type SearchMetricEvent,
+} from './searchMetrics.ts';
 
 // Browser-only replacement for server.ts, used when the app is hosted as a static site.
 // Pages load directly in iframes (no proxy), so sites that forbid framing will not render.
@@ -81,6 +86,7 @@ const recentHits: AnalyticsHitEvent[] = [];
 const localSearchQueries = new Map<string, LocalQueryStat>();
 const localSearchPages = new Map<string, LocalPageStat>();
 const localSeoAudits = new Map<string, SearchSeoAuditItem>();
+const localSearchEvents: SearchMetricEvent[] = [];
 let nextId = 1;
 
 function recordLocalSearchImpressions(resolved: WebsiteResolveResponse, weight = 1): void {
@@ -107,8 +113,10 @@ function recordLocalSearchImpressions(resolved: WebsiteResolveResponse, weight =
     });
   }
 
+  let batchPosSum = 0;
   for (const item of resolved.results) {
     const pos = item.position || 1;
+    batchPosSum += pos * weight;
     const prevP = localSearchPages.get(item.url);
     if (prevP) {
       prevP.impressions += weight;
@@ -123,6 +131,13 @@ function recordLocalSearchImpressions(resolved: WebsiteResolveResponse, weight =
       });
     }
   }
+
+  pushSearchMetricEvent(localSearchEvents, {
+    timestamp: now,
+    type: 'impression',
+    count: resolved.results.length * weight,
+    positionSum: batchPosSum,
+  });
 }
 
 function recordLocalSearchClick(opts: {
@@ -168,6 +183,7 @@ function recordLocalSearchClick(opts: {
     domain = opts.url;
   }
 
+  let backfilledImpressions = 0;
   const prevP = localSearchPages.get(opts.url);
   if (prevP) {
     prevP.clicks += clicks;
@@ -175,6 +191,7 @@ function recordLocalSearchClick(opts: {
       const delta = prevP.clicks - prevP.impressions;
       prevP.impressions += delta;
       prevP.positionSum += pos * delta;
+      backfilledImpressions = delta;
     }
   } else {
     localSearchPages.set(opts.url, {
@@ -184,7 +201,23 @@ function recordLocalSearchClick(opts: {
       clicks,
       positionSum: pos * clicks,
     });
+    backfilledImpressions = clicks;
   }
+
+  if (backfilledImpressions > 0) {
+    pushSearchMetricEvent(localSearchEvents, {
+      timestamp: now,
+      type: 'impression',
+      count: backfilledImpressions,
+      positionSum: pos * backfilledImpressions,
+    });
+  }
+  pushSearchMetricEvent(localSearchEvents, {
+    timestamp: now,
+    type: 'click',
+    count: clicks,
+    positionSum: pos * clicks,
+  });
 }
 
 function buildLocalSearchPerformanceSnapshot(
@@ -237,6 +270,7 @@ function buildLocalSearchPerformanceSnapshot(
     averageCtr: totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(1)) : 0,
     averagePosition:
       totalImpressions > 0 ? Number((totalPosWeighted / totalImpressions).toFixed(1)) : 0,
+    periods: buildSearchPeriods(localSearchEvents, Date.now()),
     queries,
     pages,
     seoAudits: Array.from(localSeoAudits.values()).sort((a, b) => b.auditedAt - a.auditedAt),
@@ -1043,6 +1077,7 @@ export const localBackend = {
     localSearchQueries.clear();
     localSearchPages.clear();
     localSeoAudits.clear();
+    localSearchEvents.length = 0;
     return { ok: true };
   },
 

@@ -592,11 +592,41 @@ export interface SearchSeoAuditItem {
   auditedAt: number;
 }
 
+export type SearchPeriodKey = '1m' | '5m' | '15m' | '1h' | '24h';
+
+export interface SearchTrendPoint {
+  timestamp: number;
+  label: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  avgPosition: number;
+}
+
+export interface SearchPeriodMetrics {
+  period: SearchPeriodKey;
+  windowMs: number;
+  totalClicks: number;
+  previousClicks: number;
+  clicksChangePercent: number;
+  totalImpressions: number;
+  previousImpressions: number;
+  impressionsChangePercent: number;
+  averageCtr: number;
+  previousCtr: number;
+  ctrChangePercent: number;
+  averagePosition: number;
+  previousPosition: number;
+  positionChange: number;
+  trend: SearchTrendPoint[];
+}
+
 export interface SearchPerformanceSnapshot {
   totalClicks: number;
   totalImpressions: number;
   averageCtr: number;
   averagePosition: number;
+  periods?: Record<SearchPeriodKey, SearchPeriodMetrics>;
   queries: SearchQueryPerformanceRow[];
   pages: SearchPagePerformanceRow[];
   seoAudits: SearchSeoAuditItem[];
