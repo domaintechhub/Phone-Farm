@@ -585,11 +585,26 @@ export interface SearchSeoAuditItem {
   hasViewport: boolean;
   hasH1: boolean;
   h1Count: number;
+  h1Text?: string;
+  wordCount?: number;
+  hasNoindex?: boolean;
   hasSchemaOrg: boolean;
   hasOpenGraph: boolean;
+  suggestedQueries?: string[];
   score: number;
   recommendations: string[];
   auditedAt: number;
+}
+
+export interface SearchRankCheckItem {
+  query: string;
+  targetUrl: string;
+  found: boolean;
+  position: number | null;
+  matchedUrl?: string;
+  matchedEngine: string;
+  topCompetitorUrl?: string;
+  checkedAt: number;
 }
 
 export type SearchPeriodKey = '1m' | '5m' | '15m' | '1h' | '24h';
@@ -630,6 +645,19 @@ export interface SearchPerformanceSnapshot {
   queries: SearchQueryPerformanceRow[];
   pages: SearchPagePerformanceRow[];
   seoAudits: SearchSeoAuditItem[];
+}
+
+export interface ProxyStorageCookieEntry {
+  val: string;
+  exp: number;
+}
+
+export interface ProxyStorageSyncPayload {
+  site?: string;
+  host?: string;
+  cookies?: Record<string, ProxyStorageCookieEntry>;
+  ls?: Record<string, string>;
+  ss?: Record<string, string>;
 }
 
 export interface ToastMessage {

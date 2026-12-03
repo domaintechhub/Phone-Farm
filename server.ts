@@ -29,6 +29,7 @@ import type {
   SearchPagePerformanceRow,
   SearchPerformanceSnapshot,
   SearchQueryPerformanceRow,
+  SearchRankCheckItem,
   SearchSeoAuditItem,
   TrafficAttributionInput,
   WebsiteResolveResponse,
@@ -561,6 +562,235 @@ const inFlightFetches = new Map<string, Promise<CachedFetchEntry>>();
 
 // Strictly real, unseeded server state
 const sessions = new Map<string, DeviceSession>();
+
+interface SessionProxyCookieEntry {
+  val: string;
+  exp: number;
+}
+
+interface SessionProxySiteState {
+  cookies: Record<string, SessionProxyCookieEntry>;
+  ls: Record<string, string>;
+  ss: Record<string, string>;
+  updatedAt: number;
+}
+
+const PROXY_STATE_MAX_SITES_PER_SESSION = 12;
+const PROXY_STATE_MAX_COOKIES = 80;
+const PROXY_STATE_MAX_LS_KEYS = 120;
+const PROXY_STATE_MAX_SS_KEYS = 80;
+const PROXY_STATE_MAX_VAL_LEN = 4096;
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'gov.uk',
+  'me.uk',
+  'net.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'edu.au',
+  'co.ke',
+  'or.ke',
+  'ne.ke',
+  'go.ke',
+  'ac.ke',
+  'sc.ke',
+  'co.za',
+  'org.za',
+  'net.za',
+  'gov.za',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'ac.jp',
+  'com.br',
+  'net.br',
+  'org.br',
+  'com.ng',
+  'org.ng',
+  'gov.ng',
+  'co.in',
+  'org.in',
+  'net.in',
+  'firm.in',
+  'co.nz',
+  'org.nz',
+  'net.nz',
+  'com.sg',
+  'com.mx',
+  'co.id',
+  'com.tr',
+  'com.cn',
+  'com.hk',
+  'com.tw',
+  'co.kr',
+  'run.app',
+  'web.app',
+  'firebaseapp.com',
+  'onrender.com',
+  'herokuapp.com',
+  'github.io',
+  'vercel.app',
+  'netlify.app',
+]);
+
+function getSiteScopeKey(rawHostOrUrl: string): string {
+  let host = (rawHostOrUrl || '').trim().toLowerCase();
+  if (!host) return 'site';
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname.toLowerCase();
+    } catch {
+      // keep cleaned string
+    }
+  }
+  host = host.replace(/\.+$/, '').replace(/^www\./, '');
+  if (!host) return 'site';
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return host;
+  }
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+const sessionProxyState = new Map<string, Map<string, SessionProxySiteState>>();
+
+function sanitizeCookieRecord(
+  raw: unknown,
+  now: number
+): Record<string, SessionProxyCookieEntry> {
+  const out: Record<string, SessionProxyCookieEntry> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let count = 0;
+  for (const [k, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= PROXY_STATE_MAX_COOKIES) break;
+    if (!k || k.length > 160 || k.startsWith('__pf_')) continue;
+    if (!entry || typeof entry !== 'object') continue;
+    const rawVal = (entry as { val?: unknown }).val;
+    const rawExp = (entry as { exp?: unknown }).exp;
+    if (typeof rawVal !== 'string') continue;
+    const exp =
+      typeof rawExp === 'number' && Number.isFinite(rawExp) && rawExp >= 0 ? rawExp : 0;
+    if (exp > 0 && exp <= now) continue;
+    out[k] = {
+      val: rawVal.slice(0, PROXY_STATE_MAX_VAL_LEN),
+      exp,
+    };
+    count += 1;
+  }
+  return out;
+}
+
+function sanitizeStringMap(raw: unknown, maxKeys: number): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= maxKeys) break;
+    if (!k || k.length > 200 || k.includes('__pf_jar_') || k.startsWith('__pf_')) continue;
+    if (typeof v !== 'string') continue;
+    out[k] = v.slice(0, PROXY_STATE_MAX_VAL_LEN);
+    count += 1;
+  }
+  return out;
+}
+
+function getSessionProxySiteState(
+  sessionId: string,
+  hostOrUrl: string,
+  now = Date.now()
+): { cookies: Record<string, SessionProxyCookieEntry>; ls: Record<string, string>; ss: Record<string, string> } {
+  const siteKey = getSiteScopeKey(hostOrUrl);
+  const site = sessionProxyState.get(sessionId)?.get(siteKey);
+  if (!site) {
+    return { cookies: {}, ls: {}, ss: {} };
+  }
+  const freshCookies: Record<string, SessionProxyCookieEntry> = {};
+  let pruned = false;
+  for (const [k, entry] of Object.entries(site.cookies)) {
+    if (entry.exp > 0 && entry.exp <= now) {
+      pruned = true;
+      continue;
+    }
+    freshCookies[k] = { val: entry.val, exp: entry.exp };
+  }
+  if (pruned) {
+    site.cookies = freshCookies;
+  }
+  return {
+    cookies: freshCookies,
+    ls: { ...site.ls },
+    ss: { ...site.ss },
+  };
+}
+
+function mergeSessionProxyState(
+  sessionId: string,
+  rawPayload: unknown,
+  fallbackUrl = ''
+): void {
+  if (!sessionId || !rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return;
+  }
+  const payload = rawPayload as {
+    site?: unknown;
+    host?: unknown;
+    cookies?: unknown;
+    ls?: unknown;
+    ss?: unknown;
+  };
+  const scopeSource =
+    (typeof payload.site === 'string' && payload.site.trim()) ||
+    (typeof payload.host === 'string' && payload.host.trim()) ||
+    fallbackUrl;
+  if (!scopeSource) return;
+  const siteKey = getSiteScopeKey(scopeSource);
+  const now = Date.now();
+
+  let siteMap = sessionProxyState.get(sessionId);
+  if (!siteMap) {
+    siteMap = new Map();
+    sessionProxyState.set(sessionId, siteMap);
+  }
+  const existing = siteMap.get(siteKey);
+  const nextState: SessionProxySiteState = {
+    cookies:
+      payload.cookies !== undefined
+        ? sanitizeCookieRecord(payload.cookies, now)
+        : existing?.cookies || {},
+    ls:
+      payload.ls !== undefined
+        ? sanitizeStringMap(payload.ls, PROXY_STATE_MAX_LS_KEYS)
+        : existing?.ls || {},
+    ss:
+      payload.ss !== undefined
+        ? sanitizeStringMap(payload.ss, PROXY_STATE_MAX_SS_KEYS)
+        : existing?.ss || {},
+    updatedAt: now,
+  };
+  siteMap.set(siteKey, nextState);
+
+  if (siteMap.size > PROXY_STATE_MAX_SITES_PER_SESSION) {
+    let oldestKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [k, v] of siteMap.entries()) {
+      if (v.updatedAt < oldestAt) {
+        oldestAt = v.updatedAt;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey) siteMap.delete(oldestKey);
+  }
+}
+
 const linkHits = new Map<
   string,
   { totalHits: number; totalBrowseMs: number; lastActiveAt: number; trackers: DetectedTracker[] }
@@ -1326,7 +1556,12 @@ function injectBridgeIntoHtml(
   html: string,
   baseUrl: string,
   sessionId: string,
-  referrerUrl = ''
+  referrerUrl = '',
+  initialState?: {
+    cookies: Record<string, SessionProxyCookieEntry>;
+    ls: Record<string, string>;
+    ss: Record<string, string>;
+  }
 ): string {
   const $ = cheerio.load(html);
   $('meta[http-equiv]').each((_, el) => {
@@ -1345,14 +1580,26 @@ function injectBridgeIntoHtml(
   } catch {
     // keep defaults
   }
+  const siteScope = getSiteScopeKey(targetHost);
+  const initial = initialState || { cookies: {}, ls: {}, ss: {} };
 
   const headIsolationScript = `
 <script data-phonefarm="isolation">
 (function() {
   var SID = ${safeInlineJson(sessionId)};
   var HOST = ${safeInlineJson(targetHost)};
+  var SITE = ${safeInlineJson(siteScope)};
   var TARGET_PATH = ${safeInlineJson(targetPathSearchHash)};
   var REFERRER = ${safeInlineJson(referrerUrl)};
+  var INITIAL_STATE = ${safeInlineJson(initial)};
+
+  var API_ROOT = '/api';
+  try {
+    var locPath = (window.location && window.location.pathname) || '';
+    var proxyIdx = locPath.indexOf('/api/proxy');
+    var prefix = proxyIdx >= 0 ? locPath.slice(0, proxyIdx) + '/api' : '/api';
+    API_ROOT = (window.location && window.location.origin ? window.location.origin : '') + prefix;
+  } catch (e) {}
 
   if (REFERRER) {
     try {
@@ -1370,15 +1617,164 @@ function injectBridgeIntoHtml(
     }
   } catch (e) {}
 
-  // Per-phone isolated Storage adapter backed by O(1) memory index + graceful native fallback
-  function createIsolatedStorage(prefix, backing) {
-    var mem = Object.create(null);
-    var backingAllowed = true;
-    try {
-      if (!backing || backing.length > 400) backingAllowed = false;
-    } catch (e) {
-      backingAllowed = false;
+  var lsMem = Object.create(null);
+  var ssMem = Object.create(null);
+  var jar = Object.create(null);
+
+  try {
+    if (INITIAL_STATE && INITIAL_STATE.ls && typeof INITIAL_STATE.ls === 'object') {
+      var initLsKeys = Object.keys(INITIAL_STATE.ls);
+      for (var i = 0; i < initLsKeys.length; i++) {
+        var lk = initLsKeys[i];
+        if (lk && lk.indexOf('__pf_') !== 0 && lk.indexOf('__pf_jar_') === -1) {
+          lsMem[lk] = String(INITIAL_STATE.ls[lk]);
+        }
+      }
     }
+    if (INITIAL_STATE && INITIAL_STATE.ss && typeof INITIAL_STATE.ss === 'object') {
+      var initSsKeys = Object.keys(INITIAL_STATE.ss);
+      for (var j = 0; j < initSsKeys.length; j++) {
+        var sk = initSsKeys[j];
+        if (sk && sk.indexOf('__pf_') !== 0 && sk.indexOf('__pf_jar_') === -1) {
+          ssMem[sk] = String(INITIAL_STATE.ss[sk]);
+        }
+      }
+    }
+    if (INITIAL_STATE && INITIAL_STATE.cookies && typeof INITIAL_STATE.cookies === 'object') {
+      var nowInit = Date.now();
+      var initCookieKeys = Object.keys(INITIAL_STATE.cookies);
+      for (var c = 0; c < initCookieKeys.length; c++) {
+        var ck = initCookieKeys[c];
+        var entry = INITIAL_STATE.cookies[ck];
+        if (entry && typeof entry.val === 'string') {
+          var expNum = typeof entry.exp === 'number' ? entry.exp : 0;
+          if (!(expNum > 0 && expNum <= nowInit)) {
+            jar[ck] = { val: entry.val, exp: expNum };
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
+  function copyStringRecord(src) {
+    var out = {};
+    var keys = Object.keys(src);
+    for (var i = 0; i < keys.length && i < 120; i++) {
+      out[keys[i]] = String(src[keys[i]]);
+    }
+    return out;
+  }
+
+  function buildStorageSnapshot() {
+    var cookiesOut = {};
+    var now = Date.now();
+    var cKeys = Object.keys(jar);
+    for (var i = 0; i < cKeys.length && i < 80; i++) {
+      var name = cKeys[i];
+      var item = jar[name];
+      if (!item || (item.exp > 0 && item.exp <= now)) continue;
+      cookiesOut[name] = { val: String(item.val), exp: Number(item.exp) || 0 };
+    }
+    return {
+      site: SITE,
+      host: HOST,
+      cookies: cookiesOut,
+      ls: copyStringRecord(lsMem),
+      ss: copyStringRecord(ssMem)
+    };
+  }
+
+  var syncParentTimer = 0;
+  var syncServerTimer = 0;
+  var dirtyForServer = false;
+
+  function postStorageToParent(snap) {
+    try {
+      window.parent.postMessage(
+        { source: 'phonefarm-frame', sessionId: SID, type: 'storage_sync', payload: snap },
+        '*'
+      );
+    } catch (e) {}
+  }
+
+  function pushStorageToServer(snap, useBeacon) {
+    if (!SID) return;
+    dirtyForServer = false;
+    var endpoint = API_ROOT + '/sessions/' + encodeURIComponent(SID) + '/storage-sync';
+    var jsonStr = JSON.stringify(snap);
+    if (useBeacon && navigator && typeof navigator.sendBeacon === 'function') {
+      try {
+        var blob = new Blob([jsonStr], { type: 'application/json' });
+        if (navigator.sendBeacon(endpoint, blob)) return;
+      } catch (e) {}
+    }
+    try {
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: jsonStr,
+        keepalive: true
+      }).catch(function() {});
+    } catch (e) {}
+  }
+
+  function flushStorageSync(useBeacon) {
+    if (syncParentTimer) {
+      clearTimeout(syncParentTimer);
+      syncParentTimer = 0;
+    }
+    if (syncServerTimer) {
+      clearTimeout(syncServerTimer);
+      syncServerTimer = 0;
+    }
+    var snap = buildStorageSnapshot();
+    postStorageToParent(snap);
+    pushStorageToServer(snap, Boolean(useBeacon));
+    return snap;
+  }
+
+  function scheduleStorageSync() {
+    dirtyForServer = true;
+    if (!syncParentTimer) {
+      syncParentTimer = setTimeout(function() {
+        syncParentTimer = 0;
+        postStorageToParent(buildStorageSnapshot());
+      }, 15);
+    }
+    if (!syncServerTimer) {
+      syncServerTimer = setTimeout(function() {
+        syncServerTimer = 0;
+        if (dirtyForServer) {
+          pushStorageToServer(buildStorageSnapshot(), false);
+        }
+      }, 45);
+    }
+  }
+
+  try {
+    Object.defineProperty(window, '__pfFlushStorage', {
+      configurable: true,
+      enumerable: false,
+      value: flushStorageSync
+    });
+  } catch (e) {}
+
+  try {
+    window.addEventListener('pagehide', function() {
+      if (dirtyForServer) flushStorageSync(true);
+    });
+    window.addEventListener('beforeunload', function() {
+      if (dirtyForServer) flushStorageSync(true);
+    });
+    document.addEventListener('visibilitychange', function() {
+      if (document.visibilityState === 'hidden' && dirtyForServer) {
+        flushStorageSync(true);
+      }
+    });
+  } catch (e) {}
+
+  // Per-phone isolated Storage adapter backed by server-synced in-memory maps
+  function createIsolatedStorage(mem) {
     function memKeys() {
       return Object.keys(mem);
     }
@@ -1387,77 +1783,89 @@ function injectBridgeIntoHtml(
       key: function(idx) { var list = memKeys(); return idx >= 0 && idx < list.length ? list[idx] : null; },
       getItem: function(k) {
         var key = String(k);
-        if (Object.prototype.hasOwnProperty.call(mem, key)) return mem[key];
-        if (backingAllowed) {
-          try {
-            var v = backing.getItem(prefix + key);
-            if (v !== null) {
-              mem[key] = v;
-              return v;
-            }
-          } catch (e) {
-            backingAllowed = false;
-          }
-        }
-        return null;
+        return Object.prototype.hasOwnProperty.call(mem, key) ? mem[key] : null;
       },
       setItem: function(k, v) {
         var key = String(k);
         var val = String(v);
+        if (mem[key] === val) return;
         mem[key] = val;
-        if (backingAllowed) {
-          try { backing.setItem(prefix + key, val); } catch (e) { backingAllowed = false; }
-        }
+        scheduleStorageSync();
       },
       removeItem: function(k) {
         var key = String(k);
+        if (!Object.prototype.hasOwnProperty.call(mem, key)) return;
         delete mem[key];
-        if (backingAllowed) {
-          try { backing.removeItem(prefix + key); } catch (e) { backingAllowed = false; }
-        }
+        scheduleStorageSync();
       },
       clear: function() {
-        var list = memKeys();
-        if (backingAllowed) {
-          for (var i = 0; i < list.length; i++) {
-            try { backing.removeItem(prefix + list[i]); } catch (e) {}
-          }
-        }
-        mem = Object.create(null);
+        if (memKeys().length === 0) return;
+        var keys = memKeys();
+        for (var i = 0; i < keys.length; i++) delete mem[keys[i]];
+        scheduleStorageSync();
       }
     };
   }
 
   try {
-    var lsIso = createIsolatedStorage('__pf_' + SID + '_' + HOST + '_ls:', window.localStorage);
-    var ssIso = createIsolatedStorage('__pf_' + SID + '_' + HOST + '_ss:', window.sessionStorage);
+    var lsIso = createIsolatedStorage(lsMem);
+    var ssIso = createIsolatedStorage(ssMem);
     Object.defineProperty(window, 'localStorage', { configurable: true, get: function() { return lsIso; } });
     Object.defineProperty(window, 'sessionStorage', { configurable: true, get: function() { return ssIso; } });
   } catch (e) {}
 
-  // Per-phone isolated cookie jar so analytics SDKs assign distinct client IDs per phone
+  // Per-phone isolated cookie jar so analytics SDKs assign distinct, persistent client IDs per device
   try {
-    var jarKey = '__pf_jar_' + SID + '_' + HOST;
-    var jar = {};
-    try {
-      var rawJar = window.sessionStorage && window.localStorage ? lsIso.getItem(jarKey) : null;
-      if (rawJar) jar = JSON.parse(rawJar) || {};
-    } catch (e) { jar = {}; }
+    var PUBLIC_SUFFIXES = {
+      'co.uk':1,'org.uk':1,'ac.uk':1,'gov.uk':1,'me.uk':1,'net.uk':1,
+      'com.au':1,'net.au':1,'org.au':1,'edu.au':1,
+      'co.ke':1,'or.ke':1,'ne.ke':1,'go.ke':1,'ac.ke':1,'sc.ke':1,
+      'co.za':1,'org.za':1,'net.za':1,'gov.za':1,
+      'co.jp':1,'ne.jp':1,'or.jp':1,'ac.jp':1,
+      'com.br':1,'net.br':1,'org.br':1,
+      'com.ng':1,'org.ng':1,'gov.ng':1,
+      'co.in':1,'org.in':1,'net.in':1,'firm.in':1,
+      'co.nz':1,'org.nz':1,'net.nz':1,
+      'com.sg':1,'com.mx':1,'co.id':1,'com.tr':1,'com.cn':1,'com.hk':1,'com.tw':1,'co.kr':1,
+      'run.app':1,'web.app':1,'firebaseapp.com':1,'onrender.com':1,'herokuapp.com':1,'github.io':1,'vercel.app':1,'netlify.app':1
+    };
 
-    function saveJar() {
-      try { lsIso && lsIso.setItem(jarKey, JSON.stringify(jar)); } catch (e) {}
+    function isHostSuffix(host, dom) {
+      if (!host || !dom) return false;
+      if (host === dom) return true;
+      return host.length > dom.length && host.slice(-(dom.length + 1)) === '.' + dom;
+    }
+
+    function isAllowedCookieDomain(rawDomain) {
+      var dom = String(rawDomain || '').trim().toLowerCase().replace(/^\\.+/, '').replace(/\\.+$/, '');
+      if (!dom) return true;
+      var pageHost = '';
+      try {
+        pageHost = ((window.location && window.location.hostname) || '').toLowerCase();
+      } catch (e) {}
+      var targetHostLower = String(HOST || '').toLowerCase();
+      if (!isHostSuffix(pageHost, dom) && !isHostSuffix(targetHostLower, dom)) {
+        return false;
+      }
+      if (dom.indexOf('.') === -1) {
+        return dom === pageHost || dom === targetHostLower;
+      }
+      if (Object.prototype.hasOwnProperty.call(PUBLIC_SUFFIXES, dom)) {
+        return false;
+      }
+      return true;
     }
 
     function pruneExpired() {
       var now = Date.now();
       var changed = false;
       for (var k in jar) {
-        if (Object.prototype.hasOwnProperty.call(jar, k) && jar[k].exp && jar[k].exp <= now) {
+        if (Object.prototype.hasOwnProperty.call(jar, k) && jar[k].exp > 0 && jar[k].exp <= now) {
           delete jar[k];
           changed = true;
         }
       }
-      if (changed) saveJar();
+      if (changed) scheduleStorageSync();
     }
 
     Object.defineProperty(document, 'cookie', {
@@ -1480,24 +1888,41 @@ function injectBridgeIntoHtml(
         if (eq <= 0) return;
         var name = nv.slice(0, eq).trim();
         var val = nv.slice(eq + 1).trim();
+        if (!name) return;
+        var hasExp = false;
         var exp = 0;
+        var domainRejected = false;
         for (var i = 1; i < parts.length; i++) {
           var attr = parts[i].trim();
           var low = attr.toLowerCase();
           if (low.indexOf('max-age=') === 0) {
             var secs = parseInt(attr.slice(8), 10);
-            if (!isNaN(secs)) exp = secs <= 0 ? 1 : Date.now() + secs * 1000;
+            if (!isNaN(secs)) {
+              hasExp = true;
+              exp = secs <= 0 ? 1 : Date.now() + secs * 1000;
+            }
           } else if (low.indexOf('expires=') === 0) {
             var ts = Date.parse(attr.slice(8));
-            if (!isNaN(ts)) exp = ts;
+            if (!isNaN(ts)) {
+              hasExp = true;
+              exp = ts;
+            }
+          } else if (low.indexOf('domain=') === 0) {
+            if (!isAllowedCookieDomain(attr.slice(7))) {
+              domainRejected = true;
+            }
           }
         }
-        if (exp > 0 && exp <= Date.now()) {
-          delete jar[name];
+        if (domainRejected) return;
+        if (hasExp && exp <= Date.now()) {
+          if (Object.prototype.hasOwnProperty.call(jar, name)) {
+            delete jar[name];
+            scheduleStorageSync();
+          }
         } else {
-          jar[name] = { val: val, exp: exp };
+          jar[name] = { val: val, exp: hasExp ? exp : 0 };
+          scheduleStorageSync();
         }
-        saveJar();
       }
     });
   } catch (e) {}
@@ -1829,6 +2254,16 @@ function injectBridgeIntoHtml(
     emitLeadSubmit(e.target, 'Form submitted');
   }, true);
 
+  function navigateParent(targetUrl) {
+    var snap = null;
+    try {
+      if (typeof window.__pfFlushStorage === 'function') {
+        snap = window.__pfFlushStorage(true);
+      }
+    } catch (e) {}
+    notifyParent('navigate', snap ? { url: targetUrl, storageState: snap } : { url: targetUrl });
+  }
+
   document.addEventListener('click', function(e) {
     pendingInteractions += 1;
     var cta = e.target && e.target.closest ? e.target.closest('a, button, [role="button"], input[type="submit"], input[type="button"]') : null;
@@ -1863,7 +2298,7 @@ function injectBridgeIntoHtml(
         e.preventDefault();
         try {
           var resolved = new URL(href, BASE_URL).href;
-          notifyParent('navigate', { url: resolved });
+          navigateParent(resolved);
         } catch (err) {}
       }
     }
@@ -1956,12 +2391,12 @@ function injectBridgeIntoHtml(
         activeScrollRaf = 0;
       }
       try {
-        var prefix = '__pf_' + SESSION_ID + '_';
+        var IDENTITY_KEY_RE = /^(_ga|_gid|_gcl|ph_|mp_|amp_|_cl|_hj|_pk_|ajs_|amplitude|mixpanel|posthog|visitor|device_?id|client_?id|anon)/i;
         if (window.localStorage) {
           var lsDrop = [];
           for (var li = 0; li < window.localStorage.length; li++) {
             var lk = window.localStorage.key(li);
-            if (lk && lk.indexOf(prefix) === 0 && lk.indexOf('__pf_jar_') !== 0) {
+            if (lk && !IDENTITY_KEY_RE.test(lk)) {
               lsDrop.push(lk);
             }
           }
@@ -1973,13 +2408,16 @@ function injectBridgeIntoHtml(
           var ssDrop = [];
           for (var si = 0; si < window.sessionStorage.length; si++) {
             var sk = window.sessionStorage.key(si);
-            if (sk && sk.indexOf(prefix) === 0) {
+            if (sk && !IDENTITY_KEY_RE.test(sk)) {
               ssDrop.push(sk);
             }
           }
           for (var sj = 0; sj < ssDrop.length; sj++) {
             window.sessionStorage.removeItem(ssDrop[sj]);
           }
+        }
+        if (typeof window.__pfFlushStorage === 'function') {
+          window.__pfFlushStorage(false);
         }
       } catch (e) {}
       notifyParent('cache_cleared', { clearedAt: Date.now() });
@@ -2008,7 +2446,7 @@ function injectBridgeIntoHtml(
         if (LEAD_CTA_RE.test(d.url)) {
           emitLeadEvent('cta_click', d.label || d.url);
         }
-        notifyParent('navigate', { url: d.url });
+        navigateParent(d.url);
       }
     } else if (d.type === 'ai_click_cta') {
       dispatchHumanSignal();
@@ -2040,7 +2478,7 @@ function injectBridgeIntoHtml(
       } else {
         emitLeadEvent('cta_click', d.label || d.url || 'Lead CTA');
         if (d.url && d.url !== BASE_URL) {
-          notifyParent('navigate', { url: d.url });
+          navigateParent(d.url);
         }
       }
     } else if (d.type === 'ai_interact_form') {
@@ -2224,6 +2662,7 @@ async function startServer() {
 
   app.post('/api/search/audit', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const fresh = req.body?.fresh === true;
     if (!rawUrl) {
       res.status(400).json({ error: 'URL is required to run an SEO audit.' });
       return;
@@ -2234,13 +2673,108 @@ async function startServer() {
       return;
     }
     try {
-      const fetched = await fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 8');
+      const fetched = fresh
+        ? await fetchTargetHtml(targetUrl, 'android', 'Pixel 8')
+        : await fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 8');
       const audit = recordSeoAudit(fetched.html, fetched.finalUrl);
       broadcastRealtime(true);
       res.json({ ok: true, audit });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to audit page.' });
     }
+  });
+
+  app.post('/api/search/check-rank', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const rawQueries: unknown[] = Array.isArray(req.body?.queries) ? req.body.queries : [];
+    const rawEngine = req.body?.engine;
+    const engine: SearchEngineOption =
+      rawEngine === 'google' ||
+      rawEngine === 'bing' ||
+      rawEngine === 'safari' ||
+      rawEngine === 'duckduckgo'
+        ? rawEngine
+        : 'all';
+
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Target page URL is required.' });
+      return;
+    }
+    const targetUrl = normalizeUrl(rawUrl);
+    if (!isSafeExternalHttpUrl(targetUrl)) {
+      res.status(400).json({ error: 'Only public http:// or https:// URLs are permitted.' });
+      return;
+    }
+
+    const queries: string[] = [];
+    const seenQ = new Set<string>();
+    for (const q of rawQueries) {
+      if (typeof q !== 'string') continue;
+      const trimmed = q.trim().slice(0, 200);
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || seenQ.has(lower)) continue;
+      seenQ.add(lower);
+      queries.push(trimmed);
+      if (queries.length >= 8) break;
+    }
+    if (queries.length === 0) {
+      res.status(400).json({ error: 'Enter at least one search query to check.' });
+      return;
+    }
+
+    const normalizeHost = (host: string) => host.toLowerCase().replace(/^www\./, '');
+    const targetHost = normalizeHost(new URL(targetUrl).hostname);
+    const matchesTargetHost = (candidateUrl: string): boolean => {
+      try {
+        const candHost = normalizeHost(new URL(candidateUrl).hostname);
+        return (
+          candHost === targetHost ||
+          candHost.endsWith(`.${targetHost}`) ||
+          targetHost.endsWith(`.${candHost}`)
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    const results: SearchRankCheckItem[] = [];
+    let recordedAny = false;
+    for (const query of queries) {
+      const checkedAt = Date.now();
+      try {
+        const resolved = await resolveWebsiteInput(query, engine);
+        if (!resolved.isDirectUrl && resolved.results.length > 0) {
+          recordSearchImpressions(resolved, 1);
+          recordedAny = true;
+        }
+        const matched = resolved.results.find((cand) => matchesTargetHost(cand.url));
+        const topCompetitor = resolved.results.find((cand) => !matchesTargetHost(cand.url));
+        results.push({
+          query,
+          targetUrl,
+          found: Boolean(matched),
+          position: matched?.position ?? null,
+          ...(matched ? { matchedUrl: matched.url } : {}),
+          matchedEngine: matched?.engine || resolved.matchedEngine || engine,
+          ...(topCompetitor ? { topCompetitorUrl: topCompetitor.url } : {}),
+          checkedAt,
+        });
+      } catch {
+        results.push({
+          query,
+          targetUrl,
+          found: false,
+          position: null,
+          matchedEngine: engine,
+          checkedAt,
+        });
+      }
+    }
+
+    if (recordedAny) {
+      broadcastRealtime(true);
+    }
+    res.json({ results });
   });
 
   app.post('/api/search/reset', (_req, res) => {
@@ -2519,6 +3053,7 @@ async function startServer() {
   app.delete('/api/sessions', (_req, res) => {
     const removed = sessions.size;
     sessions.clear();
+    sessionProxyState.clear();
     linkHits.clear();
     recentHits.length = 0;
     aiClaimedUrls.clear();
@@ -2534,6 +3069,7 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+    sessionProxyState.delete(req.params.id);
     aiClaimedUrls.delete(req.params.id);
     sessionRecentUrls.delete(req.params.id);
     sessionPageSteps.delete(req.params.id);
@@ -2606,11 +3142,24 @@ async function startServer() {
     res.json({ ok: true, device: session });
   });
 
+  app.post('/api/sessions/:id/storage-sync', (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    mergeSessionProxyState(session.id, req.body, session.current_url);
+    res.json({ ok: true });
+  });
+
   app.post('/api/sessions/:id/navigate', (req, res) => {
     const session = sessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
       return;
+    }
+    if (req.body?.storageState) {
+      mergeSessionProxyState(session.id, req.body.storageState, session.current_url);
     }
     const now = Date.now();
     const attrInput =
@@ -2655,6 +3204,9 @@ async function startServer() {
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
       return;
+    }
+    if (req.body?.storageState) {
+      mergeSessionProxyState(session.id, req.body.storageState, session.current_url);
     }
     const type = req.body?.type;
     session.interactions += 1;
@@ -2752,7 +3304,13 @@ async function startServer() {
       trimmedItems += 1;
     }
 
-    // Cap per-session recent URL history
+    // Cap per-session recent URL history and prune orphaned proxy storage states
+    for (const sid of sessionProxyState.keys()) {
+      if (!sessions.has(sid)) {
+        sessionProxyState.delete(sid);
+        trimmedItems += 1;
+      }
+    }
     for (const [sid, list] of sessionRecentUrls.entries()) {
       if (!sessions.has(sid)) {
         sessionRecentUrls.delete(sid);
@@ -3080,9 +3638,19 @@ async function startServer() {
       }
       const referrer =
         session?.sessionAttribution?.referrer || session?.firstAttribution?.referrer || '';
-      const modified = injectBridgeIntoHtml(fetched.html, fetched.finalUrl, sessionId, referrer);
+      const initialProxyState = sessionId
+        ? getSessionProxySiteState(sessionId, fetched.finalUrl, now)
+        : undefined;
+      const modified = injectBridgeIntoHtml(
+        fetched.html,
+        fetched.finalUrl,
+        sessionId,
+        referrer,
+        initialProxyState
+      );
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      res.setHeader('Cache-Control', 'no-store');
       res.send(modified);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to fetch page';

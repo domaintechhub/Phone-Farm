@@ -12,10 +12,13 @@ import type {
   LeadEventType,
   LoadMode,
   MemoryMitigationType,
+  ProxyStorageSyncPayload,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
   SearchEngineOption,
+  SearchRankCheckItem,
+  SearchSeoAuditItem,
   SessionPreset,
   ToastMessage,
   TrafficAttributionInput,
@@ -42,11 +45,37 @@ import { PhoneCard } from './components/PhoneCard.tsx';
 import { AddDeviceSheet } from './components/AddDeviceSheet.tsx';
 import { PresetsSheet } from './components/PresetsSheet.tsx';
 import { AnalyticsPanel } from './components/AnalyticsPanel.tsx';
+import { SearchConsolePanel } from './components/SearchConsolePanel.tsx';
 import { ScraperPanel } from './components/ScraperPanel.tsx';
 import { ScreenshotModal } from './components/ScreenshotModal.tsx';
 import { BridgePanel } from './components/BridgePanel.tsx';
 
 const MAX_LIVE_FRAMES = 12;
+
+function purgeStaleParentFrameStorage(activeSessionIds: Set<string>): void {
+  try {
+    const pruneStorage = (store: Storage | undefined) => {
+      if (!store) return;
+      const toRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (!key || !key.startsWith('__pf_')) continue;
+        const m = /^__pf_(?:jar_)?([^_]+)_/.exec(key);
+        const sid = m?.[1];
+        if (!sid || !activeSessionIds.has(sid)) {
+          toRemove.push(key);
+        }
+      }
+      for (const k of toRemove) {
+        store.removeItem(k);
+      }
+    };
+    pruneStorage(window.localStorage);
+    pruneStorage(window.sessionStorage);
+  } catch {
+    // ignore storage access errors
+  }
+}
 
 function buildOrganicSearchAttribution(
   engineOpt: SearchEngineOption,
@@ -131,6 +160,7 @@ export default function App() {
   const memoryActionsRef = useRef(memoryActions);
   memoryActionsRef.current = memoryActions;
   const memoryMonitorRef = useRef(createClientMemoryMonitor());
+  const latestFrameStorageRef = useRef<Map<string, ProxyStorageSyncPayload>>(new Map());
   const cardElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
 
@@ -174,9 +204,11 @@ export default function App() {
         api.getSessions(),
         api.getRealtimeSnapshot(),
       ]);
+      const loadedDevices = sessionsRes.devices || [];
       setModels(modelsRes.models || []);
-      setDevices(sessionsRes.devices || []);
+      setDevices(loadedDevices);
       setRealtime(snapshotRes);
+      purgeStaleParentFrameStorage(new Set(loadedDevices.map((d) => d.id)));
       setWorkspaceError(null);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Failed to load devices');
@@ -410,16 +442,35 @@ export default function App() {
           reason?: string;
           contact?: LeadContactInfo;
           timestamp?: number;
+          storageState?: ProxyStorageSyncPayload;
+          site?: string;
+          host?: string;
+          cookies?: ProxyStorageSyncPayload['cookies'];
+          ls?: Record<string, string>;
+          ss?: Record<string, string>;
         };
       } | null;
       if (!data || data.source !== 'phonefarm-frame' || !data.sessionId) return;
       const targetId = data.sessionId;
       const resourceFields = extractHeartbeatResourceFields(data.payload);
 
-      if (data.type === 'navigate' && data.payload?.url) {
+      if (data.type === 'storage_sync' && data.payload) {
+        latestFrameStorageRef.current.set(targetId, {
+          site: data.payload.site,
+          host: data.payload.host,
+          cookies: data.payload.cookies,
+          ls: data.payload.ls,
+          ss: data.payload.ss,
+        });
+      } else if (data.type === 'navigate' && data.payload?.url) {
         const targetUrl = data.payload.url;
+        const storageSnapshot =
+          data.payload.storageState || latestFrameStorageRef.current.get(targetId);
+        if (data.payload.storageState) {
+          latestFrameStorageRef.current.set(targetId, data.payload.storageState);
+        }
         void api
-          .navigate(targetId, targetUrl)
+          .navigate(targetId, targetUrl, undefined, storageSnapshot)
           .then((res) => {
             setDevices((prev) => prev.map((d) => (d.id === targetId ? res.device : d)));
           })
@@ -727,6 +778,7 @@ export default function App() {
       });
       setFocusedDeviceId((cur) => (cur === id ? null : cur));
       setManualWakeIds((prev) => prev.filter((w) => w !== id));
+      latestFrameStorageRef.current.delete(id);
       memoryMonitorRef.current.markDeviceRemoved(id);
       setMemoryActions((prev) => {
         if (!prev[id]) return prev;
@@ -734,6 +786,9 @@ export default function App() {
         delete next[id];
         return next;
       });
+      purgeStaleParentFrameStorage(
+        new Set(devicesRef.current.filter((d) => d.id !== id).map((d) => d.id))
+      );
       try {
         await api.removeSession(id);
       } catch {
@@ -753,7 +808,9 @@ export default function App() {
     setFocusedDeviceId(null);
     setManualWakeIds([]);
     setMemoryActions({});
+    latestFrameStorageRef.current.clear();
     memoryMonitorRef.current.resetAll();
+    purgeStaleParentFrameStorage(new Set());
     try {
       await api.clearSessions();
       pushToast('info', 'Cleared all devices');
@@ -786,7 +843,8 @@ export default function App() {
             })
             .catch(() => {});
         }
-        const res = await api.navigate(id, targetUrl, attribution);
+        const storageSnapshot = latestFrameStorageRef.current.get(id);
+        const res = await api.navigate(id, targetUrl, attribution, storageSnapshot);
         setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
         if (matchedEngine) {
           pushToast('success', `Located ${targetUrl} via ${matchedEngine}`);
@@ -964,21 +1022,165 @@ export default function App() {
     [lastSearchResult, openAndOptionallyBrowse, pushToast, searchEngine]
   );
 
+  const handleInspectSeoUrl = useCallback(
+    async (rawUrl: string, fresh = true): Promise<SearchSeoAuditItem | null> => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return null;
+      const target = looksLikeUrlOrDomain(trimmed)
+        ? normalizeDirectUrl(trimmed)
+        : (await api.resolveWebsite(trimmed, searchEngine)).resolvedUrl;
+      const res = await api.auditPageSeo(target, fresh);
+      pushToast('success', `Inspected ${res.audit.url} (SEO score ${res.audit.score}/100)`);
+      return res.audit;
+    },
+    [pushToast, searchEngine]
+  );
+
   const handleAuditSeoUrl = useCallback(
     async (rawUrl: string) => {
-      const trimmed = rawUrl.trim();
-      if (!trimmed) return;
       try {
-        const target = looksLikeUrlOrDomain(trimmed)
-          ? normalizeDirectUrl(trimmed)
-          : (await api.resolveWebsite(trimmed, searchEngine)).resolvedUrl;
-        const res = await api.auditPageSeo(target);
-        pushToast('success', `SEO audit complete for ${res.audit.url} (score ${res.audit.score}/100)`);
+        await handleInspectSeoUrl(rawUrl, true);
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Unable to audit URL');
       }
     },
-    [pushToast, searchEngine]
+    [handleInspectSeoUrl, pushToast]
+  );
+
+  const handleCheckSearchRank = useCallback(
+    async (payload: {
+      url: string;
+      queries: string[];
+      engine: SearchEngineOption;
+    }): Promise<SearchRankCheckItem[]> => {
+      try {
+        const res = await api.checkSearchRank(payload);
+        const foundCount = res.results.filter((r) => r.found).length;
+        pushToast(
+          'success',
+          `Checked ${res.results.length} ${res.results.length === 1 ? 'query' : 'queries'} — matched on ${foundCount}`
+        );
+        return res.results;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to check SERP position');
+        return [];
+      }
+    },
+    [pushToast]
+  );
+
+  const handleBoostSearchTraffic = useCallback(
+    async (payload: {
+      queries: string[];
+      targetUrl: string;
+      engine: SearchEngineOption;
+      deviceCount: number;
+      autoBrowse: boolean;
+    }) => {
+      const targetUrl = normalizeDirectUrl(payload.targetUrl);
+      const count = Math.max(1, Math.min(200, Math.round(payload.deviceCount || 1)));
+      const queries = payload.queries.map((q) => q.trim()).filter(Boolean).slice(0, 8);
+      if (!targetUrl || queries.length === 0) return;
+
+      let targetHost = '';
+      try {
+        targetHost = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '');
+      } catch {
+        targetHost = '';
+      }
+
+      let matchedEngineHint: string | undefined;
+      try {
+        const resolvedList = await Promise.allSettled(
+          queries.map((q) => api.resolveWebsite(q, payload.engine))
+        );
+        const perQueryDevices = Math.max(1, Math.ceil(count / queries.length));
+        await Promise.allSettled(
+          queries.map(async (q, idx) => {
+            const settled = resolvedList[idx];
+            let pos = 1;
+            if (settled?.status === 'fulfilled') {
+              if (!matchedEngineHint) matchedEngineHint = settled.value.matchedEngine;
+              const match = settled.value.results.find((cand) => {
+                try {
+                  const h = new URL(cand.url).hostname.toLowerCase().replace(/^www\./, '');
+                  return (
+                    targetHost &&
+                    (h === targetHost || h.endsWith(`.${targetHost}`) || targetHost.endsWith(`.${h}`))
+                  );
+                } catch {
+                  return false;
+                }
+              });
+              if (match?.position) {
+                pos = match.position;
+              } else if (settled.value.results[0]?.position) {
+                pos = settled.value.results[0].position;
+              }
+            }
+            await api.recordSearchClick({
+              query: q,
+              url: targetUrl,
+              position: pos,
+              deviceCount: perQueryDevices,
+            });
+          })
+        );
+
+        const attribution = buildOrganicSearchAttribution(payload.engine, matchedEngineHint);
+        setGlobalUrl(targetUrl);
+
+        let finalDevices: DeviceSession[] = [];
+        if (devicesRef.current.length === 0) {
+          if (count === 1) {
+            const created = await api.addEmulated({
+              platform: 'ios',
+              model:
+                models.find((m) => m.platform === 'ios' && m.model === 'iPhone 15')?.model ||
+                'iPhone 15',
+              url: targetUrl,
+              attribution,
+            });
+            finalDevices = [created.device];
+          } else {
+            const created = await api.addEmulatedBatch({
+              count,
+              platform: 'ios',
+              mixModels: true,
+              url: targetUrl,
+              attribution,
+            });
+            finalDevices = created.devices;
+          }
+        } else {
+          const navRes = await api.navigateAll(targetUrl, attribution);
+          finalDevices = navRes.devices;
+          if (count > finalDevices.length) {
+            const extraNeeded = count - finalDevices.length;
+            const added = await api.addEmulatedBatch({
+              count: extraNeeded,
+              platform: 'android',
+              mixModels: true,
+              url: targetUrl,
+              attribution,
+            });
+            finalDevices = [...finalDevices, ...added.devices];
+          }
+        }
+
+        setDevices(finalDevices);
+        if (payload.autoBrowse) {
+          startAutoBrowseForDevices(finalDevices);
+        }
+        pushToast(
+          'success',
+          `Sent ${queries.length} organic search ${queries.length === 1 ? 'query' : 'queries'} to ${finalDevices.length} ${finalDevices.length === 1 ? 'device' : 'devices'}`
+        );
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to dispatch search boost');
+      }
+    },
+    [models, pushToast, startAutoBrowseForDevices]
   );
 
   const handleResetSearchMetrics = useCallback(async () => {
@@ -996,7 +1198,12 @@ export default function App() {
       payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
     ) => {
       try {
-        const res = await api.sendInput(id, payload);
+        const storageSnapshot =
+          payload.type === 'back' ? latestFrameStorageRef.current.get(id) : undefined;
+        const res = await api.sendInput(
+          id,
+          storageSnapshot ? { ...payload, storageState: storageSnapshot } : payload
+        );
         if (payload.type === 'back') {
           setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
         }
@@ -1426,6 +1633,30 @@ export default function App() {
             onAutoQualifyLeads={handleAutoQualifyLeads}
             onAuditSeoUrl={handleAuditSeoUrl}
             onResetSearchMetrics={handleResetSearchMetrics}
+          />
+        </main>
+      )}
+
+      {activeSection === 'search_console' && (
+        <main className="flex-1">
+          <SearchConsolePanel
+            realtime={realtime}
+            sseConnected={sseConnected}
+            devices={devices}
+            defaultUrl={globalUrl}
+            onInspectUrl={handleInspectSeoUrl}
+            onCheckRank={handleCheckSearchRank}
+            onBoostSearchTraffic={handleBoostSearchTraffic}
+            onOpenOnDevices={async (url, autoBrowse) => {
+              await openAndOptionallyBrowse(
+                url,
+                autoBrowse,
+                undefined,
+                buildOrganicSearchAttribution(searchEngine)
+              );
+            }}
+            onResetSearchMetrics={handleResetSearchMetrics}
+            onGoToDevices={() => setActiveSection('devices')}
           />
         </main>
       )}

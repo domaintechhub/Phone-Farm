@@ -18,6 +18,7 @@ import type {
   SearchPagePerformanceRow,
   SearchPerformanceSnapshot,
   SearchQueryPerformanceRow,
+  SearchRankCheckItem,
   SearchSeoAuditItem,
   TrafficAttributionInput,
   WebsiteResolveResponse,
@@ -725,7 +726,12 @@ export const localBackend = {
     return { ok: true, devices: updated };
   },
 
-  navigate: async (id: string, rawUrl: string, attribution?: TrafficAttributionInput) => {
+  navigate: async (
+    id: string,
+    rawUrl: string,
+    attribution?: TrafficAttributionInput,
+    _storageState?: unknown
+  ) => {
     const device = getSession(id);
     const url = appendAttributionToUrl(normalizeUrl(rawUrl), attribution);
     if (attribution) {
@@ -746,7 +752,7 @@ export const localBackend = {
 
   sendInput: async (
     id: string,
-    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
+    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean; storageState?: unknown }
   ) => {
     const device = getSession(id);
     device.interactions += 1;
@@ -1069,8 +1075,54 @@ export const localBackend = {
     return { ok: true };
   },
 
-  auditPageSeo: async (_url: string): Promise<{ ok: boolean; audit: SearchSeoAuditItem }> => {
+  auditPageSeo: async (_url: string, _fresh?: boolean): Promise<{ ok: boolean; audit: SearchSeoAuditItem }> => {
     throw new Error(BACKEND_ONLY);
+  },
+
+  checkSearchRank: async (payload: {
+    url: string;
+    queries: string[];
+    engine?: SearchEngineOption;
+  }): Promise<{ results: SearchRankCheckItem[] }> => {
+    const targetUrl = normalizeDirectUrl(payload.url);
+    const targetHost = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '');
+    const results: SearchRankCheckItem[] = [];
+    for (const q of payload.queries.slice(0, 8)) {
+      const trimmed = q.trim();
+      if (!trimmed) continue;
+      try {
+        const resolved = await localBackend.resolveWebsite(trimmed, payload.engine || 'all');
+        const matched = resolved.results.find((cand) => {
+          try {
+            const h = new URL(cand.url).hostname.toLowerCase().replace(/^www\./, '');
+            return h === targetHost || h.endsWith(`.${targetHost}`) || targetHost.endsWith(`.${h}`);
+          } catch {
+            return false;
+          }
+        });
+        const topCompetitor = resolved.results.find((cand) => cand.url !== matched?.url);
+        results.push({
+          query: trimmed,
+          targetUrl,
+          found: Boolean(matched),
+          position: matched?.position ?? null,
+          ...(matched ? { matchedUrl: matched.url } : {}),
+          matchedEngine: matched?.engine || resolved.matchedEngine,
+          ...(topCompetitor ? { topCompetitorUrl: topCompetitor.url } : {}),
+          checkedAt: Date.now(),
+        });
+      } catch {
+        results.push({
+          query: trimmed,
+          targetUrl,
+          found: false,
+          position: null,
+          matchedEngine: payload.engine || 'all',
+          checkedAt: Date.now(),
+        });
+      }
+    }
+    return { results };
   },
 
   resetSearchPerformance: async () => {

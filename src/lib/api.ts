@@ -12,10 +12,12 @@ import type {
   LeadEventRecord,
   LoadMode,
   MemoryMitigationType,
+  ProxyStorageSyncPayload,
   RealtimeSnapshot,
   ScrapeDeviceResult,
   ScrapeSpec,
   SearchEngineOption,
+  SearchRankCheckItem,
   SearchSeoAuditItem,
   TrafficAttributionInput,
   WebsiteResolveResponse,
@@ -139,14 +141,38 @@ const remoteApi = {
       method: 'POST',
       json: attribution ? { url, attribution } : { url },
     }),
-  navigate: (id: string, url: string, attribution?: TrafficAttributionInput) =>
+  navigate: (
+    id: string,
+    url: string,
+    attribution?: TrafficAttributionInput,
+    storageState?: ProxyStorageSyncPayload
+  ) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/navigate`,
-      { method: 'POST', json: attribution ? { url, attribution } : { url } }
+      {
+        method: 'POST',
+        json: {
+          url,
+          ...(attribution ? { attribution } : {}),
+          ...(storageState ? { storageState } : {}),
+        },
+      }
     ),
+  syncSessionStorage: (id: string, payload: ProxyStorageSyncPayload) =>
+    request<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/storage-sync`, {
+      method: 'POST',
+      json: payload,
+      keepalive: true,
+    }),
   sendInput: (
     id: string,
-    payload: { type: 'scroll' | 'back'; dx?: number; dy?: number; standby?: boolean }
+    payload: {
+      type: 'scroll' | 'back';
+      dx?: number;
+      dy?: number;
+      standby?: boolean;
+      storageState?: ProxyStorageSyncPayload;
+    }
   ) =>
     request<{ ok: boolean; device: DeviceSession }>(
       `/sessions/${encodeURIComponent(id)}/input`,
@@ -305,10 +331,19 @@ const remoteApi = {
       method: 'POST',
       json: payload,
     }),
-  auditPageSeo: (url: string) =>
+  auditPageSeo: (url: string, fresh = true) =>
     request<{ ok: boolean; audit: SearchSeoAuditItem }>('/search/audit', {
       method: 'POST',
-      json: { url },
+      json: { url, fresh },
+    }),
+  checkSearchRank: (payload: {
+    url: string;
+    queries: string[];
+    engine?: SearchEngineOption;
+  }) =>
+    request<{ results: SearchRankCheckItem[] }>('/search/check-rank', {
+      method: 'POST',
+      json: payload,
     }),
   resetSearchPerformance: () =>
     request<{ ok: boolean }>('/search/reset', {
@@ -343,6 +378,7 @@ const staticApi: typeof remoteApi = {
   setLoadMode: localBackend.setLoadMode,
   navigateAll: localBackend.navigateAll,
   navigate: localBackend.navigate,
+  syncSessionStorage: async (_id: string, _payload: ProxyStorageSyncPayload) => ({ ok: true }),
   sendInput: localBackend.sendInput,
   heartbeat: localBackend.heartbeat,
   heartbeatBatch: localBackend.heartbeatBatch,
@@ -355,6 +391,7 @@ const staticApi: typeof remoteApi = {
   resolveWebsite: localBackend.resolveWebsite,
   recordSearchClick: localBackend.recordSearchClick,
   auditPageSeo: localBackend.auditPageSeo,
+  checkSearchRank: localBackend.checkSearchRank,
   resetSearchPerformance: localBackend.resetSearchPerformance,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStart: unavailable('Auto Browse'),

@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type ActiveSection = 'devices' | 'analytics' | 'scraper' | 'setup';
+export type ActiveSection = 'devices' | 'analytics' | 'search_console' | 'scraper' | 'setup';
 
 interface HeaderProps {
   activeSection: ActiveSection;
@@ -16,6 +16,7 @@ export const Header: React.FC<HeaderProps> = ({
   const navItems: Array<{ id: ActiveSection; label: string }> = [
     { id: 'devices', label: 'Devices' },
     { id: 'analytics', label: 'Analytics' },
+    { id: 'search_console', label: 'Search Console' },
     { id: 'scraper', label: 'Scraper' },
     { id: 'setup', label: 'Bridge' },
   ];

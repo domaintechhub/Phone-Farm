@@ -755,8 +755,12 @@ export function auditPageSeo(html: string, url: string): SearchSeoAuditItem {
   let hasCanonical = false;
   let hasViewport = false;
   let h1Count = 0;
+  let h1Text = '';
+  let wordCount = 0;
+  let hasNoindex = false;
   let hasSchemaOrg = false;
   let hasOpenGraph = false;
+  const suggestedQueries: string[] = [];
 
   try {
     const $ = cheerio.load(html);
@@ -771,17 +775,60 @@ export function auditPageSeo(html: string, url: string): SearchSeoAuditItem {
     hasCanonical = $('link[rel="canonical"]').length > 0;
     hasViewport = $('meta[name="viewport"]').length > 0;
     h1Count = $('h1').length;
+    h1Text = $('h1').first().text().replace(/\s+/g, ' ').trim().slice(0, 140);
+    const robotsMeta = ($('meta[name="robots"]').attr('content') || '').toLowerCase();
+    hasNoindex = /\bnoindex\b/.test(robotsMeta);
     hasSchemaOrg =
       $('script[type="application/ld+json"]').length > 0 ||
       $('[itemscope]').length > 0;
     hasOpenGraph =
       $('meta[property="og:title"]').length > 0 &&
       $('meta[property="og:description"]').length > 0;
+
+    const seenSuggest = new Set<string>();
+    const addSuggestion = (raw: string) => {
+      const cleaned = raw
+        .replace(/[|•·–—:/]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const words = cleaned.split(' ').filter((w) => w.length >= 2);
+      if (words.length < 2 || words.length > 7) return;
+      const phrase = words.join(' ');
+      if (!seenSuggest.has(phrase) && suggestedQueries.length < 8) {
+        seenSuggest.add(phrase);
+        suggestedQueries.push(phrase);
+      }
+    };
+
+    const metaKw = $('meta[name="keywords"]').attr('content') || '';
+    for (const part of metaKw.split(',')) {
+      addSuggestion(part);
+    }
+    if (h1Text) addSuggestion(h1Text);
+    for (const part of title.split(/\s*[|\-–—:]\s*/)) {
+      addSuggestion(part);
+    }
+    $('h2')
+      .slice(0, 6)
+      .each((_, el) => {
+        addSuggestion($(el).text());
+      });
+
+    const bodyClone = $.root().clone();
+    bodyClone.find('script, style, noscript').remove();
+    const bodyText = bodyClone.find('body').text().replace(/\s+/g, ' ').trim();
+    wordCount = bodyText ? bodyText.split(/\s+/).length : 0;
   } catch {
     // ignore parse errors
   }
 
   let score = 100;
+
+  if (hasNoindex) {
+    score -= 35;
+    recommendations.push('Remove noindex from <meta name="robots"> — Google cannot rank or show clicks for noindexed pages.');
+  }
 
   if (!title) {
     score -= 25;
@@ -811,6 +858,11 @@ export function auditPageSeo(html: string, url: string): SearchSeoAuditItem {
   } else if (h1Count > 1) {
     score -= 6;
     recommendations.push(`Found ${h1Count} <h1> headings — consolidate to one primary <h1>.`);
+  }
+
+  if (wordCount > 0 && wordCount < 250) {
+    score -= 8;
+    recommendations.push(`Thin page copy (${wordCount} words). Add clear service/FAQ sections (400+ words) to improve average position.`);
   }
 
   if (!hasCanonical) {
@@ -843,8 +895,12 @@ export function auditPageSeo(html: string, url: string): SearchSeoAuditItem {
     hasViewport,
     hasH1: h1Count > 0,
     h1Count,
+    ...(h1Text ? { h1Text } : {}),
+    wordCount,
+    hasNoindex,
     hasSchemaOrg,
     hasOpenGraph,
+    ...(suggestedQueries.length > 0 ? { suggestedQueries } : {}),
     score: Math.max(0, Math.min(100, score)),
     recommendations,
     auditedAt: Date.now(),

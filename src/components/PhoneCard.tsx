@@ -588,11 +588,15 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
   const handleGo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    const prevUrl = device.current_url;
     setIsLoading(true);
     try {
-      await onNavigate(device.id, urlInput.trim());
-      setRefreshNonce((n) => n + 1);
+      await onNavigate(device.id, trimmed);
+      if (urlsEqual(prevUrl, trimmed) || urlsEqual(prevUrl, `https://${trimmed}`)) {
+        setRefreshNonce((n) => n + 1);
+      }
     } finally {
       setIsLoading(false);
     }
