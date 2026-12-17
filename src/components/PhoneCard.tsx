@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Compass,
   ExternalLink,
+  Home,
   Maximize2,
   Minimize2,
   RotateCw,
@@ -24,6 +25,12 @@ import { api, isStaticMode } from '../lib/api.ts';
 import { enqueueAiBrowseStep } from '../lib/aiQueue.ts';
 import { formatDuration } from '../lib/format.ts';
 import { looksLikeUrlOrDomain } from '../lib/urlInput.ts';
+import {
+  DeviceOSViewport,
+  getDeviceBrandStyle,
+  isDynamicIslandModel,
+  type DeviceOsScreen,
+} from './DeviceOSViewport.tsx';
 import { ResourceSparkline } from './ResourceSparkline.tsx';
 import type { LayoutMode, ScaleMode } from './WorkspaceToolbar.tsx';
 
@@ -47,6 +54,8 @@ interface PhoneCardProps {
   frameActive?: boolean;
   highDensity?: boolean;
   memoryAction?: { type: MemoryMitigationType; nonce: number } | null;
+  initialOsScreen?: DeviceOsScreen;
+  workspaceOsView?: { mode: DeviceOsScreen; nonce: number } | null;
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
   aiInstruction: string;
@@ -87,6 +96,8 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   frameActive = true,
   highDensity = false,
   memoryAction,
+  initialOsScreen,
+  workspaceOsView,
   onWakeFrame,
   aiActive,
   aiInstruction,
@@ -105,6 +116,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const [aiStatusText, setAiStatusText] = useState<string | null>(null);
   const [srcReady, setSrcReady] = useState(!highDensity || isFocused);
+  const [osScreen, setOsScreen] = useState<DeviceOsScreen>(() => {
+    if (initialOsScreen) return initialOsScreen;
+    return device.current_url === 'https://example.com' ? 'home' : 'browser';
+  });
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
   const latestContextRef = useRef<PageContextSnapshot | null>(null);
@@ -114,6 +129,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const aiNavTargetRef = useRef<string | null>(null);
   const wasAiActiveRef = useRef<boolean>(false);
   const lastHandledMemoryNonceRef = useRef<number>(0);
+  const lastHandledOsNonceRef = useRef<number>(workspaceOsView?.nonce ?? 0);
   const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
@@ -161,7 +177,6 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         : Math.min(cssWidth, 286);
 
   useEffect(() => {
-    if (!frameActive && device.kind === 'emulated') return;
     const el = screenWrapRef.current;
     if (!el) return;
     const updateWidth = () => {
@@ -172,7 +187,20 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [desiredMaxWidth, frameActive, device.kind]);
+  }, [desiredMaxWidth, frameActive, device.kind, layoutMode, isFocused]);
+
+  useEffect(() => {
+    if (workspaceOsView && workspaceOsView.nonce > lastHandledOsNonceRef.current) {
+      lastHandledOsNonceRef.current = workspaceOsView.nonce;
+      setOsScreen(workspaceOsView.mode);
+    }
+  }, [workspaceOsView]);
+
+  useEffect(() => {
+    if (aiActive) {
+      setOsScreen('browser');
+    }
+  }, [aiActive]);
 
   // Execute automatic memory-monitor actions (clear non-essential cache or soft refresh)
   useEffect(() => {
@@ -226,20 +254,22 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     if (device.kind === 'emulated' && !frameActive) {
       if (!aiActive) {
         if (device.browserStatus === 'loading' || device.browserStatus === 'browsing') {
-          onHeartbeat(device.id, { visible: false, pageLoaded: true });
+          onHeartbeat(device.id, { visible: false, inFocus: false, pageLoaded: true });
         }
         return;
       }
       const pingStandby = () => {
+        const isVisible = document.visibilityState === 'visible';
         onHeartbeat(device.id, {
-          visible: document.visibilityState === 'visible',
+          visible: isVisible,
+          inFocus: isVisible,
           pageLoaded: true,
         });
       };
       const initTimer = window.setTimeout(pingStandby, Math.floor(Math.random() * 1000));
       const timer = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
-          onHeartbeat(device.id, { visible: true });
+          onHeartbeat(device.id, { visible: true, inFocus: true });
         }
       }, 3500);
       return () => {
@@ -252,8 +282,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     if (isLoading && device.kind === 'emulated') return;
 
     const ping = (pageLoaded = false) => {
+      const isVisible = document.visibilityState === 'visible';
       onHeartbeat(device.id, {
-        visible: document.visibilityState === 'visible',
+        visible: isVisible,
+        inFocus: isVisible,
         pageLoaded,
       });
     };
@@ -342,6 +374,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     let cancelled = false;
 
     const fetchNextPlan = () => {
+      if (cancelled) return Promise.resolve(null);
       if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
         iframeRef.current.contentWindow.postMessage(
           { target: 'phonefarm-frame', type: 'request_context' },
@@ -390,15 +423,20 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         try {
           const plan = await nextPlanPromise;
 
-          if (cancelled) return;
-          const actions = Array.isArray(plan?.actions) ? plan.actions : [];
+          if (cancelled || !plan) return;
+          const actions = Array.isArray(plan.actions) ? plan.actions : [];
           if (actions.length === 0) {
             throw new Error('Auto browse returned an empty plan.');
           }
           setAiStatusText(plan.thought || 'Browsing page');
 
           const hasNavigation = actions.some(
-            (a) => a.type === 'click_link' || a.type === 'back'
+            (a) =>
+              a.type === 'click_link' ||
+              a.type === 'back' ||
+              (a.type === 'click_cta' &&
+                Boolean(a.targetUrl) &&
+                !urlsEqual(a.targetUrl, device.current_url))
           );
           let prefetched: ReturnType<typeof fetchNextPlan> | null = null;
           let navigated = false;
@@ -419,7 +457,9 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
             const isLastAction = i === actions.length - 1;
             if (isLastAction && !hasNavigation && !prefetched && frameActive) {
-              prefetched = fetchNextPlan();
+              const nextReq = fetchNextPlan();
+              nextReq.catch(() => {});
+              prefetched = nextReq;
             }
 
             if (action.type === 'scroll') {
@@ -567,11 +607,12 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
           nextPlanPromise = prefetched ?? fetchNextPlan();
         } catch (err) {
-          if (!cancelled) {
-            callbacksRef.current.onAiError(
-              err instanceof Error ? err.message : 'Auto browsing failed.'
-            );
+          if (cancelled || (err instanceof Error && err.message === 'Cancelled')) {
+            return;
           }
+          callbacksRef.current.onAiError(
+            err instanceof Error ? err.message : 'Auto browsing failed.'
+          );
           return;
         }
       }
@@ -586,11 +627,11 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
   const scaleFactor = containerWidth / cssWidth;
 
-  const handleGo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = urlInput.trim();
+  const launchUrlInDevice = async (rawTarget: string) => {
+    const trimmed = rawTarget.trim();
     if (!trimmed) return;
     const prevUrl = device.current_url;
+    setOsScreen('browser');
     setIsLoading(true);
     try {
       await onNavigate(device.id, trimmed);
@@ -602,7 +643,13 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     }
   };
 
+  const handleGo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await launchUrlInDevice(urlInput);
+  };
+
   const handleReload = () => {
+    setOsScreen('browser');
     setIsLoading(true);
     setRefreshNonce((n) => n + 1);
   };
@@ -706,6 +753,19 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setOsScreen((prev) => (prev === 'home' ? 'browser' : 'home'))}
+              aria-label={osScreen === 'home' ? 'Open browser' : 'Show OS Home Screen'}
+              title={osScreen === 'home' ? 'Switch to Browser view' : 'Show real OS Home Screen & apps'}
+              className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                osScreen === 'home'
+                  ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400'
+                  : 'border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={toggleLoadMode}
@@ -867,140 +927,191 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         </div>
       </div>
 
-      {/* Hardware Device Bezel */}
-      <div
-        className={`flex justify-center ${
-          isListLayout ? 'sm:order-1 shrink-0' : 'order-4'
-        }`}
-      >
-        <div
-          className={`relative bg-neutral-950 overflow-hidden shadow-sm mx-auto ring-1 ring-neutral-800 ${
-            isListLayout
-              ? device.platform === 'ios'
-                ? 'rounded-[16px] p-[5px]'
-                : 'rounded-[12px] p-[4px]'
-              : device.platform === 'ios'
-                ? 'rounded-[28px] p-[9px]'
-                : 'rounded-[20px] p-[8px]'
-          }`}
-          style={{
-            width: isListLayout ? `${desiredMaxWidth + (device.platform === 'ios' ? 10 : 8)}px` : '100%',
-            maxWidth: `${desiredMaxWidth + (isListLayout ? (device.platform === 'ios' ? 10 : 8) : device.platform === 'ios' ? 18 : 16)}px`,
-          }}
-        >
-          {device.platform === 'ios' ? (
-            <div
-              aria-hidden="true"
-              className={`absolute left-1/2 -translate-x-1/2 bg-neutral-950 rounded-full z-20 pointer-events-none ${
-                isListLayout ? 'top-[8px] w-7 h-[6px]' : 'top-[15px] w-16 h-[14px]'
-              }`}
-            />
-          ) : (
-            <div
-              aria-hidden="true"
-              className={`absolute left-1/2 -translate-x-1/2 bg-neutral-950 rounded-full z-20 pointer-events-none ${
-                isListLayout ? 'top-[7px] w-1.5 h-1.5' : 'top-[14px] w-2.5 h-2.5'
-              }`}
-            />
-          )}
+      {/* Authentic Hardware Device Chassis (iPhone / Pixel / Samsung Galaxy) */}
+      {(() => {
+        const brand = getDeviceBrandStyle(device);
+        const dynamicIsland = brand === 'ios' && isDynamicIslandModel(device.model);
+        const bezelPad = isListLayout ? (brand === 'ios' ? 5 : 4) : brand === 'ios' ? 9 : 7;
+        const outerRadius = isListLayout
+          ? brand === 'ios'
+            ? 'rounded-[16px]'
+            : 'rounded-[12px]'
+          : brand === 'ios'
+            ? 'rounded-[34px]'
+            : brand === 'pixel'
+              ? 'rounded-[24px]'
+              : 'rounded-[20px]';
+        const screenRadius = isListLayout
+          ? brand === 'ios'
+            ? '11px'
+            : '8px'
+          : brand === 'ios'
+            ? '25px'
+            : brand === 'pixel'
+              ? '17px'
+              : '14px';
 
+        return (
           <div
-            ref={screenWrapRef}
-            className="relative w-full bg-white overflow-hidden"
-            style={{
-              borderRadius: isListLayout
-                ? device.platform === 'ios'
-                  ? '11px'
-                  : '8px'
-                : device.platform === 'ios'
-                  ? '20px'
-                  : '13px',
-              aspectRatio: `${cssWidth} / ${cssHeight}`,
-            }}
+            className={`flex justify-center ${
+              isListLayout ? 'sm:order-1 shrink-0' : 'order-4'
+            }`}
           >
-            {device.kind === 'real' && device.lastFramePng ? (
-              <img
-                src={`data:image/png;base64,${device.lastFramePng}`}
-                alt={`${device.name} screen`}
-                className="w-full h-full object-contain bg-white"
-                referrerPolicy="no-referrer"
-              />
-            ) : !frameActive ? (
-              <div className="w-full h-full bg-neutral-50 dark:bg-[#0b0e14] flex flex-col items-center justify-center p-3 text-center gap-2">
-                {!isListLayout && (
-                  <>
-                    <div className="text-[11px] font-mono uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-                      Standby viewport
-                    </div>
-                    <div className="text-xs font-mono text-neutral-600 dark:text-neutral-300 truncate max-w-full px-2">
-                      {(() => {
-                        try {
-                          return new URL(device.current_url).hostname;
-                        } catch {
-                          return device.current_url;
-                        }
-                      })()}
-                    </div>
-                    {onWakeFrame && (
-                      <button
-                        type="button"
-                        onClick={() => onWakeFrame(device.id)}
-                        className="mt-1 px-3 py-1.5 text-[11px] font-medium rounded-lg bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:border-blue-500 transition-colors cursor-pointer"
-                      >
-                        Load viewport
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            ) : (
-              <div
-                className="origin-top-left"
-                style={{
-                  width: `${cssWidth}px`,
-                  height: `${cssHeight}px`,
-                  transform: `scale(${scaleFactor})`,
-                }}
-              >
-                {srcReady ? (
-                  <iframe
-                    ref={iframeRef}
-                    src={frameSrc}
-                    title={`${device.name} viewport`}
-                    onLoad={handleFrameLoad}
-                    className="w-full h-full border-0 bg-white pt-6"
-                    sandbox="allow-scripts allow-forms allow-same-origin"
+            <div
+              className="relative mx-auto"
+              style={{
+                width: isListLayout ? `${desiredMaxWidth + bezelPad * 2}px` : '100%',
+                maxWidth: `${desiredMaxWidth + bezelPad * 2}px`,
+              }}
+            >
+              {/* Protruding Physical Side Buttons (iPhone / Pixel / Galaxy authentic placement) */}
+              {!isListLayout && brand === 'ios' && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="absolute -left-[2.5px] top-[72px] w-[2.5px] h-5 rounded-l bg-neutral-700 dark:bg-neutral-600"
                   />
-                ) : (
-                  <div className="w-full h-full bg-white" />
-                )}
-              </div>
-            )}
-            {isStaticMode() && device.kind === 'emulated' && frameActive && !isListLayout && (
-              <button
-                type="button"
-                onClick={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
-                className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-blue-600 text-white text-[11px] font-medium shadow-lg hover:bg-blue-700 cursor-pointer"
-              >
-                Blank? Open in phone window
-              </button>
-            )}
-            {isLoading && frameActive && device.kind === 'emulated' && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -left-[2.5px] top-[106px] w-[2.5px] h-9 rounded-l bg-neutral-700 dark:bg-neutral-600"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -left-[2.5px] top-[150px] w-[2.5px] h-9 rounded-l bg-neutral-700 dark:bg-neutral-600"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-[2.5px] top-[120px] w-[2.5px] h-14 rounded-r bg-neutral-700 dark:bg-neutral-600"
+                  />
+                </>
+              )}
+              {!isListLayout && brand === 'pixel' && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-[2.5px] top-[96px] w-[2.5px] h-8 rounded-r bg-neutral-700 dark:bg-neutral-600"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-[2.5px] top-[140px] w-[2.5px] h-14 rounded-r bg-neutral-700 dark:bg-neutral-600"
+                  />
+                </>
+              )}
+              {!isListLayout && brand === 'galaxy' && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-[2.5px] top-[96px] w-[2.5px] h-14 rounded-r bg-neutral-700 dark:bg-neutral-600"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -right-[2.5px] top-[164px] w-[2.5px] h-8 rounded-r bg-neutral-700 dark:bg-neutral-600"
+                  />
+                </>
+              )}
+
               <div
-                aria-live="polite"
-                className="absolute inset-0 bg-white/85 dark:bg-[#0b0e14]/85 flex flex-col items-center justify-center gap-2 pointer-events-none z-10"
+                className={`relative overflow-hidden shadow-md ${outerRadius} ${
+                  brand === 'ios'
+                    ? 'bg-[#17191f] ring-1 ring-neutral-600/80'
+                    : brand === 'pixel'
+                      ? 'bg-[#121317] ring-1 ring-neutral-700/80'
+                      : 'bg-[#101116] ring-1 ring-neutral-700/75'
+                }`}
+                style={{ padding: `${bezelPad}px` }}
               >
-                <RotateCw className="w-4 h-4 text-blue-600 animate-spin" />
-                {!isListLayout && (
-                  <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-                    Loading page…
-                  </span>
+                {/* Dynamic Island / iOS Notch / Android Punch-Hole Camera */}
+                {brand === 'ios' ? (
+                  dynamicIsland ? (
+                    <div
+                      aria-hidden="true"
+                      className={`absolute left-1/2 -translate-x-1/2 bg-black rounded-full z-30 pointer-events-none flex items-center justify-end pr-1.5 ${
+                        isListLayout ? 'top-[8px] w-7 h-[6px]' : 'top-[16px] w-[66px] h-[16px]'
+                      }`}
+                    >
+                      {!isListLayout && (
+                        <span className="w-2 h-2 rounded-full bg-[#0f172a] ring-1 ring-blue-950/80" />
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className={`absolute left-1/2 -translate-x-1/2 bg-[#17191f] rounded-b-[11px] z-30 pointer-events-none flex items-center justify-center ${
+                        isListLayout ? 'top-[4px] w-8 h-[6px]' : 'top-[8px] w-[86px] h-[16px]'
+                      }`}
+                    >
+                      {!isListLayout && (
+                        <span className="w-6 h-[3px] rounded-full bg-neutral-800" />
+                      )}
+                    </div>
+                  )
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className={`absolute left-1/2 -translate-x-1/2 bg-[#07080b] rounded-full z-30 pointer-events-none flex items-center justify-center ring-1 ring-neutral-800/80 ${
+                      isListLayout
+                        ? 'top-[6px] w-1.5 h-1.5'
+                        : brand === 'pixel'
+                          ? 'top-[13px] w-[10px] h-[10px]'
+                          : 'top-[12px] w-[8px] h-[8px]'
+                    }`}
+                  >
+                    {!isListLayout && (
+                      <span className="w-[3px] h-[3px] rounded-full bg-sky-950" />
+                    )}
+                  </div>
                 )}
+
+                <div
+                  ref={screenWrapRef}
+                  className="relative w-full bg-neutral-950 overflow-hidden"
+                  style={{
+                    borderRadius: screenRadius,
+                    aspectRatio: `${cssWidth} / ${cssHeight}`,
+                  }}
+                >
+                  <div
+                    className="origin-top-left"
+                    style={{
+                      width: `${cssWidth}px`,
+                      height: `${cssHeight}px`,
+                      transform: `scale(${scaleFactor})`,
+                    }}
+                  >
+                    <DeviceOSViewport
+                      device={device}
+                      cssWidth={cssWidth}
+                      cssHeight={cssHeight}
+                      osScreen={osScreen}
+                      onChangeOsScreen={setOsScreen}
+                      frameActive={frameActive}
+                      isListLayout={isListLayout}
+                      isLoading={isLoading}
+                      loadMode={loadMode}
+                      srcReady={srcReady}
+                      frameSrc={frameSrc}
+                      iframeRef={iframeRef}
+                      onFrameLoad={handleFrameLoad}
+                      onLaunchUrl={(target) => {
+                        void launchUrlInDevice(target);
+                      }}
+                      onBack={handleBack}
+                      onReload={handleReload}
+                      onChangeLoadMode={(nextMode) => {
+                        setIsLoading(true);
+                        void onChangeLoadMode(device.id, nextMode);
+                      }}
+                      onWakeFrame={onWakeFrame}
+                      showStaticPopupHint={isStaticMode() && device.kind === 'emulated'}
+                      onOpenPhoneWindow={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
+                    />
+                  </div>
+                </div>
               </div>
-            )}
+            </div>
           </div>
-        </div>
-      </div>
+        );
+      })()}
     </article>
   );
 };
@@ -1015,6 +1126,9 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||
     prev.serverNow !== next.serverNow ||
+    prev.initialOsScreen !== next.initialOsScreen ||
+    prev.workspaceOsView?.nonce !== next.workspaceOsView?.nonce ||
+    prev.workspaceOsView?.mode !== next.workspaceOsView?.mode ||
     prev.memoryAction?.nonce !== next.memoryAction?.nonce ||
     prev.memoryAction?.type !== next.memoryAction?.type
   ) {

@@ -42,6 +42,7 @@ import {
   type UrlInputMode,
 } from './components/WorkspaceToolbar.tsx';
 import { PhoneCard } from './components/PhoneCard.tsx';
+import type { DeviceOsScreen } from './components/DeviceOSViewport.tsx';
 import { AddDeviceSheet } from './components/AddDeviceSheet.tsx';
 import { PresetsSheet } from './components/PresetsSheet.tsx';
 import { AnalyticsPanel } from './components/AnalyticsPanel.tsx';
@@ -151,6 +152,8 @@ export default function App() {
     }
   });
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
+  const [workspaceOsView, setWorkspaceOsView] = useState<{ mode: DeviceOsScreen; nonce: number } | null>(null);
+  const initialHomeDeviceIdsRef = useRef<Set<string>>(new Set());
   const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
   const [manualWakeIds, setManualWakeIds] = useState<string[]>([]);
   const [liveFrameBudget, setLiveFrameBudget] = useState<number>(MAX_LIVE_FRAMES);
@@ -294,9 +297,16 @@ export default function App() {
         .catch(() => {});
     };
 
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flush();
+      }
+    };
     const timer = window.setInterval(flush, 1200);
+    document.addEventListener('visibilitychange', onVisChange);
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisChange);
       flush();
     };
   }, [endpointVersion, applyMitigationDispatches]);
@@ -380,6 +390,16 @@ export default function App() {
       pending.set(id, {
         id,
         visible: payload.visible,
+        ...(payload.inFocus !== undefined
+          ? { inFocus: payload.inFocus }
+          : prev?.inFocus !== undefined
+            ? { inFocus: prev.inFocus }
+            : {}),
+        ...(payload.hasGoogleTag !== undefined
+          ? { hasGoogleTag: payload.hasGoogleTag }
+          : prev?.hasGoogleTag !== undefined
+            ? { hasGoogleTag: prev.hasGoogleTag }
+            : {}),
         pageLoaded: Boolean(prev?.pageLoaded || payload.pageLoaded),
         ...(payload.scrollPercent !== undefined
           ? { scrollPercent: payload.scrollPercent }
@@ -428,6 +448,8 @@ export default function App() {
           url?: string;
           title?: string;
           visible?: boolean;
+          inFocus?: boolean;
+          hasGoogleTag?: boolean;
           scrollPercent?: number;
           interactionsDelta?: number;
           cpuPercent?: number;
@@ -487,17 +509,26 @@ export default function App() {
           })
           .catch(() => {});
       } else if (data.type === 'loaded') {
+        const tabVisible = document.visibilityState === 'visible';
         handleHeartbeat(targetId, {
-          visible: data.payload?.visible ?? document.visibilityState === 'visible',
+          visible: (data.payload?.visible ?? true) && tabVisible,
+          inFocus: (data.payload?.inFocus ?? true) && tabVisible,
+          ...(typeof data.payload?.hasGoogleTag === 'boolean'
+            ? { hasGoogleTag: data.payload.hasGoogleTag }
+            : {}),
           pageLoaded: true,
           scrollPercent: data.payload?.scrollPercent,
           title: data.payload?.title,
           ...resourceFields,
         });
       } else if (data.type === 'heartbeat' || data.type === 'visibility') {
+        const tabVisible = document.visibilityState === 'visible';
         handleHeartbeat(targetId, {
-          visible:
-            (data.payload?.visible ?? true) && document.visibilityState === 'visible',
+          visible: (data.payload?.visible ?? true) && tabVisible,
+          inFocus: (data.payload?.inFocus ?? true) && tabVisible,
+          ...(typeof data.payload?.hasGoogleTag === 'boolean'
+            ? { hasGoogleTag: data.payload.hasGoogleTag }
+            : {}),
           scrollPercent: data.payload?.scrollPercent,
           interactionsDelta: data.payload?.interactionsDelta,
           title: data.payload?.title,
@@ -638,6 +669,7 @@ export default function App() {
     adbBridge?: string;
     attribution?: TrafficAttributionInput;
     autoBrowse?: boolean;
+    startOnHome?: boolean;
   }) => {
     const rawInput = payload.url.trim();
     let normalized = 'https://example.com';
@@ -684,8 +716,14 @@ export default function App() {
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
       const nextDevices = [...devicesRef.current, ...res.devices];
+      if (payload.startOnHome) {
+        for (const d of res.devices) initialHomeDeviceIdsRef.current.add(d.id);
+      } else {
+        for (const d of res.devices) initialHomeDeviceIdsRef.current.delete(d.id);
+      }
       setDevices(nextDevices);
       if (payload.autoBrowse) {
+        setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
         startAutoBrowseForDevices(nextDevices);
       }
       setPlatformFilter('all');
@@ -724,9 +762,15 @@ export default function App() {
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
     }
+    if (payload.startOnHome) {
+      initialHomeDeviceIdsRef.current.add(res.device.id);
+    } else {
+      initialHomeDeviceIdsRef.current.delete(res.device.id);
+    }
     const nextDevices = [...devicesRef.current, res.device];
     setDevices(nextDevices);
     if (payload.autoBrowse) {
+      setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
       startAutoBrowseForDevices(nextDevices);
     }
     setPlatformFilter('all');
@@ -895,6 +939,7 @@ export default function App() {
       attribution?: TrafficAttributionInput
     ) => {
       setGlobalUrl(targetUrl);
+      setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
       if (devices.length === 0) {
         const defaultPlatform: DevicePlatform = 'ios';
         const defaultModel =
@@ -1488,6 +1533,8 @@ export default function App() {
           onOpenBridge={() => setActiveSection('setup')}
           presetCount={presets.length}
           onOpenPresets={() => setIsPresetsOpen(true)}
+          workspaceOsMode={workspaceOsView?.mode === 'browser' ? 'browser' : workspaceOsView?.mode === 'home' ? 'home' : null}
+          onSetWorkspaceOsMode={(mode) => setWorkspaceOsView({ mode, nonce: Date.now() })}
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
@@ -1603,6 +1650,14 @@ export default function App() {
                       frameActive={activeFrameIds.has(device.id)}
                       highDensity={devices.length >= 40}
                       memoryAction={memoryActions[device.id] ?? null}
+                      initialOsScreen={
+                        initialHomeDeviceIdsRef.current.has(device.id)
+                          ? 'home'
+                          : device.current_url === 'https://example.com'
+                            ? 'home'
+                            : 'browser'
+                      }
+                      workspaceOsView={workspaceOsView}
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}
                       aiInstruction={aiInstruction}

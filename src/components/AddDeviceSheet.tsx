@@ -25,6 +25,7 @@ interface AddDeviceSheetProps {
     adbBridge?: string;
     attribution?: TrafficAttributionInput;
     autoBrowse?: boolean;
+    startOnHome?: boolean;
   }) => Promise<void>;
 }
 
@@ -46,6 +47,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [trafficPreset, setTrafficPreset] = useState<string>('direct');
   const [campaign, setCampaign] = useState<string>('');
   const [autoBrowse, setAutoBrowse] = useState<boolean>(false);
+  const [startOnHome, setStartOnHome] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -72,7 +74,9 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   useEffect(() => {
     if (isOpen) {
       setUrl(defaultUrl);
-      setAutoBrowse(Boolean(defaultUrl.trim()) && !looksLikeUrlOrDomain(defaultUrl));
+      const isNameQuery = Boolean(defaultUrl.trim()) && !looksLikeUrlOrDomain(defaultUrl);
+      setAutoBrowse(isNameQuery);
+      setStartOnHome(!isNameQuery && (!defaultUrl.trim() || defaultUrl.trim() === 'https://example.com'));
       setError(null);
     }
   }, [isOpen, defaultUrl]);
@@ -116,6 +120,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         adbBridge: adbBridge.trim(),
         ...(attribution ? { attribution } : {}),
         autoBrowse: kind === 'emulated' ? autoBrowse : false,
+        startOnHome: kind === 'emulated' && !autoBrowse ? startOnHome : false,
       });
       onClose();
     } catch (err) {
@@ -338,8 +343,42 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
             </div>
           )}
 
-          {/* Initial URL or website name */}
+          {/* Initial screen & URL */}
           <div className="space-y-2">
+            {kind === 'emulated' && (
+              <div>
+                <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1.5">
+                  Start on
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-neutral-100 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartOnHome(true);
+                      setAutoBrowse(false);
+                    }}
+                    className={`min-h-[36px] text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                      startOnHome && !autoBrowse
+                        ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                        : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    OS Home Screen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStartOnHome(false)}
+                    className={`min-h-[36px] text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                      !startOnHome || autoBrowse
+                        ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                        : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    Browser URL
+                  </button>
+                </div>
+              </div>
+            )}
             <div>
               <label
                 htmlFor="initial-url-input"
@@ -354,6 +393,9 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                 onChange={(e) => {
                   const next = e.target.value;
                   setUrl(next);
+                  if (next.trim() && next.trim() !== 'https://example.com') {
+                    setStartOnHome(false);
+                  }
                   if (next.trim() && !looksLikeUrlOrDomain(next)) {
                     setAutoBrowse(true);
                   }
@@ -367,7 +409,10 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                 <input
                   type="checkbox"
                   checked={autoBrowse}
-                  onChange={(e) => setAutoBrowse(e.target.checked)}
+                  onChange={(e) => {
+                    setAutoBrowse(e.target.checked);
+                    if (e.target.checked) setStartOnHome(false);
+                  }}
                   className="rounded border-neutral-300 dark:border-neutral-700 text-blue-600 focus:ring-blue-600"
                 />
                 <span>Start auto-browsing automatically after launch</span>

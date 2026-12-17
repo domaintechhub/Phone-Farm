@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Download, RotateCcw, Search, Sparkles, XCircle } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, ChevronDown, ChevronRight, Download, HelpCircle, RotateCcw, Search, Sparkles, XCircle } from 'lucide-react';
 import type {
   HeartbeatLeadEventInput,
   LeadEventType,
@@ -143,6 +143,26 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const [auditUrlInput, setAuditUrlInput] = useState('');
   const [auditingUrl, setAuditingUrl] = useState(false);
   const [resettingSearch, setResettingSearch] = useState(false);
+  const [showEngagementHelp, setShowEngagementHelp] = useState<'live' | 'overview' | null>(null);
+  const helpPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showEngagementHelp) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowEngagementHelp(null);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (helpPopoverRef.current && !helpPopoverRef.current.contains(e.target as Node)) {
+        setShowEngagementHelp(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [showEngagementHelp]);
 
   const openedLinksCount = realtime?.byUrl.length ?? 0;
   const openViewportsCount = realtime?.activeDevices ?? 0;
@@ -152,6 +172,18 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
   const avgBrowseMs = openViewportsCount > 0 ? Math.round(totalBrowseMs / openViewportsCount) : 0;
   const idleViewportsCount = Math.max(0, openViewportsCount - activeBrowsersCount);
   const activeSessions = realtime?.activeSessions ?? [];
+  const avgOnlineEngagementMs =
+    realtime?.avgOnlineEngagementMs ??
+    (activeBrowsersCount > 0
+      ? Math.round(
+          activeSessions
+            .filter((s) => s.status === 'browsing')
+            .reduce((acc, s) => acc + s.totalBrowseMs, 0) / activeBrowsersCount
+        )
+      : avgBrowseMs);
+  const googleTagActiveCount =
+    realtime?.googleTagActiveCount ??
+    activeSessions.filter((s) => s.status === 'browsing' && s.hasGoogleTag).length;
   const lead = realtime?.leadAnalytics;
   const searchPerf = realtime?.searchPerformance;
 
@@ -795,8 +827,8 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           {/* 1. LIVE LINK ACTIVITY */}
           {activeView === 'live_activity' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-3 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl divide-y sm:divide-y-0 sm:divide-x divide-neutral-200 dark:divide-neutral-800">
-                <div className="p-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl divide-y sm:divide-y-0 xl:divide-x divide-neutral-200 dark:divide-neutral-800">
+                <div className="p-5 sm:border-r sm:border-b xl:border-r-0 xl:border-b-0 border-neutral-200 dark:border-neutral-800">
                   <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
                     {sseConnected && (
                       <span
@@ -806,7 +838,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                         }`}
                       />
                     )}
-                    <span>Active browsers / viewports</span>
+                    <span>Active online users / viewports</span>
                   </div>
                   <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
                     {activeBrowsersCount} / {openViewportsCount}
@@ -815,26 +847,70 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     {openViewportsCount === 0
                       ? 'No phones launched yet'
                       : activeBrowsersCount === 0
-                        ? 'Viewports idle or loading'
+                        ? 'Viewports idle or out of focus'
                         : idleViewportsCount === 0
-                          ? `All ${activeBrowsersCount} ${activeBrowsersCount === 1 ? 'browser' : 'browsers'} active`
-                          : `${activeBrowsersCount} browsing · ${idleViewportsCount} idle/standby`}
+                          ? `All ${activeBrowsersCount} ${activeBrowsersCount === 1 ? 'browser' : 'browsers'} in foreground`
+                          : `${activeBrowsersCount} active · ${idleViewportsCount} idle/standby`}
                   </div>
                 </div>
 
-                <div className="p-5">
+                <div
+                  ref={showEngagementHelp === 'live' ? helpPopoverRef : null}
+                  className="p-5 relative sm:border-b xl:border-b-0 border-neutral-200 dark:border-neutral-800"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                    <span>Avg online active engagement</span>
+                    <button
+                      type="button"
+                      aria-label="About average online active user engagement time"
+                      aria-expanded={showEngagementHelp === 'live'}
+                      onClick={() =>
+                        setShowEngagementHelp((prev) => (prev === 'live' ? null : 'live'))
+                      }
+                      className="inline-flex items-center justify-center w-5 h-5 rounded-full text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
+                    {formatDuration(avgOnlineEngagementMs)}
+                  </div>
+                  <div className="text-xs text-neutral-400 dark:text-neutral-500 mt-1 tabular-nums">
+                    {googleTagActiveCount > 0
+                      ? `${googleTagActiveCount} online with Google tag / SDK in focus`
+                      : activeBrowsersCount > 0
+                        ? `${activeBrowsersCount} online in foreground & focus`
+                        : 'Starts when a viewport is in focus'}
+                  </div>
+                  {showEngagementHelp === 'live' && (
+                    <div
+                      role="tooltip"
+                      className="absolute left-5 right-5 top-12 z-20 p-3 rounded-xl bg-neutral-900 dark:bg-neutral-100 text-neutral-50 dark:text-neutral-900 text-xs leading-relaxed shadow-lg"
+                    >
+                      <div className="font-semibold mb-1">
+                        Average online active user engagement time
+                      </div>
+                      <p>
+                        The average length of time the app was in the foreground or the website was
+                        in focus. This data comes from a Google tag or SDK.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-5 sm:border-r xl:border-r-0 border-neutral-200 dark:border-neutral-800">
                   <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                    Live browsing time
+                    Total foreground time
                   </div>
                   <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
                     {formatDuration(totalBrowseMs)}
                   </div>
                   <div className="text-xs text-neutral-400 dark:text-neutral-500 mt-1 tabular-nums">
                     {totalBrowseMs === 0
-                      ? 'Starts counting when a page loads'
+                      ? 'Starts counting when a page is in focus'
                       : openViewportsCount > 1
-                        ? `Avg ${formatDuration(avgBrowseMs)} per viewport across ${openViewportsCount}`
-                        : 'Real elapsed viewport browse time'}
+                        ? `Session avg ${formatDuration(avgBrowseMs)} across ${openViewportsCount} viewports`
+                        : 'Cumulative foreground focus duration'}
                   </div>
                 </div>
 
@@ -885,6 +961,13 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                                 : session.status === 'loading'
                                   ? 'Loading'
                                   : 'Idle'}
+                              {session.status === 'browsing' && session.inFocus !== false
+                                ? session.hasGoogleTag
+                                  ? ' · Google tag · In focus'
+                                  : ' · In focus'
+                                : session.inFocus === false
+                                  ? ' · Out of focus'
+                                  : ''}
                               {session.channel ? ` · ${session.channel}` : ''}
                             </span>
                           </div>
@@ -968,8 +1051,8 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
               ? renderEmptyState('Launch one or more phone viewports to populate Generate Leads overview metrics.')
               : (
                 <div className="space-y-6">
-                  <div className="grid grid-cols-2 lg:grid-cols-4 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl divide-y lg:divide-y-0 lg:divide-x divide-neutral-200 dark:divide-neutral-800">
-                    <div className="p-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl divide-y sm:divide-y-0 lg:divide-x divide-neutral-200 dark:divide-neutral-800">
+                    <div className="p-5 sm:border-r sm:border-b lg:border-r-0 lg:border-b-0 border-neutral-200 dark:border-neutral-800">
                       <div className="text-xs text-neutral-500 dark:text-neutral-400">Total users</div>
                       <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
                         {overview.totalUsers}
@@ -978,16 +1061,59 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                         {overview.newUsers} new · {overview.returningUsers} multi-page
                       </div>
                     </div>
-                    <div className="p-5">
+                    <div className="p-5 sm:border-b lg:border-b-0 border-neutral-200 dark:border-neutral-800">
                       <div className="text-xs text-neutral-500 dark:text-neutral-400">Engaged sessions</div>
                       <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
                         {overview.engagedSessions}
                       </div>
                       <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
-                        {formatRate(overview.engagementRate)} rate · Avg {formatDuration(overview.avgEngagementMs)}
+                        {formatRate(overview.engagementRate)} rate · {activeBrowsersCount} online
                       </div>
                     </div>
-                    <div className="p-5">
+                    <div
+                      ref={showEngagementHelp === 'overview' ? helpPopoverRef : null}
+                      className="p-5 relative sm:border-r sm:border-b lg:border-r-0 lg:border-b-0 border-neutral-200 dark:border-neutral-800"
+                    >
+                      <div className="flex items-center justify-between gap-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                        <span className="truncate">Avg engagement time</span>
+                        <button
+                          type="button"
+                          aria-label="About average online active user engagement time"
+                          aria-expanded={showEngagementHelp === 'overview'}
+                          onClick={() =>
+                            setShowEngagementHelp((prev) => (prev === 'overview' ? null : 'overview'))
+                          }
+                          className="inline-flex items-center justify-center w-5 h-5 shrink-0 rounded-full text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                        >
+                          <HelpCircle className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
+                        {formatDuration(avgOnlineEngagementMs || overview.avgEngagementMs)}
+                      </div>
+                      <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 tabular-nums">
+                        {googleTagActiveCount > 0
+                          ? `${googleTagActiveCount} Google tag / SDK in focus`
+                          : activeBrowsersCount > 0
+                            ? `${activeBrowsersCount} in foreground focus`
+                            : `Session avg ${formatDuration(overview.avgEngagementMs)}`}
+                      </div>
+                      {showEngagementHelp === 'overview' && (
+                        <div
+                          role="tooltip"
+                          className="absolute left-4 right-4 sm:left-5 sm:right-auto sm:w-72 top-12 z-20 p-3 rounded-xl bg-neutral-900 dark:bg-neutral-100 text-neutral-50 dark:text-neutral-900 text-xs leading-relaxed shadow-lg"
+                        >
+                          <div className="font-semibold mb-1">
+                            Average online active user engagement time
+                          </div>
+                          <p>
+                            The average length of time the app was in the foreground or the website
+                            was in focus. This data comes from a Google tag or SDK.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-5 sm:border-b lg:border-b-0 border-neutral-200 dark:border-neutral-800">
                       <div className="flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
                         <span>Leads acquired</span>
                         <button
@@ -1013,7 +1139,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                         </button>
                       </div>
                     </div>
-                    <div className="p-5">
+                    <div className="p-5 sm:col-span-2 lg:col-span-1">
                       <div className="text-xs text-neutral-500 dark:text-neutral-400">Disqualified &amp; lost</div>
                       <div className="font-display text-3xl font-semibold tabular-nums mt-1.5 text-neutral-900 dark:text-neutral-50">
                         {overview.disqualifiedLeads + overview.lostLeads}

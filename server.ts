@@ -1177,13 +1177,35 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
   };
 
   let activeBrowsers = 0;
+  let onlineActiveBrowseMsSum = 0;
+  let allSessionsBrowseMsSum = 0;
+  let googleTagActiveCount = 0;
   let totalPendingBrowseMs = 0;
   const activeSessions: ActiveBrowserSummary[] = [];
 
+  const hasGoogleOrAnalyticsTracker = (s: DeviceSession): boolean => {
+    if (s.hasGoogleTag) return true;
+    return Boolean(
+      s.detectedTrackers?.some((t) =>
+        /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i.test(
+          t.provider
+        )
+      )
+    );
+  };
+
   for (const session of sessions.values()) {
     const { status, pendingMs } = getEffectiveStatusAndPendingMs(session, now);
+    const sessionBrowseMs = session.totalBrowseMs + pendingMs;
+    allSessionsBrowseMsSum += sessionBrowseMs;
+    const hasGoogleTag = hasGoogleOrAnalyticsTracker(session);
+
     if (status === 'browsing') {
       activeBrowsers += 1;
+      onlineActiveBrowseMsSum += sessionBrowseMs;
+      if (hasGoogleTag) {
+        googleTagActiveCount += 1;
+      }
     }
     totalPendingBrowseMs += pendingMs;
 
@@ -1223,7 +1245,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       loadMode: session.loadMode === 'direct' ? 'direct' : 'proxy',
       status,
       activeBrowseMs: session.activeBrowseMs + pendingMs,
-      totalBrowseMs: session.totalBrowseMs + pendingMs,
+      totalBrowseMs: sessionBrowseMs,
       pageStartedAt: session.pageStartedAt,
       lastHeartbeatAt: session.lastHeartbeatAt,
       scrollPercent: session.scrollPercent,
@@ -1242,6 +1264,8 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
         : {}),
       channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
       leadStage: session.leadStage || 'visitor',
+      inFocus: status === 'browsing' ? session.inFocus !== false : false,
+      hasGoogleTag,
     });
   }
 
@@ -1270,6 +1294,13 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     totalBrowseMs += item.totalBrowseMs;
   }
 
+  const avgOnlineEngagementMs =
+    activeBrowsers > 0
+      ? Math.round(onlineActiveBrowseMsSum / activeBrowsers)
+      : sessions.size > 0
+        ? Math.round(allSessionsBrowseMsSum / sessions.size)
+        : 0;
+
   return {
     serverNow: now,
     connectedClients: sseClients.size,
@@ -1277,6 +1308,8 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     activeBrowsers,
     totalOpens,
     totalBrowseMs,
+    avgOnlineEngagementMs,
+    googleTagActiveCount,
     byUrl,
     activeSessions,
     recentHits: recentHits.slice(0, 20),
@@ -1609,6 +1642,17 @@ function injectBridgeIntoHtml(
       });
     } catch (e) {}
   }
+
+  // Ensure Google Tag (gtag.js) and analytics SDKs recognize visible phone viewports as in-focus
+  // while still returning false whenever the host browser tab is backgrounded.
+  try {
+    Object.defineProperty(document, 'hasFocus', {
+      configurable: true,
+      value: function() {
+        return document.visibilityState === 'visible';
+      }
+    });
+  } catch (e) {}
 
   // Align SPA pathname without reloading so client routers render the target route
   try {
@@ -2105,13 +2149,70 @@ function injectBridgeIntoHtml(
     } catch (e) {}
   }
 
+  function isForegroundFocused() {
+    if (document.visibilityState !== 'visible') return false;
+    try {
+      return typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : true;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function detectGoogleTagOrSdk() {
+    try {
+      if (typeof window.gtag === 'function' || window.google_tag_manager) return true;
+      if (Array.isArray(window.dataLayer) && window.dataLayer.length > 0) return true;
+      return Boolean(
+        document.querySelector(
+          'script[src*="googletagmanager.com/gtag"], script[src*="googletagmanager.com/gtm"], script[src*="google-analytics.com"], script[src*="plausible.io"], script[src*="posthog"], script[src*="clarity.ms"]'
+        )
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  var lastGaEngagementFlushAt = Date.now();
+  var accumulatedFocusMs = 0;
+  var lastFocusTickAt = Date.now();
+
+  function tickFocusTimer() {
+    var now = Date.now();
+    if (isForegroundFocused()) {
+      accumulatedFocusMs += Math.max(0, Math.min(now - lastFocusTickAt, 5000));
+    }
+    lastFocusTickAt = now;
+  }
+
+  function flushGoogleTagEngagement(force) {
+    tickFocusTimer();
+    var now = Date.now();
+    if (typeof window.gtag !== 'function') return;
+    if (accumulatedFocusMs < 1000) return;
+    if (!force && now - lastGaEngagementFlushAt < 12000) return;
+    lastGaEngagementFlushAt = now;
+    accumulatedFocusMs = 0;
+    try {
+      window.gtag('event', 'user_engagement');
+    } catch (e) {}
+  }
+
   function sendLoaded() {
     if (sentLoaded) return;
     sentLoaded = true;
+    lastFocusTickAt = Date.now();
+    lastGaEngagementFlushAt = Date.now();
+    if (isForegroundFocused()) {
+      try {
+        window.dispatchEvent(new Event('focus'));
+      } catch (e) {}
+    }
     notifyParent('loaded', {
       url: BASE_URL,
       title: document.title || '',
       visible: document.visibilityState === 'visible',
+      inFocus: isForegroundFocused(),
+      hasGoogleTag: detectGoogleTagOrSdk(),
       scrollPercent: getScrollPercent()
     });
     notifyParent('context', extractPageContext());
@@ -2121,13 +2222,18 @@ function injectBridgeIntoHtml(
   }
 
   function sendHeartbeat() {
+    tickFocusTimer();
+    flushGoogleTagEngagement(false);
     var visible = document.visibilityState === 'visible';
+    var inFocus = isForegroundFocused();
     var delta = pendingInteractions;
     pendingInteractions = 0;
     notifyParent('heartbeat', {
       url: BASE_URL,
       title: document.title || '',
       visible: visible,
+      inFocus: inFocus,
+      hasGoogleTag: detectGoogleTagOrSdk(),
       scrollPercent: getScrollPercent(),
       interactionsDelta: delta
     });
@@ -2135,6 +2241,9 @@ function injectBridgeIntoHtml(
 
   function dispatchHumanSignal() {
     try {
+      if (isForegroundFocused()) {
+        window.dispatchEvent(new Event('focus'));
+      }
       window.dispatchEvent(new Event('pointerdown'));
       window.dispatchEvent(new Event('touchstart'));
     } catch (e) {}
@@ -2255,6 +2364,7 @@ function injectBridgeIntoHtml(
   }, true);
 
   function navigateParent(targetUrl) {
+    flushGoogleTagEngagement(true);
     var snap = null;
     try {
       if (typeof window.__pfFlushStorage === 'function') {
@@ -2321,15 +2431,32 @@ function injectBridgeIntoHtml(
     pendingInteractions += 1;
   }, { passive: true });
 
-  document.addEventListener('visibilitychange', function() {
+  function emitVisibilityState() {
+    tickFocusTimer();
+    var visible = document.visibilityState === 'visible';
+    if (!visible) {
+      flushGoogleTagEngagement(true);
+    }
     notifyParent('visibility', {
-      visible: document.visibilityState === 'visible',
+      visible: visible,
+      inFocus: isForegroundFocused(),
+      hasGoogleTag: detectGoogleTagOrSdk(),
       scrollPercent: getScrollPercent(),
       interactionsDelta: pendingInteractions,
       title: document.title || ''
     });
     pendingInteractions = 0;
+  }
+
+  document.addEventListener('visibilitychange', function() {
+    try {
+      window.dispatchEvent(new Event(document.visibilityState === 'visible' ? 'focus' : 'blur'));
+    } catch (e) {}
+    emitVisibilityState();
   });
+
+  window.addEventListener('focus', emitVisibilityState);
+  window.addEventListener('blur', emitVisibilityState);
 
   var activeScrollRaf = 0;
 
@@ -3415,8 +3542,22 @@ async function startServer() {
     }
 
     const wasLoading = session.browserStatus === 'loading';
+    const inFocus = body?.inFocus !== false;
+    if (typeof body?.hasGoogleTag === 'boolean') {
+      session.hasGoogleTag = body.hasGoogleTag;
+    } else if (
+      !session.hasGoogleTag &&
+      session.detectedTrackers?.some((t) =>
+        /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i.test(
+          t.provider
+        )
+      )
+    ) {
+      session.hasGoogleTag = true;
+    }
+    session.inFocus = Boolean(visible && inFocus);
 
-    if (visible) {
+    if (visible && inFocus) {
       let deltaMs = 0;
       if (session.browserStatus === 'browsing' && session.lastHeartbeatAt > 0) {
         deltaMs = Math.max(0, Math.min(now - session.lastHeartbeatAt, 8000));

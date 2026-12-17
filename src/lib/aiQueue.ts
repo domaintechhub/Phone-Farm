@@ -23,14 +23,20 @@ function pumpQueue(): void {
     const next = dequeueNext();
     if (!next) break;
     if (next.isCancelled()) {
-      next.reject(new Error('Cancelled'));
+      next.resolve(null);
       continue;
     }
     inFlight += 1;
     next
       .run()
-      .then((res) => next.resolve(res))
-      .catch((err) => next.reject(err))
+      .then((res) => next.resolve(next.isCancelled() ? null : res))
+      .catch((err) => {
+        if (next.isCancelled()) {
+          next.resolve(null);
+        } else {
+          next.reject(err);
+        }
+      })
       .finally(() => {
         inFlight = Math.max(0, inFlight - 1);
         pumpQueue();
@@ -42,8 +48,11 @@ export function enqueueAiBrowseStep<T>(
   run: () => Promise<T>,
   isCancelled: () => boolean,
   priority = false
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+): Promise<T | null> {
+  if (isCancelled()) {
+    return Promise.resolve(null);
+  }
+  return new Promise<T | null>((resolve, reject) => {
     const task: QueuedTask<unknown> = {
       run,
       resolve: resolve as (value: unknown) => void,

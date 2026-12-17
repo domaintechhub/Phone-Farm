@@ -4,6 +4,7 @@ import {
   Bookmark,
   Compass,
   Globe,
+  Home,
   LayoutGrid,
   List,
   Loader2,
@@ -63,6 +64,8 @@ interface WorkspaceToolbarProps {
   onOpenBridge: () => void;
   presetCount: number;
   onOpenPresets: () => void;
+  workspaceOsMode?: 'home' | 'browser' | null;
+  onSetWorkspaceOsMode?: (mode: 'home' | 'browser') => void;
 }
 
 export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
@@ -98,6 +101,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   onOpenBridge,
   presetCount,
   onOpenPresets,
+  workspaceOsMode,
+  onSetWorkspaceOsMode,
 }) => {
   const activeBrowsers = realtime?.activeBrowsers ?? 0;
   const totalBrowseMs = realtime?.totalBrowseMs ?? 0;
@@ -319,6 +324,41 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
                 <List className="w-3.5 h-3.5" />
               </button>
             </div>
+
+            {deviceCount > 0 && onSetWorkspaceOsMode && (
+              <div
+                role="group"
+                aria-label="Device screen view"
+                className="inline-flex items-center p-1 bg-neutral-100 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSetWorkspaceOsMode('home')}
+                  title="Show OS Home Screens with apps (YouTube, Google, Bing, Safari, social)"
+                  className={`min-h-[28px] px-2.5 text-xs font-medium rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                    workspaceOsMode === 'home'
+                      ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                      : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                  }`}
+                >
+                  <Home className="w-3.5 h-3.5" />
+                  <span>Apps</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSetWorkspaceOsMode('browser')}
+                  title="Show active Safari / Chrome browser views"
+                  className={`min-h-[28px] px-2.5 text-xs font-medium rounded-lg inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                    workspaceOsMode === 'browser'
+                      ? 'bg-white dark:bg-[#1a202c] text-neutral-900 dark:text-neutral-50 shadow-xs'
+                      : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Web</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

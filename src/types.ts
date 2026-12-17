@@ -149,6 +149,8 @@ export interface DeviceSession {
   resourceHistory?: ResourceSample[];
   latestResource?: ResourceSample;
   memoryGuard?: DeviceMemoryGuardState;
+  inFocus?: boolean;
+  hasGoogleTag?: boolean;
 }
 
 export type ScrapeKind = 'selector' | 'text' | 'html' | 'links' | 'title' | 'meta';
@@ -202,6 +204,8 @@ export interface ActiveBrowserSummary {
   memoryGuard?: DeviceMemoryGuardState;
   channel?: TrafficChannelGroup;
   leadStage?: LeadStage;
+  inFocus?: boolean;
+  hasGoogleTag?: boolean;
 }
 
 export interface AnalyticsHitEvent {
@@ -394,6 +398,8 @@ export interface RealtimeSnapshot {
   activeBrowsers: number;
   totalOpens: number;
   totalBrowseMs: number;
+  avgOnlineEngagementMs?: number;
+  googleTagActiveCount?: number;
   byUrl: LinkPresenceSummary[];
   activeSessions: ActiveBrowserSummary[];
   recentHits: AnalyticsHitEvent[];
@@ -412,6 +418,8 @@ export interface HeartbeatLeadEventInput {
 
 export interface HeartbeatPayload {
   visible: boolean;
+  inFocus?: boolean;
+  hasGoogleTag?: boolean;
   pageLoaded?: boolean;
   scrollPercent?: number;
   interactionsDelta?: number;

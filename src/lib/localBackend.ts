@@ -389,12 +389,21 @@ export function buildSnapshot(): RealtimeSnapshot {
   };
 
   let activeBrowsers = 0;
+  let onlineActiveBrowseMsSum = 0;
+  let allSessionsBrowseMsSum = 0;
+  let googleTagActiveCount = 0;
   let pendingTotal = 0;
   const activeSessions: ActiveBrowserSummary[] = [];
 
   for (const session of sessions.values()) {
     const { status, pendingMs } = effectiveStatus(session, now);
-    if (status === 'browsing') activeBrowsers += 1;
+    const sessionBrowseMs = session.totalBrowseMs + pendingMs;
+    allSessionsBrowseMsSum += sessionBrowseMs;
+    if (status === 'browsing') {
+      activeBrowsers += 1;
+      onlineActiveBrowseMsSum += sessionBrowseMs;
+      if (session.hasGoogleTag) googleTagActiveCount += 1;
+    }
     pendingTotal += pendingMs;
 
     const entry = ensureUrl(session.current_url);
@@ -424,7 +433,7 @@ export function buildSnapshot(): RealtimeSnapshot {
       loadMode: 'direct',
       status,
       activeBrowseMs: session.activeBrowseMs + pendingMs,
-      totalBrowseMs: session.totalBrowseMs + pendingMs,
+      totalBrowseMs: sessionBrowseMs,
       pageStartedAt: session.pageStartedAt,
       lastHeartbeatAt: session.lastHeartbeatAt,
       scrollPercent: session.scrollPercent,
@@ -443,6 +452,8 @@ export function buildSnapshot(): RealtimeSnapshot {
         : {}),
       channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
       leadStage: session.leadStage || 'visitor',
+      inFocus: status === 'browsing' ? session.inFocus !== false : false,
+      hasGoogleTag: Boolean(session.hasGoogleTag),
     });
   }
 
@@ -471,6 +482,13 @@ export function buildSnapshot(): RealtimeSnapshot {
     totalBrowseMs += item.totalBrowseMs;
   }
 
+  const avgOnlineEngagementMs =
+    activeBrowsers > 0
+      ? Math.round(onlineActiveBrowseMsSum / activeBrowsers)
+      : sessions.size > 0
+        ? Math.round(allSessionsBrowseMsSum / sessions.size)
+        : 0;
+
   return {
     serverNow: now,
     connectedClients: 1,
@@ -478,6 +496,8 @@ export function buildSnapshot(): RealtimeSnapshot {
     activeBrowsers,
     totalOpens,
     totalBrowseMs,
+    avgOnlineEngagementMs,
+    googleTagActiveCount,
     byUrl,
     activeSessions,
     recentHits: recentHits.slice(0, 20),
@@ -840,7 +860,13 @@ export const localBackend = {
     }
 
     const wasLoading = device.browserStatus === 'loading';
-    if (payload.visible) {
+    const inFocus = payload.inFocus !== false;
+    if (typeof payload.hasGoogleTag === 'boolean') {
+      device.hasGoogleTag = payload.hasGoogleTag;
+    }
+    device.inFocus = Boolean(payload.visible && inFocus);
+
+    if (payload.visible && inFocus) {
       let deltaMs = 0;
       if (device.browserStatus === 'browsing' && device.lastHeartbeatAt > 0) {
         deltaMs = Math.max(0, Math.min(now - device.lastHeartbeatAt, 8000));
