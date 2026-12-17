@@ -75,6 +75,9 @@ interface DeviceOSViewportProps {
   onWakeFrame?: (id: string) => void;
   showStaticPopupHint: boolean;
   onOpenPhoneWindow: () => void;
+  isAiBrowsing?: boolean;
+  aiStatusText?: string | null;
+  scrollPercent?: number;
 }
 
 export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
@@ -98,6 +101,9 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
   onWakeFrame,
   showStaticPopupHint,
   onOpenPhoneWindow,
+  isAiBrowsing = false,
+  aiStatusText,
+  scrollPercent = 0,
 }) => {
   const brand = getDeviceBrandStyle(device);
   const dynamicIsland = brand === 'ios' && isDynamicIslandModel(device.model);
@@ -497,7 +503,16 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
                   type="text"
                   value={homeSearchText}
                   onChange={(e) => setHomeSearchText(e.target.value)}
-                  placeholder="Search Google or type URL"
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text')?.trim();
+                    if (!pasted) return;
+                    e.preventDefault();
+                    setHomeSearchText('');
+                    if (!frameActive && onWakeFrame) onWakeFrame(device.id);
+                    onChangeOsScreen('browser');
+                    onLaunchUrl(pasted);
+                  }}
+                  placeholder="Search Google or paste URL"
                   aria-label="Search Google on Pixel"
                   className="flex-1 min-w-0 bg-transparent text-[13px] text-white placeholder:text-white/60 focus:outline-none"
                 />
@@ -716,6 +731,16 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
               }}
               onBlur={() => setIsEditingAddress(false)}
               onChange={(e) => setBrowserAddress(e.target.value)}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text')?.trim();
+                if (!pasted) return;
+                e.preventDefault();
+                setBrowserAddress(pasted);
+                setIsEditingAddress(false);
+                if (!frameActive && onWakeFrame) onWakeFrame(device.id);
+                onChangeOsScreen('browser');
+                onLaunchUrl(pasted);
+              }}
               aria-label="Chrome address bar"
               className="flex-1 min-w-0 bg-transparent text-[12px] text-neutral-800 focus:outline-none truncate"
             />
@@ -746,12 +771,33 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
         {!frameActive ? (
           <div className="w-full h-full bg-neutral-50 flex flex-col items-center justify-center p-6 text-center gap-3">
             <AppIconSvg id={brand === 'ios' ? 'safari' : 'chrome'} shape={iconShape} size={52} />
-            <div className="text-[13px] font-semibold text-neutral-800">
-              {brand === 'ios' ? 'Safari' : 'Chrome'} · Standby
+            <div className="text-[13px] font-semibold text-neutral-800 flex items-center gap-1.5">
+              {isAiBrowsing && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
+              )}
+              <span>
+                {brand === 'ios' ? 'Safari' : 'Chrome'} · {isAiBrowsing ? 'Browsing live' : 'Standby'}
+              </span>
             </div>
             <div className="text-[12px] font-mono text-neutral-500 truncate max-w-full px-3">
               {displayDomain}
             </div>
+            {isAiBrowsing && (
+              <div className="w-full max-w-[260px] rounded-xl bg-white border border-blue-200 px-3 py-2 text-left space-y-1.5 shadow-xs">
+                <div className="text-[11px] font-mono text-blue-700 truncate">
+                  {aiStatusText || 'Browsing page…'}
+                </div>
+                <div className="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 rounded-full transition-all duration-300"
+                    style={{ width: `${Math.max(8, Math.min(100, scrollPercent || 15))}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-neutral-400 tabular-nums">
+                  Scroll depth: {scrollPercent}%
+                </div>
+              </div>
+            )}
             <div className="flex items-center gap-2 mt-1">
               {onWakeFrame && (
                 <button
@@ -759,7 +805,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
                   onClick={() => onWakeFrame(device.id)}
                   className="px-4 py-2 text-[12px] font-medium rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
                 >
-                  Load page
+                  {isAiBrowsing ? 'Watch live' : 'Load page'}
                 </button>
               )}
               <button
@@ -823,6 +869,16 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
               }}
               onBlur={() => setIsEditingAddress(false)}
               onChange={(e) => setBrowserAddress(e.target.value)}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text')?.trim();
+                if (!pasted) return;
+                e.preventDefault();
+                setBrowserAddress(pasted);
+                setIsEditingAddress(false);
+                if (!frameActive && onWakeFrame) onWakeFrame(device.id);
+                onChangeOsScreen('browser');
+                onLaunchUrl(pasted);
+              }}
               aria-label="Safari address bar"
               className="flex-1 min-w-0 bg-transparent text-[13px] font-medium text-neutral-900 text-center focus:text-left focus:outline-none truncate"
             />

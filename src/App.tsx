@@ -153,6 +153,7 @@ export default function App() {
   });
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
   const [workspaceOsView, setWorkspaceOsView] = useState<{ mode: DeviceOsScreen; nonce: number } | null>(null);
+  const [stopAiNonce, setStopAiNonce] = useState(0);
   const initialHomeDeviceIdsRef = useRef<Set<string>>(new Set());
   const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
   const [manualWakeIds, setManualWakeIds] = useState<string[]>([]);
@@ -848,6 +849,7 @@ export default function App() {
       setAiActive(false);
       void api.aiStop().catch(() => {});
     }
+    setStopAiNonce((n) => n + 1);
     setDevices([]);
     setFocusedDeviceId(null);
     setManualWakeIds([]);
@@ -940,7 +942,7 @@ export default function App() {
     ) => {
       setGlobalUrl(targetUrl);
       setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
-      if (devices.length === 0) {
+      if (devicesRef.current.length === 0) {
         const defaultPlatform: DevicePlatform = 'ios';
         const defaultModel =
           models.find((m) => m.platform === defaultPlatform && m.model === 'iPhone 15')?.model ||
@@ -961,7 +963,7 @@ export default function App() {
           'success',
           label
             ? `${label} — launched ${res.device.name} & started browsing`
-            : `Launched ${res.device.name} on ${targetUrl}`
+            : `Launched ${res.device.name} & started browsing ${targetUrl}`
         );
         return;
       }
@@ -975,10 +977,12 @@ export default function App() {
         'success',
         label
           ? `${label} — browsing on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
-          : `Opened ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+          : autoBrowse
+            ? `Browsing ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+            : `Opened ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
       );
     },
-    [devices.length, models, pushToast, startAutoBrowseForDevices]
+    [models, pushToast, startAutoBrowseForDevices]
   );
 
   const handleUrlInputModeChange = useCallback((mode: UrlInputMode) => {
@@ -993,8 +997,8 @@ export default function App() {
     }
   }, []);
 
-  const handleOpenAll = async () => {
-    const raw = globalUrl.trim();
+  const handleOpenAll = async (overrideInput?: string) => {
+    const raw = (typeof overrideInput === 'string' ? overrideInput : globalUrl).trim();
     if (!raw || isResolvingUrl) return;
     const isNameSearch = urlInputMode === 'auto_search' && !looksLikeUrlOrDomain(raw);
 
@@ -1002,7 +1006,7 @@ export default function App() {
       setLastSearchResult(null);
       const url = normalizeDirectUrl(raw);
       try {
-        await openAndOptionallyBrowse(url, false);
+        await openAndOptionallyBrowse(url, true);
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Failed to broadcast URL');
       }
@@ -1276,6 +1280,7 @@ export default function App() {
     if (aiActive) {
       aiActiveRef.current = false;
       setAiActive(false);
+      setStopAiNonce((n) => n + 1);
       void api.aiStop().catch(() => {});
       pushToast('info', 'Stopped auto browsing');
       return;
@@ -1660,6 +1665,7 @@ export default function App() {
                       workspaceOsView={workspaceOsView}
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}
+                      stopAiNonce={stopAiNonce}
                       aiInstruction={aiInstruction}
                       onAiError={handleAiError}
                       onToggleFocus={handleToggleFocus}

@@ -36,7 +36,7 @@ interface WorkspaceToolbarProps {
   onGlobalUrlChange: (url: string) => void;
   urlInputMode: UrlInputMode;
   onUrlInputModeChange: (mode: UrlInputMode) => void;
-  onOpenAll: () => void;
+  onOpenAll: (overrideInput?: string) => void;
   searchEngine: SearchEngineOption;
   onSearchEngineChange: (engine: SearchEngineOption) => void;
   isResolving: boolean;
@@ -146,6 +146,13 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
               type="text"
               value={globalUrl}
               onChange={(e) => onGlobalUrlChange(e.target.value)}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData('text')?.trim();
+                if (!pasted) return;
+                e.preventDefault();
+                onGlobalUrlChange(pasted);
+                onOpenAll(pasted);
+              }}
               aria-label={
                 urlInputMode === 'direct'
                   ? 'Direct URL'
@@ -153,8 +160,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
               }
               placeholder={
                 urlInputMode === 'direct'
-                  ? 'Enter direct URL (e.g. https://example.com or stripe.com)'
-                  : 'Type website name to auto-search or paste URL (e.g. Stripe, BBC News)'
+                  ? 'Paste or enter direct URL to browse live (e.g. https://stripe.com)'
+                  : 'Paste URL or website name to search & browse live (e.g. Stripe, Nike)'
               }
               className="w-full min-h-[40px] pl-9 pr-3 text-xs sm:text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
             />

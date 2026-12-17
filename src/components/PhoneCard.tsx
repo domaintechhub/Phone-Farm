@@ -58,6 +58,7 @@ interface PhoneCardProps {
   workspaceOsView?: { mode: DeviceOsScreen; nonce: number } | null;
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
+  stopAiNonce?: number;
   aiInstruction: string;
   onAiError: (message: string) => void;
   onToggleFocus: (id: string) => void;
@@ -100,6 +101,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   workspaceOsView,
   onWakeFrame,
   aiActive,
+  stopAiNonce = 0,
   aiInstruction,
   onAiError,
   onToggleFocus,
@@ -115,11 +117,13 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const [isLoading, setIsLoading] = useState(frameActive);
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const [aiStatusText, setAiStatusText] = useState<string | null>(null);
+  const [localAutoBrowse, setLocalAutoBrowse] = useState(false);
   const [srcReady, setSrcReady] = useState(!highDensity || isFocused);
   const [osScreen, setOsScreen] = useState<DeviceOsScreen>(() => {
     if (initialOsScreen) return initialOsScreen;
     return device.current_url === 'https://example.com' ? 'home' : 'browser';
   });
+  const effectiveAiActive = aiActive || localAutoBrowse;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
   const latestContextRef = useRef<PageContextSnapshot | null>(null);
@@ -202,6 +206,18 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     }
   }, [aiActive]);
 
+  useEffect(() => {
+    if (stopAiNonce > 0) {
+      setLocalAutoBrowse(false);
+    }
+  }, [stopAiNonce]);
+
+  useEffect(() => {
+    if (osScreen === 'home') {
+      setLocalAutoBrowse(false);
+    }
+  }, [osScreen]);
+
   // Execute automatic memory-monitor actions (clear non-essential cache or soft refresh)
   useEffect(() => {
     const action = memoryAction;
@@ -252,7 +268,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   // In Direct mode (cross-origin iframe), Standby Auto Browse, or real devices, track live heartbeats cleanly
   useEffect(() => {
     if (device.kind === 'emulated' && !frameActive) {
-      if (!aiActive) {
+      if (!effectiveAiActive) {
         if (device.browserStatus === 'loading' || device.browserStatus === 'browsing') {
           onHeartbeat(device.id, { visible: false, inFocus: false, pageLoaded: true });
         }
@@ -304,7 +320,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [device.id, device.kind, device.browserStatus, frameActive, aiActive, loadMode, isLoading, onHeartbeat]);
+  }, [device.id, device.kind, device.browserStatus, frameActive, effectiveAiActive, loadMode, isLoading, onHeartbeat]);
 
   const callbacksRef = useRef({ onNavigate, onInput, onAiError, onHeartbeat });
   callbacksRef.current = { onNavigate, onInput, onAiError, onHeartbeat };
@@ -335,7 +351,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     const urlChanged = !urlsEqual(prevUrlRef.current, device.current_url);
     prevUrlRef.current = device.current_url;
 
-    if (!aiActive) {
+    if (!effectiveAiActive) {
       wasAiActiveRef.current = false;
       aiNavTargetRef.current = null;
       givenUrlRef.current = device.current_url;
@@ -358,11 +374,11 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         givenUrlRef.current = device.current_url;
       }
     }
-  }, [aiActive, device.current_url]);
+  }, [effectiveAiActive, device.current_url]);
 
   // AI Human Browsing loop powered by Gemini on the server (throttled for 100+ devices)
   useEffect(() => {
-    if (!aiActive) {
+    if (!effectiveAiActive) {
       setAiStatusText(null);
       return;
     }
@@ -623,16 +639,19 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [aiActive, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
+  }, [effectiveAiActive, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
 
   const scaleFactor = containerWidth / cssWidth;
 
-  const launchUrlInDevice = async (rawTarget: string) => {
+  const launchUrlInDevice = async (rawTarget: string, autoStartBrowse = true) => {
     const trimmed = rawTarget.trim();
     if (!trimmed) return;
     const prevUrl = device.current_url;
     setOsScreen('browser');
     setIsLoading(true);
+    if (autoStartBrowse && device.kind === 'emulated') {
+      setLocalAutoBrowse(true);
+    }
     try {
       await onNavigate(device.id, trimmed);
       if (urlsEqual(prevUrl, trimmed) || urlsEqual(prevUrl, `https://${trimmed}`)) {
@@ -645,7 +664,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
   const handleGo = async (e: React.FormEvent) => {
     e.preventDefault();
-    await launchUrlInDevice(urlInput);
+    await launchUrlInDevice(urlInput, true);
   };
 
   const handleReload = () => {
@@ -815,14 +834,25 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         </div>
 
         {/* Live auto-browse activity line */}
-        {aiActive && aiStatusText && (
+        {effectiveAiActive && aiStatusText && (
           <div
-            className={`flex items-center gap-1.5 text-[11px] font-mono text-blue-700 dark:text-blue-300 truncate ${
+            className={`flex items-center justify-between gap-2 text-[11px] font-mono text-blue-700 dark:text-blue-300 ${
               isListLayout ? '' : 'order-2'
             }`}
           >
-            <Compass className="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span className="truncate">{aiStatusText}</span>
+            <div className="flex items-center gap-1.5 min-w-0 truncate">
+              <Compass className="w-3 h-3 shrink-0 animate-spin" aria-hidden="true" />
+              <span className="truncate">{aiStatusText}</span>
+            </div>
+            {localAutoBrowse && !aiActive && (
+              <button
+                type="button"
+                onClick={() => setLocalAutoBrowse(false)}
+                className="text-[10px] font-medium text-neutral-500 hover:text-red-600 dark:text-neutral-400 dark:hover:text-red-400 shrink-0 cursor-pointer"
+              >
+                Stop
+              </button>
+            )}
           </div>
         )}
 
@@ -835,8 +865,15 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             type="text"
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
+            onPaste={(e) => {
+              const pasted = e.clipboardData?.getData('text')?.trim();
+              if (!pasted) return;
+              e.preventDefault();
+              setUrlInput(pasted);
+              void launchUrlInDevice(pasted, true);
+            }}
             aria-label={`URL or website name for ${device.name}`}
-            placeholder="URL or website name (e.g. Nike)"
+            placeholder="Paste URL or name to browse live"
             className="flex-1 min-w-0 min-h-[40px] px-2.5 text-xs font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 transition-colors"
           />
           <button
@@ -1093,7 +1130,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                       iframeRef={iframeRef}
                       onFrameLoad={handleFrameLoad}
                       onLaunchUrl={(target) => {
-                        void launchUrlInDevice(target);
+                        void launchUrlInDevice(target, true);
                       }}
                       onBack={handleBack}
                       onReload={handleReload}
@@ -1104,6 +1141,9 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                       onWakeFrame={onWakeFrame}
                       showStaticPopupHint={isStaticMode() && device.kind === 'emulated'}
                       onOpenPhoneWindow={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
+                      isAiBrowsing={effectiveAiActive}
+                      aiStatusText={aiStatusText}
+                      scrollPercent={scrollPct}
                     />
                   </div>
                 </div>
@@ -1125,6 +1165,7 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.frameActive !== next.frameActive ||
     prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||
+    prev.stopAiNonce !== next.stopAiNonce ||
     prev.serverNow !== next.serverNow ||
     prev.initialOsScreen !== next.initialOsScreen ||
     prev.workspaceOsView?.nonce !== next.workspaceOsView?.nonce ||

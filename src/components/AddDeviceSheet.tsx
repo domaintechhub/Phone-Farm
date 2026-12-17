@@ -400,6 +400,14 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                     setAutoBrowse(true);
                   }
                 }}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData('text')?.trim();
+                  if (!pasted) return;
+                  e.preventDefault();
+                  setUrl(pasted);
+                  setStartOnHome(false);
+                  setAutoBrowse(true);
+                }}
                 placeholder="https://example.com or website name (e.g. Stripe, BBC News)"
                 className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
               />
