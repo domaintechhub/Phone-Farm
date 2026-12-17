@@ -396,6 +396,8 @@ export interface RealtimeSnapshot {
   connectedClients: number;
   activeDevices: number;
   activeBrowsers: number;
+  iosCount?: number;
+  androidCount?: number;
   totalOpens: number;
   totalBrowseMs: number;
   avgOnlineEngagementMs?: number;

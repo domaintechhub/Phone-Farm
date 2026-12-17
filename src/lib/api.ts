@@ -100,7 +100,22 @@ export function isStaticMode(): boolean {
 
 const remoteApi = {
   getModels: () => request<{ models: DeviceModel[] }>('/models'),
-  getSessions: () => request<{ devices: DeviceSession[] }>('/sessions'),
+  getSessions: (opts?: { offset?: number; limit?: number; platform?: 'all' | DevicePlatform }) => {
+    const params = new URLSearchParams();
+    if (typeof opts?.offset === 'number') params.set('offset', String(Math.max(0, Math.floor(opts.offset))));
+    if (typeof opts?.limit === 'number') params.set('limit', String(Math.max(1, Math.floor(opts.limit))));
+    if (opts?.platform && opts.platform !== 'all') params.set('platform', opts.platform);
+    const qs = params.toString();
+    return request<{
+      devices: DeviceSession[];
+      total?: number;
+      totalAll?: number;
+      iosCount?: number;
+      androidCount?: number;
+      offset?: number;
+      limit?: number;
+    }>(qs ? `/sessions?${qs}` : '/sessions');
+  },
   addEmulated: (body: {
     platform: DevicePlatform;
     model?: string;
@@ -123,7 +138,7 @@ const remoteApi = {
       loadMode?: LoadMode;
       attribution?: TrafficAttributionInput;
     }>;
-  }) => request<{ devices: DeviceSession[] }>('/devices/batch', { method: 'POST', json: body }),
+  }) => request<{ devices: DeviceSession[]; totalDevices?: number }>('/devices/batch', { method: 'POST', json: body }),
   addAndroidReal: (body: { url?: string; adb_bridge?: string; model?: string; attribution?: TrafficAttributionInput }) =>
     request<{ device: DeviceSession }>('/devices/android', { method: 'POST', json: body }),
   addIosReal: (body: { wda_base: string; model?: string; url?: string; attribution?: TrafficAttributionInput }) =>
@@ -138,7 +153,7 @@ const remoteApi = {
       { method: 'POST', json: { loadMode } }
     ),
   navigateAll: (url: string, attribution?: TrafficAttributionInput) =>
-    request<{ ok: boolean; devices: DeviceSession[] }>('/sessions/navigate-all', {
+    request<{ ok: boolean; devices: DeviceSession[]; totalDevices?: number }>('/sessions/navigate-all', {
       method: 'POST',
       json: attribution ? { url, attribution } : { url },
     }),

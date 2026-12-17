@@ -966,7 +966,8 @@ function recordSeoAudit(html: string, url: string): SearchSeoAuditItem {
 
 function buildSearchPerformanceSnapshot(
   activeSessions: ActiveBrowserSummary[],
-  now = Date.now()
+  now = Date.now(),
+  urlMap?: Map<string, LinkPresenceSummary>
 ): SearchPerformanceSnapshot {
   let totalClicks = 0;
   let totalImpressions = 0;
@@ -995,12 +996,21 @@ function buildSearchPerformanceSnapshot(
       totalImpressions += p.impressions;
       totalPositionWeighted += p.positionSum;
 
-      const matching = activeSessions.filter((s) => s.url === p.url);
-      const activeBrowsers = matching.filter((s) => s.status === 'browsing').length;
-      const avgBrowseMs =
-        matching.length > 0
-          ? Math.round(matching.reduce((acc, s) => acc + s.activeBrowseMs, 0) / matching.length)
-          : 0;
+      const summary = urlMap?.get(p.url);
+      let activeBrowsers = 0;
+      let avgBrowseMs = 0;
+      if (summary) {
+        activeBrowsers = summary.activeBrowsers;
+        avgBrowseMs =
+          summary.activeDevices > 0 ? Math.round(summary.totalBrowseMs / summary.activeDevices) : 0;
+      } else {
+        const matching = activeSessions.filter((s) => s.url === p.url);
+        activeBrowsers = matching.filter((s) => s.status === 'browsing').length;
+        avgBrowseMs =
+          matching.length > 0
+            ? Math.round(matching.reduce((acc, s) => acc + s.activeBrowseMs, 0) / matching.length)
+            : 0;
+      }
 
       return {
         url: p.url,
@@ -1140,6 +1150,17 @@ function detectThirdPartyTrackers(html: string): DetectedTracker[] {
   return found;
 }
 
+const ANALYTICS_PROVIDER_RE =
+  /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i;
+
+function hasAnalyticsProvider(trackers?: DetectedTracker[]): boolean {
+  if (!trackers || trackers.length === 0) return false;
+  for (let i = 0; i < trackers.length; i++) {
+    if (ANALYTICS_PROVIDER_RE.test(trackers[i].provider)) return true;
+  }
+  return false;
+}
+
 function getEffectiveStatusAndPendingMs(
   session: DeviceSession,
   now: number
@@ -1192,28 +1213,26 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
   };
 
   let activeBrowsers = 0;
+  let iosCount = 0;
+  let androidCount = 0;
   let onlineActiveBrowseMsSum = 0;
   let allSessionsBrowseMsSum = 0;
   let googleTagActiveCount = 0;
-  let totalPendingBrowseMs = 0;
   const activeSessions: ActiveBrowserSummary[] = [];
-
-  const hasGoogleOrAnalyticsTracker = (s: DeviceSession): boolean => {
-    if (s.hasGoogleTag) return true;
-    return Boolean(
-      s.detectedTrackers?.some((t) =>
-        /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i.test(
-          t.provider
-        )
-      )
-    );
-  };
+  const MAX_SNAPSHOT_SESSIONS = 240;
+  const highFleet = sessions.size >= 200;
 
   for (const session of sessions.values()) {
+    if (session.platform === 'ios') iosCount += 1;
+    else androidCount += 1;
+
     const { status, pendingMs } = getEffectiveStatusAndPendingMs(session, now);
     const sessionBrowseMs = session.totalBrowseMs + pendingMs;
     allSessionsBrowseMsSum += sessionBrowseMs;
-    const hasGoogleTag = hasGoogleOrAnalyticsTracker(session);
+    if (!session.hasGoogleTag && hasAnalyticsProvider(session.detectedTrackers)) {
+      session.hasGoogleTag = true;
+    }
+    const hasGoogleTag = Boolean(session.hasGoogleTag);
 
     if (status === 'browsing') {
       activeBrowsers += 1;
@@ -1222,7 +1241,6 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
         googleTagActiveCount += 1;
       }
     }
-    totalPendingBrowseMs += pendingMs;
 
     const entry = ensureUrl(session.current_url);
     entry.activeDevices += 1;
@@ -1230,7 +1248,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       entry.activeBrowsers += 1;
       entry.totalBrowseMs += pendingMs;
     }
-    if (session.detectedTrackers && session.detectedTrackers.length > 0) {
+    if (session.detectedTrackers && session.detectedTrackers.length > 0 && entry.detectedTrackers.length === 0) {
       entry.detectedTrackers = session.detectedTrackers;
     }
     const latestTouch = Math.max(session.lastHeartbeatAt || 0, session.lastLoadedAt || 0);
@@ -1238,50 +1256,53 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       entry.lastActiveAt = latestTouch;
     }
 
-    const resourceHistory = pruneResourceHistory(session.resourceHistory, now);
-    if (resourceHistory.length > 0) {
-      session.resourceHistory = resourceHistory;
-      session.latestResource = resourceHistory[resourceHistory.length - 1];
-    } else if (session.resourceHistory && session.resourceHistory.length > 0) {
-      session.resourceHistory = [];
-      session.latestResource = undefined;
+    const hasHist = Boolean(session.resourceHistory && session.resourceHistory.length > 0);
+    const resourceHistory = hasHist ? pruneResourceHistory(session.resourceHistory, now) : [];
+    if (hasHist) {
+      if (resourceHistory.length > 0) {
+        session.resourceHistory = resourceHistory;
+        session.latestResource = resourceHistory[resourceHistory.length - 1];
+      } else {
+        session.resourceHistory = [];
+        session.latestResource = undefined;
+      }
     }
 
-    const highFleet = sessions.size >= 200;
-    const compactHistory = highFleet && resourceHistory.length > 2 ? resourceHistory.slice(-2) : resourceHistory;
-
-    activeSessions.push({
-      id: session.id,
-      name: session.name,
-      platform: session.platform,
-      model: session.model,
-      url: session.current_url,
-      pageTitle: session.pageTitle,
-      loadMode: session.loadMode === 'direct' ? 'direct' : 'proxy',
-      status,
-      activeBrowseMs: session.activeBrowseMs + pendingMs,
-      totalBrowseMs: sessionBrowseMs,
-      pageStartedAt: session.pageStartedAt,
-      lastHeartbeatAt: session.lastHeartbeatAt,
-      scrollPercent: session.scrollPercent,
-      interactions: session.interactions,
-      ...(resourceHistory.length > 0
-        ? {
-            resourceHistory: compactHistory,
-            latestResource: resourceHistory[resourceHistory.length - 1],
-          }
-        : {}),
-      ...(session.memoryGuard &&
-      (session.memoryGuard.level !== 'normal' ||
-        session.memoryGuard.cleanupCount > 0 ||
-        session.memoryGuard.pendingAction)
-        ? { memoryGuard: session.memoryGuard }
-        : {}),
-      channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
-      leadStage: session.leadStage || 'visitor',
-      inFocus: status === 'browsing' ? session.inFocus !== false : false,
-      hasGoogleTag,
-    });
+    if (activeSessions.length < MAX_SNAPSHOT_SESSIONS) {
+      const compactHistory = highFleet && resourceHistory.length > 2 ? resourceHistory.slice(-2) : resourceHistory;
+      activeSessions.push({
+        id: session.id,
+        name: session.name,
+        platform: session.platform,
+        model: session.model,
+        url: session.current_url,
+        pageTitle: session.pageTitle,
+        loadMode: session.loadMode === 'direct' ? 'direct' : 'proxy',
+        status,
+        activeBrowseMs: session.activeBrowseMs + pendingMs,
+        totalBrowseMs: sessionBrowseMs,
+        pageStartedAt: session.pageStartedAt,
+        lastHeartbeatAt: session.lastHeartbeatAt,
+        scrollPercent: session.scrollPercent,
+        interactions: session.interactions,
+        ...(resourceHistory.length > 0
+          ? {
+              resourceHistory: compactHistory,
+              latestResource: resourceHistory[resourceHistory.length - 1],
+            }
+          : {}),
+        ...(session.memoryGuard &&
+        (session.memoryGuard.level !== 'normal' ||
+          session.memoryGuard.cleanupCount > 0 ||
+          session.memoryGuard.pendingAction)
+          ? { memoryGuard: session.memoryGuard }
+          : {}),
+        channel: session.sessionAttribution?.channel || session.firstAttribution?.channel || 'Direct',
+        leadStage: session.leadStage || 'visitor',
+        inFocus: status === 'browsing' ? session.inFocus !== false : false,
+        hasGoogleTag,
+      });
+    }
   }
 
   for (const url of linkHits.keys()) {
@@ -1320,6 +1341,8 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     serverNow: now,
     connectedClients: sseClients.size,
     activeDevices: sessions.size,
+    iosCount,
+    androidCount,
     activeBrowsers,
     totalOpens,
     totalBrowseMs,
@@ -1329,7 +1352,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
     activeSessions,
     recentHits: recentHits.slice(0, 20),
     leadAnalytics: computeLeadAnalytics(sessions.values(), now, getEffectiveStatusAndPendingMs),
-    searchPerformance: buildSearchPerformanceSnapshot(activeSessions),
+    searchPerformance: buildSearchPerformanceSnapshot(activeSessions, now, urlMap),
   };
 }
 
@@ -1360,7 +1383,17 @@ function flushBroadcastRealtime() {
 function broadcastRealtime(immediate = false) {
   if (sseClients.size === 0) return;
   const minIntervalMs =
-    sessions.size >= 500 ? 2200 : sessions.size >= 200 ? 1600 : sessions.size > 15 ? 650 : 220;
+    sessions.size >= 20_000
+      ? 4000
+      : sessions.size >= 5_000
+        ? 3000
+        : sessions.size >= 500
+          ? 2200
+          : sessions.size >= 200
+            ? 1600
+            : sessions.size > 15
+              ? 650
+              : 220;
   const elapsed = Date.now() - lastBroadcastAt;
   if (immediate || elapsed >= minIntervalMs) {
     flushBroadcastRealtime();
@@ -1402,10 +1435,46 @@ function recordLinkVisit(
   if (recentHits.length > 30) recentHits.length = 30;
 
   session.detectedTrackers = trackers;
+  if (hasAnalyticsProvider(trackers)) {
+    session.hasGoogleTag = true;
+  }
   session.lastLoadedAt = now;
   if (!skipBroadcast) {
     broadcastRealtime();
   }
+}
+
+function recordBatchLinkVisit(
+  targetUrl: string,
+  count: number,
+  sampleSessions: DeviceSession[],
+  eventType: 'open' | 'loaded' = 'open'
+) {
+  if (count <= 0) return;
+  const now = Date.now();
+  const prev = linkHits.get(targetUrl);
+  linkHits.set(targetUrl, {
+    totalHits: (prev?.totalHits || 0) + (eventType === 'open' ? count : 0),
+    totalBrowseMs: prev?.totalBrowseMs || 0,
+    lastActiveAt: now,
+    trackers: prev?.trackers || [],
+  });
+
+  const sampleLimit = Math.min(sampleSessions.length, 20);
+  for (let i = 0; i < sampleLimit; i++) {
+    const s = sampleSessions[i];
+    recentHits.unshift({
+      id: `hit-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: now,
+      deviceId: s.id,
+      deviceName: s.name,
+      platform: s.platform,
+      url: targetUrl,
+      eventType,
+      detectedTrackers: [],
+    });
+  }
+  if (recentHits.length > 30) recentHits.length = 30;
 }
 
 interface QueuedOutboundFetch {
@@ -2927,9 +2996,66 @@ async function startServer() {
     res.json({ models: DEVICE_MODELS });
   });
 
-  app.get('/api/sessions', (_req, res) => {
-    const list = Array.from(sessions.values()).sort((a, b) => a.createdAt - b.createdAt);
-    res.json({ devices: list });
+  app.get('/api/sessions', (req, res) => {
+    const rawPlatform = typeof req.query.platform === 'string' ? req.query.platform : 'all';
+    const platformFilter: 'all' | DevicePlatform =
+      rawPlatform === 'ios' ? 'ios' : rawPlatform === 'android' ? 'android' : 'all';
+    const hasOffset = typeof req.query.offset === 'string';
+    const hasLimit = typeof req.query.limit === 'string';
+    const offset = hasOffset ? Math.max(0, Math.floor(Number(req.query.offset) || 0)) : 0;
+    const rawLimit = hasLimit ? Math.floor(Number(req.query.limit) || 48) : 0;
+    const limit = hasLimit ? Math.max(1, Math.min(2000, rawLimit)) : 0;
+
+    let iosCount = 0;
+    let androidCount = 0;
+    for (const s of sessions.values()) {
+      if (s.platform === 'ios') iosCount += 1;
+      else androidCount += 1;
+    }
+
+    const totalAll = sessions.size;
+    const total =
+      platformFilter === 'ios'
+        ? iosCount
+        : platformFilter === 'android'
+          ? androidCount
+          : totalAll;
+
+    const effectiveLimit = limit > 0 ? limit : total > 1500 ? 120 : total;
+    const start = Math.min(offset, total);
+    const end = Math.min(total, start + effectiveLimit);
+    const devices: DeviceSession[] = [];
+
+    if (platformFilter === 'all') {
+      let idx = 0;
+      for (const s of sessions.values()) {
+        if (idx >= start && idx < end) {
+          devices.push(s);
+          if (devices.length >= effectiveLimit) break;
+        }
+        idx += 1;
+      }
+    } else {
+      let idx = 0;
+      for (const s of sessions.values()) {
+        if (s.platform !== platformFilter) continue;
+        if (idx >= start && idx < end) {
+          devices.push(s);
+          if (devices.length >= effectiveLimit) break;
+        }
+        idx += 1;
+      }
+    }
+
+    res.json({
+      devices,
+      total,
+      totalAll,
+      iosCount,
+      androidCount,
+      offset: start,
+      limit: effectiveLimit,
+    });
   });
 
   app.get('/api/realtime/stream', (req, res) => {
@@ -3002,11 +3128,17 @@ async function startServer() {
     loadMode?: LoadMode;
     wdaBase?: string;
     attribution?: TrafficAttributionInput;
+    precomputedAttributedUrl?: string;
+    precomputedAttribution?: ReturnType<typeof resolveTrafficAttribution>;
+    now?: number;
     skipBroadcast?: boolean;
+    skipLinkVisit?: boolean;
   }): DeviceSession {
-    const now = Date.now();
-    const attributedUrl = appendAttributionToUrl(opts.url, opts.attribution);
-    const attribution = resolveTrafficAttribution(attributedUrl, opts.attribution);
+    const now = opts.now ?? Date.now();
+    const attributedUrl =
+      opts.precomputedAttributedUrl ?? appendAttributionToUrl(opts.url, opts.attribution);
+    const attribution =
+      opts.precomputedAttribution ?? resolveTrafficAttribution(attributedUrl, opts.attribution);
     const session: DeviceSession = {
       id: createSessionId(),
       name: opts.name,
@@ -3036,7 +3168,9 @@ async function startServer() {
       interactions: 0,
     };
     sessions.set(session.id, session);
-    recordLinkVisit(session, attributedUrl, [], 'open', opts.skipBroadcast);
+    if (!opts.skipLinkVisit) {
+      recordLinkVisit(session, attributedUrl, [], 'open', opts.skipBroadcast);
+    }
     return session;
   }
 
@@ -3067,10 +3201,25 @@ async function startServer() {
       req.body?.attribution && typeof req.body.attribution === 'object'
         ? (req.body.attribution as TrafficAttributionInput)
         : undefined;
-    const created: DeviceSession[] = [];
+    const now = Date.now();
+    let createdCount = 0;
+    const previewDevices: DeviceSession[] = [];
+    const hitUrlCounts = new Map<string, { count: number; samples: DeviceSession[] }>();
+
+    const trackBatchHit = (url: string, session: DeviceSession) => {
+      let bucket = hitUrlCounts.get(url);
+      if (!bucket) {
+        bucket = { count: 0, samples: [] };
+        hitUrlCounts.set(url, bucket);
+      }
+      bucket.count += 1;
+      if (bucket.samples.length < 20) {
+        bucket.samples.push(session);
+      }
+    };
 
     if (rawItems) {
-      const capped = rawItems.slice(0, 1500);
+      const capped = rawItems.slice(0, 100_000);
       for (const item of capped) {
         const platform: DevicePlatform = item?.platform === 'ios' ? 'ios' : 'android';
         const spec = getModelSpec(platform, typeof item?.model === 'string' ? item.model : undefined);
@@ -3080,50 +3229,69 @@ async function startServer() {
           item?.attribution && typeof item.attribution === 'object'
             ? (item.attribution as TrafficAttributionInput)
             : batchAttribution;
-        created.push(
-          createDeviceSession({
-            name: `${spec.model} #${sessions.size + 1}`,
-            platform,
-            spec,
-            kind: 'emulated',
-            url,
-            loadMode,
-            attribution: itemAttribution,
-            skipBroadcast: true,
-          })
-        );
+        const s = createDeviceSession({
+          name: `${spec.model} #${sessions.size + 1}`,
+          platform,
+          spec,
+          kind: 'emulated',
+          url,
+          loadMode,
+          attribution: itemAttribution,
+          now,
+          skipBroadcast: true,
+          skipLinkVisit: true,
+        });
+        createdCount += 1;
+        if (previewDevices.length < 200) previewDevices.push(s);
+        trackBatchHit(s.current_url, s);
       }
     } else {
       const rawCount = Number(req.body?.count ?? 1);
-      const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(1500, Math.round(rawCount))) : 1;
+      const count = Number.isFinite(rawCount)
+        ? Math.max(1, Math.min(100_000, Math.round(rawCount)))
+        : 1;
       const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
       const mixModels = Boolean(req.body?.mixModels);
       const url = normalizeUrl(req.body?.url);
       const loadMode: LoadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
       const platformPool = DEVICE_MODELS.filter((m) => m.platform === platform);
       const baseSpec = getModelSpec(platform, req.body?.model);
+      const attributedUrl = appendAttributionToUrl(url, batchAttribution);
+      const attribution = resolveTrafficAttribution(attributedUrl, batchAttribution);
+      const baseIndex = sessions.size;
 
       for (let i = 0; i < count; i++) {
         const spec = mixModels
           ? platformPool[i % platformPool.length] || baseSpec
           : baseSpec;
-        created.push(
-          createDeviceSession({
-            name: `${spec.model} #${sessions.size + 1}`,
-            platform,
-            spec,
-            kind: 'emulated',
-            url,
-            loadMode,
-            attribution: batchAttribution,
-            skipBroadcast: true,
-          })
-        );
+        const s = createDeviceSession({
+          name: `${spec.model} #${baseIndex + i + 1}`,
+          platform,
+          spec,
+          kind: 'emulated',
+          url,
+          loadMode,
+          precomputedAttributedUrl: attributedUrl,
+          precomputedAttribution: attribution,
+          now,
+          skipBroadcast: true,
+          skipLinkVisit: true,
+        });
+        createdCount += 1;
+        if (previewDevices.length < 200) previewDevices.push(s);
+        trackBatchHit(attributedUrl, s);
       }
     }
 
+    for (const [targetUrl, bucket] of hitUrlCounts.entries()) {
+      recordBatchLinkVisit(targetUrl, bucket.count, bucket.samples, 'open');
+    }
+
     broadcastRealtime(true);
-    res.status(201).json({ devices: created });
+    res.status(201).json({
+      devices: createdCount > 200 ? previewDevices.slice(0, 120) : previewDevices,
+      totalDevices: sessions.size,
+    });
   });
 
   app.post('/api/devices/android', (req, res) => {
@@ -3241,7 +3409,9 @@ async function startServer() {
     const url = appendAttributionToUrl(normalizeUrl(req.body?.url), attrInput);
     const resolvedAttr = attrInput ? resolveTrafficAttribution(url, attrInput) : null;
     const canon = canonicalUrl(url);
-    const updated: DeviceSession[] = [];
+    const updatedPreview: DeviceSession[] = [];
+    const totalCount = sessions.size;
+    const trackRecent = totalCount <= 2000;
 
     for (const session of sessions.values()) {
       session.history = session.history.slice(0, session.historyIndex + 1);
@@ -3259,37 +3429,46 @@ async function startServer() {
       session.lastLoadedAt = now;
       session.pageStartedAt = now;
       session.activeBrowseMs = 0;
-      session.lastHeartbeatAt = 0;
+      session.lastHeartbeatAt = now;
       session.scrollPercent = 0;
       session.interactions = 0;
-      session.browserStatus = 'loading';
+      session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
+      session.inFocus = session.kind === 'emulated';
       session.pageTitle = undefined;
 
-      if (isSessionAiBrowseEnabled(session.id)) {
-        aiSessionGivenUrls.set(session.id, canon);
+      if (trackRecent) {
+        if (isSessionAiBrowseEnabled(session.id)) {
+          aiSessionGivenUrls.set(session.id, canon);
+        }
+        const recent = sessionRecentUrls.get(session.id) || [];
+        if (recent[recent.length - 1] !== canon) {
+          sessionRecentUrls.set(session.id, [...recent.slice(-7), canon]);
+        }
+      } else {
+        aiSessionGivenUrls.delete(session.id);
       }
       lastClientFrameBeatAt.delete(session.id);
+      aiClaimedUrls.delete(session.id);
 
-      const existingClaim = aiClaimedUrls.get(session.id);
-      if (existingClaim && canonicalUrl(existingClaim.url) === canon) {
-        aiClaimedUrls.delete(session.id);
+      if (updatedPreview.length < 200) {
+        updatedPreview.push(session);
       }
-      const recent = sessionRecentUrls.get(session.id) || [];
-      if (recent[recent.length - 1] !== canon) {
-        sessionRecentUrls.set(session.id, [...recent.slice(-7), canon]);
-      }
+    }
 
-      recordLinkVisit(session, url, session.detectedTrackers || [], 'open', true);
-      updated.push(session);
+    if (totalCount > 0) {
+      recordBatchLinkVisit(url, totalCount, updatedPreview, 'open');
     }
 
     if (aiSessionActive && isSafeExternalHttpUrl(url)) {
       void ensureSiteLinksDiscovered(canon);
     }
 
-    updated.sort((a, b) => a.createdAt - b.createdAt);
     broadcastRealtime(true);
-    res.json({ ok: true, devices: updated });
+    res.json({
+      ok: true,
+      devices: totalCount > 200 ? updatedPreview.slice(0, 120) : updatedPreview,
+      totalDevices: totalCount,
+    });
   });
 
   app.post('/api/sessions/:id/mode', (req, res) => {
@@ -3495,21 +3674,35 @@ async function startServer() {
     }
 
     for (const session of sessions.values()) {
-      const evalRes = evaluateDeviceMemory({
-        sample: session.latestResource,
-        lastCacheClearAt: session.memoryGuard?.lastCacheClearAt,
-        lastSoftRefreshAt: session.memoryGuard?.lastSoftRefreshAt,
-        now,
-      });
-      if (evalRes.action === 'soft_refresh') {
-        const res = applySessionMemoryMitigation(session, 'soft_refresh', evalRes.reason, now);
-        softRefreshed += 1;
-        trimmedItems += res.trimmed;
-      } else if (evalRes.action === 'clear_cache') {
-        const res = applySessionMemoryMitigation(session, 'clear_cache', evalRes.reason, now);
-        clearedCaches += 1;
-        trimmedItems += res.trimmed;
-      } else if (aggressive || sessions.size >= 500) {
+      const hasHeavyState = Boolean(
+        session.latestResource ||
+          (session.resourceHistory && session.resourceHistory.length > 0) ||
+          session.history.length > 5 ||
+          session.lastFramePng ||
+          (session.leadEvents && session.leadEvents.length > 12)
+      );
+      if (!hasHeavyState) continue;
+
+      if (session.latestResource) {
+        const evalRes = evaluateDeviceMemory({
+          sample: session.latestResource,
+          lastCacheClearAt: session.memoryGuard?.lastCacheClearAt,
+          lastSoftRefreshAt: session.memoryGuard?.lastSoftRefreshAt,
+          now,
+        });
+        if (evalRes.action === 'soft_refresh') {
+          const res = applySessionMemoryMitigation(session, 'soft_refresh', evalRes.reason, now);
+          softRefreshed += 1;
+          trimmedItems += res.trimmed;
+          continue;
+        } else if (evalRes.action === 'clear_cache') {
+          const res = applySessionMemoryMitigation(session, 'clear_cache', evalRes.reason, now);
+          clearedCaches += 1;
+          trimmedItems += res.trimmed;
+          continue;
+        }
+      }
+      if (aggressive || sessions.size >= 500) {
         trimmedItems += trimNonEssentialDeviceState(session);
       }
     }
@@ -3874,7 +4067,8 @@ async function startServer() {
       limit: req.body?.limit ?? null,
     };
 
-    const targets = Array.from(sessions.values());
+    const allTargets = Array.from(sessions.values());
+    const targets = allTargets.slice(0, 200);
     const results: ScrapeDeviceResult[] = new Array(targets.length);
     const CONCURRENCY = 8;
     let cursor = 0;
@@ -4662,7 +4856,7 @@ async function startServer() {
     const rawTargets = Array.isArray(req.body?.devices) ? req.body.devices : [];
     const urlsToWarm = new Set<string>();
 
-    for (const item of rawTargets.slice(0, 1500)) {
+    for (const item of rawTargets.slice(0, 2000)) {
       if (!item || typeof item.url !== 'string') continue;
       const sid = typeof item.sessionId === 'string' ? item.sessionId.trim() : '';
       const rawUrl = normalizeUrl(item.url);
@@ -4688,9 +4882,10 @@ async function startServer() {
       }
     }
 
+    const seedPerSessionAi = sessions.size <= 2000;
     for (const session of sessions.values()) {
       if (session.kind !== 'emulated') continue;
-      if (scope === 'all' && !aiSessionGivenUrls.has(session.id)) {
+      if (seedPerSessionAi && scope === 'all' && !aiSessionGivenUrls.has(session.id)) {
         aiSessionGivenUrls.set(session.id, canonicalUrl(session.current_url));
         if (!bgNextActionAt.has(session.id)) {
           bgNextActionAt.set(session.id, startedAt + randomInt(400, 1800));
@@ -4701,6 +4896,9 @@ async function startServer() {
         if (isSafeExternalHttpUrl(url)) {
           urlsToWarm.add(url);
         }
+      }
+      if ((!seedPerSessionAi || scope !== 'all') && urlsToWarm.size >= 40) {
+        break;
       }
     }
 
@@ -4904,6 +5102,7 @@ async function startServer() {
 
   let bgDiscoveryInFlight = 0;
   let bgCursor = 0;
+  let bgScrollCursor = 0;
 
   function runServerBackgroundBrowseTick() {
     if (sessions.size === 0) return;
@@ -4925,18 +5124,17 @@ async function startServer() {
 
     const CLIENT_FOREGROUND_GRACE_MS = 4200;
     const INITIAL_LOAD_GRACE_MS = 1600;
+    const largeFleet = eligible.length > 500;
     let backgroundUpdated = false;
-    const backgroundQueue: DeviceSession[] = [];
+    const deltaByUrl = new Map<string, number>();
 
     for (const session of eligible) {
       const lastClientBeat = lastClientFrameBeatAt.get(session.id) || 0;
       const clientDriving = lastClientBeat > 0 && now - lastClientBeat < CLIENT_FOREGROUND_GRACE_MS;
       if (clientDriving) {
-        bgStepLastTickAt.delete(session.id);
         continue;
       }
       if (lastClientBeat === 0 && now - (session.lastLoadedAt || 0) < INITIAL_LOAD_GRACE_MS) {
-        // Still mark emulated sessions online immediately so opened devices always appear ON
         if (session.browserStatus === 'loading') {
           session.browserStatus = 'browsing';
           session.inFocus = true;
@@ -4946,10 +5144,7 @@ async function startServer() {
         continue;
       }
 
-      const prevRefAt = Math.max(
-        bgStepLastTickAt.get(session.id) || 0,
-        session.lastHeartbeatAt || 0
-      );
+      const prevRefAt = session.lastHeartbeatAt || 0;
       const deltaMs =
         session.browserStatus === 'browsing' && prevRefAt > 0
           ? Math.max(0, Math.min(now - prevRefAt, 6000))
@@ -4958,211 +5153,235 @@ async function startServer() {
       if (deltaMs > 0) {
         session.activeBrowseMs += deltaMs;
         session.totalBrowseMs += deltaMs;
-        const hit = linkHits.get(session.current_url);
-        if (hit) {
-          hit.totalBrowseMs += deltaMs;
-          hit.lastActiveAt = now;
-        } else {
-          linkHits.set(session.current_url, {
-            totalHits: 1,
-            totalBrowseMs: deltaMs,
-            lastActiveAt: now,
-            trackers: session.detectedTrackers || [],
-          });
-        }
+        deltaByUrl.set(session.current_url, (deltaByUrl.get(session.current_url) || 0) + deltaMs);
       }
 
-      if (
-        !session.hasGoogleTag &&
-        session.detectedTrackers?.some((t) =>
-          /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i.test(
-            t.provider
-          )
-        )
-      ) {
+      if (!session.hasGoogleTag && hasAnalyticsProvider(session.detectedTrackers)) {
         session.hasGoogleTag = true;
       }
 
       session.browserStatus = 'browsing';
       session.inFocus = true;
       session.lastHeartbeatAt = now;
-      bgStepLastTickAt.set(session.id, now);
       backgroundUpdated = true;
+    }
 
-      if (now >= (bgNextActionAt.get(session.id) || 0)) {
-        if (isSessionAiBrowseEnabled(session.id)) {
-          backgroundQueue.push(session);
+    for (const [targetUrl, deltaMs] of deltaByUrl.entries()) {
+      const hit = linkHits.get(targetUrl);
+      if (hit) {
+        hit.totalBrowseMs += deltaMs;
+        hit.lastActiveAt = now;
+      } else {
+        linkHits.set(targetUrl, {
+          totalHits: 1,
+          totalBrowseMs: deltaMs,
+          lastActiveAt: now,
+          trackers: [],
+        });
+      }
+    }
+
+    // Advance slow keep-alive scroll & AI browse actions in a bounded O(1) slice per tick
+    const maxScrollSlice = largeFleet ? Math.min(eligible.length, 600) : eligible.length;
+    const scrollStart = largeFleet ? bgScrollCursor % eligible.length : 0;
+    if (largeFleet) {
+      bgScrollCursor = (scrollStart + maxScrollSlice) % eligible.length;
+    }
+
+    const aiStepsBudget = 60;
+    let aiStepsTaken = 0;
+
+    for (let offsetIdx = 0; offsetIdx < maxScrollSlice; offsetIdx++) {
+      const session = eligible[(scrollStart + offsetIdx) % eligible.length];
+      const lastClientBeat = lastClientFrameBeatAt.get(session.id) || 0;
+      if (lastClientBeat > 0 && now - lastClientBeat < CLIENT_FOREGROUND_GRACE_MS) continue;
+      if (lastClientBeat === 0 && now - (session.lastLoadedAt || 0) < INITIAL_LOAD_GRACE_MS) continue;
+
+      if (isSessionAiBrowseEnabled(session.id)) {
+        if (aiStepsTaken < aiStepsBudget && now >= (bgNextActionAt.get(session.id) || 0)) {
+          // Run full AI browse step on a round-robin slice
+          const aiIdxSession = largeFleet
+            ? eligible[(bgCursor++) % eligible.length]
+            : session;
+          if (!isSessionAiBrowseEnabled(aiIdxSession.id)) continue;
+          aiStepsTaken += 1;
+
+          const curUrl = canonicalUrl(aiIdxSession.current_url);
+          const givenUrl = aiSessionGivenUrls.get(aiIdxSession.id) || curUrl;
+          let givenHost = '';
+          try {
+            givenHost = normalizeHost(new URL(givenUrl).hostname);
+          } catch {
+            givenHost = '';
+          }
+
+          if (
+            bgDiscoveryInFlight < 3 &&
+            givenHost &&
+            !siteKnownLinks.has(givenHost) &&
+            isSafeExternalHttpUrl(givenUrl)
+          ) {
+            bgDiscoveryInFlight += 1;
+            void ensureSiteLinksDiscovered(givenUrl).finally(() => {
+              bgDiscoveryInFlight = Math.max(0, bgDiscoveryInFlight - 1);
+            });
+          }
+
+          const links = getSiteLinksForUrl(givenHost, curUrl);
+          const cachedSignals = sitePageSignals.get(curUrl) || sitePageSignals.get(givenUrl);
+          const ctas = cachedSignals?.ctas || [];
+          const forms = cachedSignals?.forms || [];
+          const hasCtaClick = Boolean(aiIdxSession.leadEvents?.some((ev) => ev.type === 'cta_click'));
+
+          const prevStep = sessionPageSteps.get(aiIdxSession.id);
+          const stepsOnPage = prevStep && prevStep.url === curUrl ? prevStep.steps + 1 : 1;
+          if (!largeFleet || stepsOnPage <= 8) {
+            sessionPageSteps.set(aiIdxSession.id, { url: curUrl, steps: stepsOnPage });
+          }
+
+          const basePlan = buildNaturalBrowsePlan({
+            sessionId: aiIdxSession.id,
+            instruction: aiSessionInstruction,
+            url: curUrl,
+            givenUrl,
+            title: aiIdxSession.pageTitle || sitePageTitles.get(curUrl) || '',
+            scrollPercent: aiIdxSession.scrollPercent,
+            historyDepth: aiIdxSession.historyIndex,
+            links,
+            stepsOnPage,
+            leadStage: aiIdxSession.leadStage,
+            hasCtaClick,
+            ctas,
+            forms,
+          });
+
+          const coordinated = assignSeparatePageForPhone(
+            aiIdxSession.id,
+            curUrl,
+            givenUrl,
+            links,
+            basePlan,
+            stepsOnPage,
+            aiIdxSession.scrollPercent
+          );
+
+          const actionsToRun = coordinated.actions.slice(0, 2);
+          let didNavigate = false;
+          let nextDelayMs = randomInt(2000, 3800);
+
+          for (const act of actionsToRun) {
+            if (act.type === 'scroll') {
+              const rawDy = act.dy ?? 180;
+              const rawDelta = Math.round((rawDy / 1400) * 100);
+              const deltaPct =
+                rawDelta === 0 && rawDy !== 0 ? (rawDy > 0 ? 10 : -10) : rawDelta;
+              aiIdxSession.scrollPercent = Math.max(
+                0,
+                Math.min(100, aiIdxSession.scrollPercent + deltaPct)
+              );
+              aiIdxSession.interactions += 1;
+            } else if (act.type === 'pause') {
+              aiIdxSession.interactions += 1;
+            } else if (act.type === 'click_cta') {
+              applyLeadEventToSession(
+                aiIdxSession,
+                {
+                  type: 'cta_click',
+                  label: act.label || 'Lead CTA',
+                  url: act.targetUrl || aiIdxSession.current_url,
+                },
+                now
+              );
+              aiIdxSession.interactions += 1;
+              if (act.targetUrl && canonicalUrl(act.targetUrl) !== curUrl) {
+                navigateSessionInBackground(aiIdxSession, act.targetUrl, now, act.label);
+                didNavigate = true;
+                break;
+              }
+            } else if (act.type === 'start_form') {
+              applyLeadEventToSession(
+                aiIdxSession,
+                {
+                  type: 'form_start',
+                  label: act.label || 'Lead form',
+                  url: aiIdxSession.current_url,
+                },
+                now
+              );
+              aiIdxSession.interactions += 1;
+            } else if (act.type === 'submit_lead') {
+              applyLeadEventToSession(
+                aiIdxSession,
+                {
+                  type: 'generate_lead',
+                  label: act.label || 'Lead form',
+                  url: aiIdxSession.current_url,
+                  contact: act.label ? { formName: act.label } : undefined,
+                },
+                now
+              );
+              aiIdxSession.interactions += 1;
+            } else if (act.type === 'click_link' && act.targetUrl) {
+              const matchedLink = links.find((l) => canonicalUrl(l.href) === canonicalUrl(act.targetUrl || ''));
+              navigateSessionInBackground(aiIdxSession, act.targetUrl, now, matchedLink?.text);
+              didNavigate = true;
+              break;
+            } else if (act.type === 'back') {
+              if (aiIdxSession.historyIndex > 0) {
+                aiIdxSession.historyIndex -= 1;
+                const backUrl = canonicalUrl(aiIdxSession.history[aiIdxSession.historyIndex]);
+                aiIdxSession.current_url = backUrl;
+                aiIdxSession.lastLoadedAt = now;
+                aiIdxSession.pageStartedAt = now;
+                aiIdxSession.activeBrowseMs = 0;
+                aiIdxSession.scrollPercent = 0;
+                aiIdxSession.interactions = 1;
+                aiIdxSession.browserStatus = 'browsing';
+                aiIdxSession.inFocus = true;
+                aiIdxSession.lastHeartbeatAt = now;
+                aiIdxSession.pageTitle = sitePageTitles.get(backUrl) || aiIdxSession.pageTitle;
+                sessionPageSteps.set(aiIdxSession.id, { url: backUrl, steps: 0 });
+                recordLinkVisit(aiIdxSession, backUrl, aiIdxSession.detectedTrackers || [], 'open', true);
+              } else {
+                navigateSessionInBackground(aiIdxSession, givenUrl, now);
+              }
+              didNavigate = true;
+              break;
+            }
+            if (act.pauseMs) {
+              nextDelayMs = Math.max(1800, Math.min(4500, act.pauseMs));
+            }
+          }
+
+          if (didNavigate) {
+            nextDelayMs = randomInt(2200, 3600);
+          }
+          maybeAutoQualifySession(aiIdxSession, now);
+          if (!largeFleet) {
+            bgNextActionAt.set(aiIdxSession.id, now + nextDelayMs);
+          }
         } else {
-          // Always-on slow up-and-down keep-alive scroll even when full AI navigation isn't active
+          // For other AI-enabled phones in massive fleets, still advance slow up-and-down reading scroll
           let dir = bgScrollDirections.get(session.id) ?? 1;
           if (session.scrollPercent >= 96) dir = -1;
           else if (session.scrollPercent <= 4) dir = 1;
           bgScrollDirections.set(session.id, dir);
-          const stepPct = randomInt(4, 7);
+          const stepPct = largeFleet ? randomInt(6, 11) : randomInt(4, 7);
           session.scrollPercent = Math.max(0, Math.min(100, session.scrollPercent + dir * stepPct));
           session.interactions += 1;
+        }
+      } else if (largeFleet || now >= (bgNextActionAt.get(session.id) || 0)) {
+        // Always-on slow up-and-down keep-alive scroll even when full AI navigation isn't active
+        let dir = bgScrollDirections.get(session.id) ?? 1;
+        if (session.scrollPercent >= 96) dir = -1;
+        else if (session.scrollPercent <= 4) dir = 1;
+        bgScrollDirections.set(session.id, dir);
+        const stepPct = largeFleet ? randomInt(6, 11) : randomInt(4, 7);
+        session.scrollPercent = Math.max(0, Math.min(100, session.scrollPercent + dir * stepPct));
+        session.interactions += 1;
+        if (!largeFleet) {
           bgNextActionAt.set(session.id, now + randomInt(2400, 3800));
         }
-      }
-    }
-
-    if (backgroundQueue.length > 0) {
-      const maxStepsThisTick = Math.min(backgroundQueue.length, 60);
-      const startOffset = bgCursor % backgroundQueue.length;
-      bgCursor = (startOffset + maxStepsThisTick) % Math.max(1, backgroundQueue.length);
-
-      for (let idx = 0; idx < maxStepsThisTick; idx++) {
-        const session = backgroundQueue[(startOffset + idx) % backgroundQueue.length];
-        const curUrl = canonicalUrl(session.current_url);
-        const givenUrl = aiSessionGivenUrls.get(session.id) || curUrl;
-        let givenHost = '';
-        try {
-          givenHost = normalizeHost(new URL(givenUrl).hostname);
-        } catch {
-          givenHost = '';
-        }
-
-        if (
-          bgDiscoveryInFlight < 3 &&
-          givenHost &&
-          !siteKnownLinks.has(givenHost) &&
-          isSafeExternalHttpUrl(givenUrl)
-        ) {
-          bgDiscoveryInFlight += 1;
-          void ensureSiteLinksDiscovered(givenUrl).finally(() => {
-            bgDiscoveryInFlight = Math.max(0, bgDiscoveryInFlight - 1);
-          });
-        }
-
-        const links = getSiteLinksForUrl(givenHost, curUrl);
-        const cachedSignals = sitePageSignals.get(curUrl) || sitePageSignals.get(givenUrl);
-        const ctas = cachedSignals?.ctas || [];
-        const forms = cachedSignals?.forms || [];
-        const hasCtaClick = Boolean(session.leadEvents?.some((ev) => ev.type === 'cta_click'));
-
-        const prevStep = sessionPageSteps.get(session.id);
-        const stepsOnPage = prevStep && prevStep.url === curUrl ? prevStep.steps + 1 : 1;
-        sessionPageSteps.set(session.id, { url: curUrl, steps: stepsOnPage });
-
-        const basePlan = buildNaturalBrowsePlan({
-          sessionId: session.id,
-          instruction: aiSessionInstruction,
-          url: curUrl,
-          givenUrl,
-          title: session.pageTitle || sitePageTitles.get(curUrl) || '',
-          scrollPercent: session.scrollPercent,
-          historyDepth: session.historyIndex,
-          links,
-          stepsOnPage,
-          leadStage: session.leadStage,
-          hasCtaClick,
-          ctas,
-          forms,
-        });
-
-        const coordinated = assignSeparatePageForPhone(
-          session.id,
-          curUrl,
-          givenUrl,
-          links,
-          basePlan,
-          stepsOnPage,
-          session.scrollPercent
-        );
-
-        const actionsToRun = coordinated.actions.slice(0, 2);
-        let didNavigate = false;
-        let nextDelayMs = randomInt(2000, 3800);
-
-        for (const act of actionsToRun) {
-          if (act.type === 'scroll') {
-            const rawDy = act.dy ?? 180;
-            const rawDelta = Math.round((rawDy / 1400) * 100);
-            const deltaPct =
-              rawDelta === 0 && rawDy !== 0 ? (rawDy > 0 ? 10 : -10) : rawDelta;
-            session.scrollPercent = Math.max(
-              0,
-              Math.min(100, session.scrollPercent + deltaPct)
-            );
-            session.interactions += 1;
-          } else if (act.type === 'pause') {
-            session.interactions += 1;
-          } else if (act.type === 'click_cta') {
-            applyLeadEventToSession(
-              session,
-              {
-                type: 'cta_click',
-                label: act.label || 'Lead CTA',
-                url: act.targetUrl || session.current_url,
-              },
-              now
-            );
-            session.interactions += 1;
-            if (act.targetUrl && canonicalUrl(act.targetUrl) !== curUrl) {
-              navigateSessionInBackground(session, act.targetUrl, now, act.label);
-              didNavigate = true;
-              break;
-            }
-          } else if (act.type === 'start_form') {
-            applyLeadEventToSession(
-              session,
-              {
-                type: 'form_start',
-                label: act.label || 'Lead form',
-                url: session.current_url,
-              },
-              now
-            );
-            session.interactions += 1;
-          } else if (act.type === 'submit_lead') {
-            applyLeadEventToSession(
-              session,
-              {
-                type: 'generate_lead',
-                label: act.label || 'Lead form',
-                url: session.current_url,
-                contact: act.label ? { formName: act.label } : undefined,
-              },
-              now
-            );
-            session.interactions += 1;
-          } else if (act.type === 'click_link' && act.targetUrl) {
-            const matchedLink = links.find((l) => canonicalUrl(l.href) === canonicalUrl(act.targetUrl || ''));
-            navigateSessionInBackground(session, act.targetUrl, now, matchedLink?.text);
-            didNavigate = true;
-            break;
-          } else if (act.type === 'back') {
-            if (session.historyIndex > 0) {
-              session.historyIndex -= 1;
-              const backUrl = canonicalUrl(session.history[session.historyIndex]);
-              session.current_url = backUrl;
-              session.lastLoadedAt = now;
-              session.pageStartedAt = now;
-              session.activeBrowseMs = 0;
-              session.scrollPercent = 0;
-              session.interactions = 1;
-              session.browserStatus = 'browsing';
-              session.inFocus = true;
-              session.lastHeartbeatAt = now;
-              session.pageTitle = sitePageTitles.get(backUrl) || session.pageTitle;
-              sessionPageSteps.set(session.id, { url: backUrl, steps: 0 });
-              recordLinkVisit(session, backUrl, session.detectedTrackers || [], 'open', true);
-            } else {
-              navigateSessionInBackground(session, givenUrl, now);
-            }
-            didNavigate = true;
-            break;
-          }
-          if (act.pauseMs) {
-            nextDelayMs = Math.max(1800, Math.min(4500, act.pauseMs));
-          }
-        }
-
-        if (didNavigate) {
-          nextDelayMs = randomInt(2200, 3600);
-        }
-        maybeAutoQualifySession(session, now);
-        bgNextActionAt.set(session.id, now + nextDelayMs);
       }
     }
 
@@ -5180,6 +5399,10 @@ async function startServer() {
   let searchTickCounter = 0;
   setInterval(() => {
     if (sseClients.size === 0) return;
+    if (sessions.size > 1000) {
+      broadcastRealtime();
+      return;
+    }
     const now = Date.now();
     let hasLiveOrTransition = false;
     for (const session of sessions.values()) {

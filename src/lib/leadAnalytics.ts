@@ -680,6 +680,16 @@ export function computeLeadAnalytics(
     { acquired: number; qualified: number; browseMsSum: number; scoreSum: number }
   >();
 
+  const displayUrlCache = new Map<string, string>();
+  const getCachedDisplayUrl = (raw: string): string => {
+    let cached = displayUrlCache.get(raw);
+    if (cached === undefined) {
+      cached = cleanDisplayUrl(raw);
+      displayUrlCache.set(raw, cached);
+    }
+    return cached;
+  };
+
   for (const session of sessionsIterable) {
     totalUsers += 1;
     const { status, pendingMs } = getStatus(session, now);
@@ -773,8 +783,8 @@ export function computeLeadAnalytics(
           source: sessAttr.source,
           medium: sessAttr.medium,
           campaign: sessAttr.campaign || '(not set)',
-          landingUrl: cleanDisplayUrl(session.landingUrl || session.history[0] || session.current_url),
-          conversionUrl: cleanDisplayUrl(session.current_url),
+          landingUrl: getCachedDisplayUrl(session.landingUrl || session.history[0] || session.current_url),
+          conversionUrl: getCachedDisplayUrl(session.current_url),
           browseMs,
           scrollPercent: session.scrollPercent,
           interactions: session.interactions,
@@ -852,7 +862,7 @@ export function computeLeadAnalytics(
     if (hasQualified) tAcc.qualifiedLeads += 1;
 
     // Landing page bucket
-    const landingUrl = cleanDisplayUrl(session.landingUrl || session.history[0] || session.current_url);
+    const landingUrl = getCachedDisplayUrl(session.landingUrl || session.history[0] || session.current_url);
     let lAcc = landingMap.get(landingUrl);
     if (!lAcc) {
       lAcc = {

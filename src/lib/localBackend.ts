@@ -555,9 +555,32 @@ function extractScrapeData(html: string, spec: ScrapeSpec): unknown {
 export const localBackend = {
   getModels: async () => ({ models: DEVICE_MODELS }),
 
-  getSessions: async () => ({
-    devices: Array.from(sessions.values()).sort((a, b) => a.createdAt - b.createdAt),
-  }),
+  getSessions: async (opts?: { offset?: number; limit?: number; platform?: 'all' | DevicePlatform }) => {
+    const all = Array.from(sessions.values()).sort((a, b) => a.createdAt - b.createdAt);
+    let iosCount = 0;
+    let androidCount = 0;
+    for (const s of all) {
+      if (s.platform === 'ios') iosCount += 1;
+      else androidCount += 1;
+    }
+    const platformFilter = opts?.platform || 'all';
+    const filtered =
+      platformFilter === 'all' ? all : all.filter((s) => s.platform === platformFilter);
+    const offset = typeof opts?.offset === 'number' ? Math.max(0, Math.floor(opts.offset)) : 0;
+    const limit =
+      typeof opts?.limit === 'number'
+        ? Math.max(1, Math.min(2000, Math.floor(opts.limit)))
+        : filtered.length;
+    return {
+      devices: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      totalAll: all.length,
+      iosCount,
+      androidCount,
+      offset,
+      limit,
+    };
+  },
 
   getRealtimeSnapshot: async () => buildSnapshot(),
 
@@ -608,7 +631,7 @@ export const localBackend = {
     };
     sessions.set(device.id, device);
     recordVisit(device, url, 'open');
-    persist();
+    if (sessions.size <= 1500) persist();
     return { device };
   },
 
@@ -627,7 +650,7 @@ export const localBackend = {
       loadMode?: LoadMode;
       attribution?: TrafficAttributionInput;
     }>;
-  }): Promise<{ devices: DeviceSession[] }> => {
+  }): Promise<{ devices: DeviceSession[]; totalDevices?: number }> => {
     const created: DeviceSession[] = [];
     const now = Date.now();
     const pushDevice = (
@@ -666,17 +689,17 @@ export const localBackend = {
       };
       sessions.set(device.id, device);
       recordVisit(device, url, 'open');
-      created.push(device);
+      if (created.length < 200) created.push(device);
     };
 
     if (Array.isArray(body.devices)) {
-      for (const item of body.devices.slice(0, 1500)) {
+      for (const item of body.devices.slice(0, 100_000)) {
         const platform: DevicePlatform = item.platform === 'ios' ? 'ios' : 'android';
         const spec = getModelSpec(platform, item.model);
         pushDevice(platform, spec, normalizeUrl(item.url), item.attribution || body.attribution);
       }
     } else {
-      const count = Math.max(1, Math.min(1500, Math.round(body.count ?? 1)));
+      const count = Math.max(1, Math.min(100_000, Math.round(body.count ?? 1)));
       const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
       const pool = DEVICE_MODELS.filter((m) => m.platform === platform);
       const baseSpec = getModelSpec(platform, body.model);
@@ -686,8 +709,8 @@ export const localBackend = {
         pushDevice(platform, spec, url, body.attribution);
       }
     }
-    persist();
-    return { devices: created };
+    if (sessions.size <= 1500) persist();
+    return { devices: created, totalDevices: sessions.size };
   },
 
   addAndroidReal: async (): Promise<{ device: DeviceSession }> => {
@@ -713,7 +736,7 @@ export const localBackend = {
       linkHits.clear();
       recentHits.length = 0;
     }
-    persist();
+    if (sessions.size <= 1500) persist();
     return { ok: true };
   },
 
@@ -739,11 +762,11 @@ export const localBackend = {
       device.pageTitle = undefined;
       resetPage(device, now);
       recordVisit(device, url, 'open');
-      updated.push(device);
+      if (updated.length < 200) updated.push(device);
     }
     updated.sort((a, b) => a.createdAt - b.createdAt);
-    persist();
-    return { ok: true, devices: updated };
+    if (sessions.size <= 1500) persist();
+    return { ok: true, devices: updated, totalDevices: sessions.size };
   },
 
   navigate: async (

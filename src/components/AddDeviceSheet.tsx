@@ -99,7 +99,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
     setError(null);
     setSubmitting(true);
     const safeCount =
-      kind === 'emulated' ? Math.max(1, Math.min(1200, Math.round(count || 1))) : 1;
+      kind === 'emulated' ? Math.max(1, Math.min(100_000, Math.round(count || 1))) : 1;
     const selectedPreset = TRAFFIC_SOURCE_PRESETS.find((p) => p.id === trafficPreset);
     const attribution: TrafficAttributionInput | undefined =
       selectedPreset && selectedPreset.id !== 'direct'
@@ -298,7 +298,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   Devices to launch
                 </label>
                 <span className="text-[11px] font-mono text-neutral-400 dark:text-neutral-500">
-                  1 – 1200
+                  1 – 100,000
                 </span>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -306,15 +306,15 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   id="device-count-input"
                   type="number"
                   min={1}
-                  max={1200}
+                  max={100_000}
                   value={count}
                   onChange={(e) => {
                     const n = parseInt(e.target.value, 10);
-                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(1200, n)) : 1);
+                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(100_000, n)) : 1);
                   }}
-                  className="w-24 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+                  className="w-28 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
                 />
-                {[1, 25, 100, 250, 500, 1000].map((presetQty) => (
+                {[1, 25, 100, 1000, 10_000, 50_000].map((presetQty) => (
                   <button
                     key={presetQty}
                     type="button"
@@ -325,7 +325,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                         : 'bg-neutral-50 dark:bg-[#0b0e14] border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
                     }`}
                   >
-                    {presetQty}
+                    {presetQty.toLocaleString()}
                   </button>
                 ))}
               </div>

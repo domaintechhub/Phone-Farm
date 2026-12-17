@@ -52,6 +52,9 @@ import { ScreenshotModal } from './components/ScreenshotModal.tsx';
 import { BridgePanel } from './components/BridgePanel.tsx';
 
 const MAX_LIVE_FRAMES = 12;
+const VIRTUAL_THRESHOLD = 180;
+const WINDOW_PAGE_SIZE = 48;
+const MAX_VIRTUAL_CONTAINER_PX = 6_000_000;
 
 function purgeStaleParentFrameStorage(activeSessionIds: Set<string>): void {
   try {
@@ -162,6 +165,45 @@ export default function App() {
   });
   const [workspaceOsView, setWorkspaceOsView] = useState<{ mode: DeviceOsScreen; nonce: number } | null>(null);
   const [stopAiNonce, setStopAiNonce] = useState(0);
+  const [fleetCounts, setFleetCounts] = useState<{ total: number; ios: number; android: number }>({
+    total: 0,
+    ios: 0,
+    android: 0,
+  });
+  const fleetCountsRef = useRef(fleetCounts);
+  fleetCountsRef.current = fleetCounts;
+
+  const defaultBulkOsScreenRef = useRef<DeviceOsScreen>('browser');
+  const windowCacheRef = useRef<Map<string, DeviceSession[]>>(new Map());
+  const windowInFlightRef = useRef<Map<string, Promise<DeviceSession[]>>>(new Map());
+  const [windowCacheVersion, setWindowCacheVersion] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
+  const [windowRange, setWindowRange] = useState<{
+    startIndex: number;
+    endIndex: number;
+    innerTop: number;
+    containerHeight: number;
+    compressionRatio: number;
+    cols: number;
+    rowStride: number;
+    totalScrollableVirtualPx: number;
+    maxRelScroll: number;
+  }>({
+    startIndex: 0,
+    endIndex: 18,
+    innerTop: 0,
+    containerHeight: 0,
+    compressionRatio: 1,
+    cols: 3,
+    rowStride: 584,
+    totalScrollableVirtualPx: 0,
+    maxRelScroll: 0,
+  });
+  const virtualGridOuterRef = useRef<HTMLDivElement | null>(null);
+  const [jumpInputValue, setJumpInputValue] = useState('1');
+
   const initialHomeDeviceIdsRef = useRef<Set<string>>(new Set());
   const initialBrowserDeviceIdsRef = useRef<Set<string>>(new Set());
   const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
@@ -214,12 +256,32 @@ export default function App() {
     }, 3500);
   }, []);
 
+  const invalidateWindowCache = useCallback(() => {
+    windowCacheRef.current.clear();
+    windowInFlightRef.current.clear();
+    setWindowCacheVersion((v) => v + 1);
+  }, []);
+
+  const applySessionResponseCounts = useCallback(
+    (res: { devices: DeviceSession[]; totalAll?: number; iosCount?: number; androidCount?: number }) => {
+      const list = res.devices || [];
+      const fallbackIos = list.filter((d) => d.platform === 'ios').length;
+      const fallbackAndroid = list.length - fallbackIos;
+      const total = typeof res.totalAll === 'number' ? res.totalAll : list.length;
+      const ios = typeof res.iosCount === 'number' ? res.iosCount : fallbackIos;
+      const android = typeof res.androidCount === 'number' ? res.androidCount : fallbackAndroid;
+      setFleetCounts({ total, ios, android });
+      return total;
+    },
+    []
+  );
+
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
     try {
       const [modelsRes, sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
         api.getModels(),
-        api.getSessions(),
+        api.getSessions({ offset: 0, limit: 200 }),
         api.getRealtimeSnapshot(),
         api.aiStatus().catch(() => ({
           active: false,
@@ -229,6 +291,8 @@ export default function App() {
         })),
       ]);
       const loadedDevices = sessionsRes.devices || [];
+      applySessionResponseCounts(sessionsRes);
+      invalidateWindowCache();
       setModels(modelsRes.models || []);
       setDevices(loadedDevices);
       setRealtime(snapshotRes);
@@ -240,14 +304,16 @@ export default function App() {
         }
       }
       setServerAutoBrowseIds(new Set(aiStatusRes.activeDeviceIds || []));
-      purgeStaleParentFrameStorage(new Set(loadedDevices.map((d) => d.id)));
+      if ((sessionsRes.totalAll ?? loadedDevices.length) <= 300) {
+        purgeStaleParentFrameStorage(new Set(loadedDevices.map((d) => d.id)));
+      }
       setWorkspaceError(null);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Failed to load devices');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applySessionResponseCounts, invalidateWindowCache]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -259,11 +325,13 @@ export default function App() {
       if (document.visibilityState !== 'visible') return;
       try {
         const [sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
-          api.getSessions(),
+          api.getSessions({ offset: 0, limit: 200 }),
           api.getRealtimeSnapshot(),
           api.aiStatus().catch(() => null),
         ]);
         if (sessionsRes?.devices) {
+          applySessionResponseCounts(sessionsRes);
+          invalidateWindowCache();
           setDevices(sessionsRes.devices);
         }
         if (snapshotRes) {
@@ -280,7 +348,7 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', syncOnReturn);
     return () => document.removeEventListener('visibilitychange', syncOnReturn);
-  }, [endpointVersion]);
+  }, [endpointVersion, applySessionResponseCounts, invalidateWindowCache]);
 
   // Reconnect the event stream when the API endpoint changes.
   useEffect(() => {
@@ -382,9 +450,9 @@ export default function App() {
   }, [endpointVersion, applyMitigationDispatches]);
 
   // Memory monitoring loop: processes server memoryGuard directives, checks device samples,
-  // adapts live iframe budget for 1000+ concurrent devices, and triggers server sweeps under pressure.
+  // adapts live iframe budget for 50,000+ concurrent devices, and triggers server sweeps under pressure.
   const devicesLengthRef = useRef(0);
-  devicesLengthRef.current = devices.length;
+  devicesLengthRef.current = Math.max(fleetCounts.total, devices.length);
 
   useEffect(() => {
     let lastSweepAt = 0;
@@ -410,7 +478,7 @@ export default function App() {
     runCheck();
     const timer = window.setInterval(runCheck, 5000);
     return () => window.clearInterval(timer);
-  }, [devices.length]);
+  }, [devices.length, fleetCounts.total]);
 
   useEffect(() => {
     if (!realtime?.activeSessions || realtime.activeSessions.length === 0) return;
@@ -451,9 +519,21 @@ export default function App() {
     }
   }, [realtime, applyMitigationDispatches]);
 
-  // Keep device list URLs & titles in sync with server background browsing updates
+  // Sync aggregate fleet counts & visible device URLs/titles from realtime snapshots
   useEffect(() => {
-    if (!realtime?.activeSessions || realtime.activeSessions.length === 0) return;
+    if (!realtime) return;
+    if (typeof realtime.activeDevices === 'number') {
+      setFleetCounts((prev) => {
+        const nextTotal = realtime.activeDevices;
+        const nextIos = typeof realtime.iosCount === 'number' ? realtime.iosCount : prev.ios;
+        const nextAndroid = typeof realtime.androidCount === 'number' ? realtime.androidCount : prev.android;
+        if (prev.total === nextTotal && prev.ios === nextIos && prev.android === nextAndroid) {
+          return prev;
+        }
+        return { total: nextTotal, ios: nextIos, android: nextAndroid };
+      });
+    }
+    if (!realtime.activeSessions || realtime.activeSessions.length === 0) return;
     const byId = new Map(realtime.activeSessions.map((s) => [s.id, s]));
     setDevices((prev) => {
       let changed = false;
@@ -747,7 +827,23 @@ export default function App() {
   };
 
   const startAutoBrowseForDevices = useCallback(
-    (targetDevices: DeviceSession[]) => {
+    (targetDevices: DeviceSession[], totalFleetHint?: number) => {
+      const totalCount = Math.max(totalFleetHint ?? 0, fleetCountsRef.current.total, targetDevices.length);
+      if (totalCount > 200) {
+        const instruction =
+          aiInstruction.trim() ||
+          'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
+        aiActiveRef.current = true;
+        setAiActive(true);
+        void api
+          .aiStart({
+            scope: 'all',
+            instruction,
+            devices: [],
+          })
+          .catch(() => {});
+        return true;
+      }
       const emulatedDevices = targetDevices.filter((d) => d.kind === 'emulated');
       if (emulatedDevices.length === 0) return false;
       const instruction =
@@ -808,7 +904,7 @@ export default function App() {
         };
       }
     }
-    const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(1200, payload.count ?? 1)) : 1;
+    const qty = payload.kind === 'emulated' ? Math.max(1, Math.min(100_000, payload.count ?? 1)) : 1;
 
     if (resolvedSearchMeta) {
       void api
@@ -830,32 +926,45 @@ export default function App() {
         url: normalized,
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
-      const nextDevices = [...devicesRef.current, ...res.devices];
-      if (payload.startOnHome) {
-        for (const d of res.devices) {
-          initialHomeDeviceIdsRef.current.add(d.id);
-          initialBrowserDeviceIdsRef.current.delete(d.id);
+      const totalNow = typeof res.totalDevices === 'number' ? res.totalDevices : fleetCountsRef.current.total + qty;
+      defaultBulkOsScreenRef.current = payload.startOnHome ? 'home' : 'browser';
+      invalidateWindowCache();
+      setFleetCounts((prev) => ({
+        total: totalNow,
+        ios: payload.platform === 'ios' ? prev.ios + qty : prev.ios,
+        android: payload.platform === 'android' ? prev.android + qty : prev.android,
+      }));
+      if (totalNow <= 200) {
+        const nextDevices = [...devicesRef.current, ...res.devices];
+        if (payload.startOnHome) {
+          for (const d of res.devices) {
+            initialHomeDeviceIdsRef.current.add(d.id);
+            initialBrowserDeviceIdsRef.current.delete(d.id);
+          }
+        } else {
+          for (const d of res.devices) {
+            initialHomeDeviceIdsRef.current.delete(d.id);
+            initialBrowserDeviceIdsRef.current.add(d.id);
+          }
         }
-      } else {
-        for (const d of res.devices) {
-          initialHomeDeviceIdsRef.current.delete(d.id);
-          initialBrowserDeviceIdsRef.current.add(d.id);
-        }
+        setDevices(nextDevices);
+      } else if (devicesRef.current.length === 0) {
+        setDevices(res.devices.slice(0, 48));
       }
-      setDevices(nextDevices);
       if (payload.autoBrowse) {
         setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
-        startAutoBrowseForDevices(nextDevices);
+        startAutoBrowseForDevices(res.devices, totalNow);
       }
       setPlatformFilter('all');
       setFocusedDeviceId(null);
       setActiveSection('devices');
       window.scrollTo({ top: 0, behavior: 'smooth' });
+      const launchedText = qty.toLocaleString();
       pushToast(
         'success',
         payload.autoBrowse
-          ? `Launched ${res.devices.length} devices on ${normalized} — browsing started`
-          : `Launched ${res.devices.length} devices`
+          ? `Launched ${launchedText} devices on ${normalized} — browsing started`
+          : `Launched ${launchedText} devices`
       );
       return;
     }
@@ -890,6 +999,12 @@ export default function App() {
       initialHomeDeviceIdsRef.current.delete(res.device.id);
       initialBrowserDeviceIdsRef.current.add(res.device.id);
     }
+    invalidateWindowCache();
+    setFleetCounts((prev) => ({
+      total: prev.total + 1,
+      ios: res.device.platform === 'ios' ? prev.ios + 1 : prev.ios,
+      android: res.device.platform === 'android' ? prev.android + 1 : prev.android,
+    }));
     const nextDevices = [...devicesRef.current, res.device];
     setDevices(nextDevices);
     if (payload.autoBrowse) {
@@ -938,11 +1053,21 @@ export default function App() {
 
   const handleRemoveDevice = useCallback(
     async (id: string) => {
+      let removedPlatform: DevicePlatform | null = null;
       setDevices((prev) => {
         const target = prev.find((d) => d.id === id);
-        if (target) pushToast('info', `Removed ${target.name}`);
+        if (target) {
+          removedPlatform = target.platform;
+          pushToast('info', `Removed ${target.name}`);
+        }
         return prev.filter((d) => d.id !== id);
       });
+      setFleetCounts((prev) => ({
+        total: Math.max(0, prev.total - 1),
+        ios: removedPlatform === 'ios' ? Math.max(0, prev.ios - 1) : prev.ios,
+        android: removedPlatform === 'android' ? Math.max(0, prev.android - 1) : prev.android,
+      }));
+      invalidateWindowCache();
       setFocusedDeviceId((cur) => (cur === id ? null : cur));
       setManualWakeIds((prev) => prev.filter((w) => w !== id));
       initialHomeDeviceIdsRef.current.delete(id);
@@ -955,16 +1080,18 @@ export default function App() {
         delete next[id];
         return next;
       });
-      purgeStaleParentFrameStorage(
-        new Set(devicesRef.current.filter((d) => d.id !== id).map((d) => d.id))
-      );
+      if (fleetCountsRef.current.total <= 300) {
+        purgeStaleParentFrameStorage(
+          new Set(devicesRef.current.filter((d) => d.id !== id).map((d) => d.id))
+        );
+      }
       try {
         await api.removeSession(id);
       } catch {
         // ignore if already deleted
       }
     },
-    [pushToast]
+    [pushToast, invalidateWindowCache]
   );
 
   const handleClearAll = useCallback(async () => {
@@ -976,6 +1103,8 @@ export default function App() {
     }
     setStopAiNonce((n) => n + 1);
     setDevices([]);
+    setFleetCounts({ total: 0, ios: 0, android: 0 });
+    invalidateWindowCache();
     setFocusedDeviceId(null);
     setManualWakeIds([]);
     setMemoryActions({});
@@ -990,7 +1119,7 @@ export default function App() {
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to clear devices');
     }
-  }, [pushToast]);
+  }, [pushToast, invalidateWindowCache]);
 
   const handleNavigateDevice = useCallback(
     async (id: string, rawInput: string, autoStartBrowse = false) => {
@@ -1104,7 +1233,7 @@ export default function App() {
     ) => {
       setGlobalUrl(targetUrl);
       setWorkspaceOsView({ mode: 'browser', nonce: Date.now() });
-      if (devicesRef.current.length === 0) {
+      if (fleetCountsRef.current.total === 0 && devicesRef.current.length === 0) {
         const defaultPlatform: DevicePlatform = 'ios';
         const defaultModel =
           models.find((m) => m.platform === defaultPlatform && m.model === 'iPhone 15')?.model ||
@@ -1119,9 +1248,15 @@ export default function App() {
         initialHomeDeviceIdsRef.current.delete(res.device.id);
         initialBrowserDeviceIdsRef.current.add(res.device.id);
         const nextDevices = [res.device];
+        setFleetCounts({
+          total: 1,
+          ios: res.device.platform === 'ios' ? 1 : 0,
+          android: res.device.platform === 'android' ? 1 : 0,
+        });
+        invalidateWindowCache();
         setDevices(nextDevices);
         if (autoBrowse) {
-          startAutoBrowseForDevices(nextDevices);
+          startAutoBrowseForDevices(nextDevices, 1);
         }
         pushToast(
           'success',
@@ -1133,24 +1268,33 @@ export default function App() {
       }
 
       const res = await api.navigateAll(targetUrl, attribution);
-      for (const d of res.devices) {
-        initialHomeDeviceIdsRef.current.delete(d.id);
-        initialBrowserDeviceIdsRef.current.add(d.id);
+      const totalNow =
+        typeof res.totalDevices === 'number'
+          ? res.totalDevices
+          : Math.max(fleetCountsRef.current.total, res.devices.length);
+      defaultBulkOsScreenRef.current = 'browser';
+      invalidateWindowCache();
+      if (totalNow <= 200) {
+        for (const d of res.devices) {
+          initialHomeDeviceIdsRef.current.delete(d.id);
+          initialBrowserDeviceIdsRef.current.add(d.id);
+        }
       }
       setDevices(res.devices);
       if (autoBrowse) {
-        startAutoBrowseForDevices(res.devices);
+        startAutoBrowseForDevices(res.devices, totalNow);
       }
+      const countText = totalNow.toLocaleString();
       pushToast(
         'success',
         label
-          ? `${label} — browsing on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+          ? `${label} — browsing on ${countText} ${totalNow === 1 ? 'device' : 'devices'}`
           : autoBrowse
-            ? `Browsing ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
-            : `Opened ${targetUrl} on ${res.devices.length} ${res.devices.length === 1 ? 'device' : 'devices'}`
+            ? `Browsing ${targetUrl} on ${countText} ${totalNow === 1 ? 'device' : 'devices'}`
+            : `Opened ${targetUrl} on ${countText} ${totalNow === 1 ? 'device' : 'devices'}`
       );
     },
-    [models, pushToast, startAutoBrowseForDevices]
+    [models, pushToast, startAutoBrowseForDevices, invalidateWindowCache]
   );
 
   const handleUrlInputModeChange = useCallback((mode: UrlInputMode) => {
@@ -1348,7 +1492,8 @@ export default function App() {
         setGlobalUrl(targetUrl);
 
         let finalDevices: DeviceSession[] = [];
-        if (devicesRef.current.length === 0) {
+        let finalTotalCount = 0;
+        if (fleetCountsRef.current.total === 0 && devicesRef.current.length === 0) {
           if (count === 1) {
             const created = await api.addEmulated({
               platform: 'ios',
@@ -1359,6 +1504,7 @@ export default function App() {
               attribution,
             });
             finalDevices = [created.device];
+            finalTotalCount = 1;
           } else {
             const created = await api.addEmulatedBatch({
               count,
@@ -1368,12 +1514,19 @@ export default function App() {
               attribution,
             });
             finalDevices = created.devices;
+            finalTotalCount = created.totalDevices ?? created.devices.length;
           }
+          setFleetCounts({
+            total: finalTotalCount,
+            ios: finalTotalCount,
+            android: 0,
+          });
         } else {
           const navRes = await api.navigateAll(targetUrl, attribution);
           finalDevices = navRes.devices;
-          if (count > finalDevices.length) {
-            const extraNeeded = count - finalDevices.length;
+          finalTotalCount = navRes.totalDevices ?? Math.max(fleetCountsRef.current.total, navRes.devices.length);
+          if (count > finalTotalCount) {
+            const extraNeeded = count - finalTotalCount;
             const added = await api.addEmulatedBatch({
               count: extraNeeded,
               platform: 'android',
@@ -1381,27 +1534,36 @@ export default function App() {
               url: targetUrl,
               attribution,
             });
-            finalDevices = [...finalDevices, ...added.devices];
+            finalTotalCount = added.totalDevices ?? finalTotalCount + extraNeeded;
+            if (finalDevices.length < 200) {
+              finalDevices = [...finalDevices, ...added.devices];
+            }
+            setFleetCounts((prev) => ({
+              total: finalTotalCount,
+              ios: prev.ios,
+              android: prev.android + extraNeeded,
+            }));
           }
         }
 
+        invalidateWindowCache();
         for (const d of finalDevices) {
           initialHomeDeviceIdsRef.current.delete(d.id);
           initialBrowserDeviceIdsRef.current.add(d.id);
         }
         setDevices(finalDevices);
         if (payload.autoBrowse) {
-          startAutoBrowseForDevices(finalDevices);
+          startAutoBrowseForDevices(finalDevices, finalTotalCount);
         }
         pushToast(
           'success',
-          `Sent ${queries.length} organic search ${queries.length === 1 ? 'query' : 'queries'} to ${finalDevices.length} ${finalDevices.length === 1 ? 'device' : 'devices'}`
+          `Sent ${queries.length} organic search ${queries.length === 1 ? 'query' : 'queries'} to ${finalTotalCount.toLocaleString()} ${finalTotalCount === 1 ? 'device' : 'devices'}`
         );
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Unable to dispatch search boost');
       }
     },
-    [models, pushToast, startAutoBrowseForDevices]
+    [models, pushToast, startAutoBrowseForDevices, invalidateWindowCache]
   );
 
   const handleResetSearchMetrics = useCallback(async () => {
@@ -1458,11 +1620,11 @@ export default function App() {
       pushToast('info', 'Stopped auto browsing');
       return;
     }
-    if (devices.length === 0) {
+    if (fleetCounts.total === 0 && devices.length === 0) {
       pushToast('error', 'Launch at least one phone first');
       return;
     }
-    if (!startAutoBrowseForDevices(devices)) {
+    if (!startAutoBrowseForDevices(devices, fleetCounts.total)) {
       pushToast('error', 'Launch at least one emulated phone to start Auto Browse');
     }
   };
@@ -1479,17 +1641,18 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (devices.length === 0 && aiActive) {
+    if (fleetCounts.total === 0 && devices.length === 0 && aiActive) {
       aiActiveRef.current = false;
       setAiActive(false);
     }
-  }, [devices.length, aiActive]);
+  }, [fleetCounts.total, devices.length, aiActive]);
 
   const handleSavePreset = (name: string) => {
     if (devices.length === 0) {
       pushToast('error', 'Launch at least one phone before saving a preset');
       return;
     }
+    const sample = devices.slice(0, 200);
     const preset: SessionPreset = {
       id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
@@ -1497,7 +1660,7 @@ export default function App() {
       globalUrl,
       platformFilter,
       scaleMode,
-      devices: devices.map((d) => ({
+      devices: sample.map((d) => ({
         platform: d.platform,
         model: d.model,
         kind: d.kind,
@@ -1511,7 +1674,12 @@ export default function App() {
       saveSessionPresets(next);
       return next;
     });
-    pushToast('success', `Saved preset "${preset.name}" (${preset.devices.length} devices)`);
+    pushToast(
+      'success',
+      fleetCounts.total > sample.length
+        ? `Saved preset "${preset.name}" (first ${sample.length} of ${fleetCounts.total.toLocaleString()} devices)`
+        : `Saved preset "${preset.name}" (${preset.devices.length} devices)`
+    );
   };
 
   const handleDeletePreset = (id: string) => {
@@ -1585,6 +1753,12 @@ export default function App() {
       }
     }
 
+    invalidateWindowCache();
+    setFleetCounts({
+      total: restoredDevices.length,
+      ios: restoredDevices.filter((d) => d.platform === 'ios').length,
+      android: restoredDevices.filter((d) => d.platform === 'android').length,
+    });
     setDevices(restoredDevices);
     if (preset.globalUrl) setGlobalUrl(preset.globalUrl);
     if (preset.platformFilter) setPlatformFilter(preset.platformFilter);
@@ -1637,16 +1811,264 @@ export default function App() {
     [devices, focusedDeviceId, platformFilter]
   );
 
+  const visibleTotalCount = focusedDeviceId
+    ? visibleDevices.length
+    : platformFilter === 'ios'
+      ? Math.max(fleetCounts.ios, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
+      : platformFilter === 'android'
+        ? Math.max(fleetCounts.android, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
+        : Math.max(fleetCounts.total, visibleDevices.length);
+
+  const isVirtualized = visibleTotalCount > VIRTUAL_THRESHOLD && !focusedDeviceId;
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const gridMetrics = useMemo(() => {
+    let cols = 1;
+    let rowHeight = 560;
+    let rowGap = 24;
+    if (layoutMode === 'list') {
+      cols = 1;
+      rowHeight = 166;
+      rowGap = 14;
+    } else if (scaleMode === 'actual') {
+      cols = viewportWidth >= 1280 ? 3 : viewportWidth >= 1024 ? 2 : 1;
+      rowHeight = 820;
+      rowGap = 24;
+    } else {
+      cols = viewportWidth >= 1024 ? 3 : viewportWidth >= 640 ? 2 : 1;
+      rowHeight = 560;
+      rowGap = 24;
+    }
+    const rowStride = rowHeight + rowGap;
+    return { cols, rowHeight, rowGap, rowStride };
+  }, [layoutMode, scaleMode, viewportWidth]);
+
+  // Compute virtual viewport window on scroll/resize cleanly for up to 100,000+ phones
+  useEffect(() => {
+    if (!isVirtualized || activeSection !== 'devices') {
+      return;
+    }
+
+    let rafId = 0;
+    const recompute = () => {
+      rafId = 0;
+      const { cols, rowGap, rowStride } = gridMetrics;
+      const totalRows = Math.max(1, Math.ceil(visibleTotalCount / cols));
+      const naturalTotalPx = Math.max(rowStride, totalRows * rowStride - rowGap);
+      const containerHeight = Math.min(MAX_VIRTUAL_CONTAINER_PX, naturalTotalPx);
+      const winH = window.innerHeight || 800;
+      const maxRelScroll = Math.max(1, containerHeight - winH);
+      const totalScrollableVirtualPx = Math.max(0, naturalTotalPx - winH);
+      const compressionRatio = maxRelScroll > 0 ? Math.max(1, totalScrollableVirtualPx / maxRelScroll) : 1;
+
+      const el = virtualGridOuterRef.current;
+      const gridTopDocY = el ? el.getBoundingClientRect().top + window.scrollY : 160;
+      const relScrollY = Math.max(0, window.scrollY - gridTopDocY);
+      const scrollFraction = Math.min(1, relScrollY / maxRelScroll);
+      const virtualOffsetY = scrollFraction * totalScrollableVirtualPx;
+
+      const overscan = 1;
+      const firstRow = Math.max(0, Math.floor(virtualOffsetY / rowStride));
+      const startRow = Math.max(0, firstRow - overscan);
+      const viewportRows = Math.max(2, Math.ceil(winH / rowStride) + 1 + overscan * 2);
+      const endRow = Math.min(totalRows, startRow + viewportRows);
+
+      const startIndex = startRow * cols;
+      const endIndex = Math.min(visibleTotalCount, endRow * cols);
+      const subRowPx = virtualOffsetY - startRow * rowStride;
+      const innerTop = Math.max(0, Math.min(Math.max(0, containerHeight - rowStride), relScrollY - subRowPx));
+
+      setWindowRange((prev) => {
+        if (
+          prev.startIndex === startIndex &&
+          prev.endIndex === endIndex &&
+          Math.abs(prev.innerTop - innerTop) < 1 &&
+          prev.containerHeight === containerHeight &&
+          prev.cols === cols &&
+          prev.rowStride === rowStride
+        ) {
+          return prev;
+        }
+        return {
+          startIndex,
+          endIndex,
+          innerTop,
+          containerHeight,
+          compressionRatio,
+          cols,
+          rowStride,
+          totalScrollableVirtualPx,
+          maxRelScroll,
+        };
+      });
+    };
+
+    const schedule = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(recompute);
+    };
+
+    recompute();
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [isVirtualized, activeSection, visibleTotalCount, gridMetrics]);
+
+  // Fetch and cache windowed 48-device pages on demand as the user or Auto-scroll moves across 50,000+ devices
+  const [windowDevices, setWindowDevices] = useState<DeviceSession[]>([]);
+  const [windowLoading, setWindowLoading] = useState(false);
+
+  useEffect(() => {
+    if (!isVirtualized || activeSection !== 'devices') {
+      return;
+    }
+
+    let cancelled = false;
+    const chunkA = Math.floor(windowRange.startIndex / WINDOW_PAGE_SIZE) * WINDOW_PAGE_SIZE;
+    const chunkB =
+      windowRange.endIndex > chunkA + WINDOW_PAGE_SIZE ? chunkA + WINDOW_PAGE_SIZE : null;
+
+    const loadChunk = (offset: number): Promise<DeviceSession[]> => {
+      const key = `${platformFilter}:${offset}`;
+      const cached = windowCacheRef.current.get(key);
+      if (cached) return Promise.resolve(cached);
+      const existing = windowInFlightRef.current.get(key);
+      if (existing) return existing;
+
+      const p = api
+        .getSessions({ offset, limit: WINDOW_PAGE_SIZE, platform: platformFilter })
+        .then((res) => {
+          const list = res.devices || [];
+          if (windowCacheRef.current.size >= 24) {
+            const oldestKey = windowCacheRef.current.keys().next().value;
+            if (oldestKey) windowCacheRef.current.delete(oldestKey);
+          }
+          windowCacheRef.current.set(key, list);
+          windowInFlightRef.current.delete(key);
+          return list;
+        })
+        .catch((err) => {
+          windowInFlightRef.current.delete(key);
+          throw err;
+        });
+
+      windowInFlightRef.current.set(key, p);
+      return p;
+    };
+
+    const assembleFromCache = (): DeviceSession[] | null => {
+      const listA = windowCacheRef.current.get(`${platformFilter}:${chunkA}`);
+      if (!listA) return null;
+      const listB =
+        chunkB !== null ? windowCacheRef.current.get(`${platformFilter}:${chunkB}`) : undefined;
+      if (chunkB !== null && !listB) return null;
+
+      const result: DeviceSession[] = [];
+      for (let idx = windowRange.startIndex; idx < windowRange.endIndex; idx++) {
+        if (idx < chunkA + WINDOW_PAGE_SIZE) {
+          const item = listA[idx - chunkA];
+          if (item) result.push(item);
+        } else if (listB) {
+          const item = listB[idx - (chunkA + WINDOW_PAGE_SIZE)];
+          if (item) result.push(item);
+        }
+      }
+      return result;
+    };
+
+    const immediate = assembleFromCache();
+    if (immediate) {
+      setWindowDevices(immediate);
+      setWindowLoading(false);
+      // Prefetch next chunk softly so downward scroll stays instant
+      const nextChunk = chunkA + WINDOW_PAGE_SIZE;
+      if (nextChunk < visibleTotalCount && !windowCacheRef.current.has(`${platformFilter}:${nextChunk}`)) {
+        void loadChunk(nextChunk).catch(() => {});
+      }
+      return;
+    }
+
+    setWindowLoading(true);
+    const promises: Array<Promise<DeviceSession[]>> = [loadChunk(chunkA)];
+    if (chunkB !== null && chunkB < visibleTotalCount) {
+      promises.push(loadChunk(chunkB));
+    }
+
+    void Promise.all(promises)
+      .then(() => {
+        if (cancelled) return;
+        const ready = assembleFromCache();
+        if (ready) {
+          setWindowDevices(ready);
+        }
+        setWindowLoading(false);
+      })
+      .catch(() => {
+        if (!cancelled) setWindowLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isVirtualized,
+    activeSection,
+    platformFilter,
+    windowRange.startIndex,
+    windowRange.endIndex,
+    visibleTotalCount,
+    windowCacheVersion,
+  ]);
+
+  const renderedDevices = useMemo(
+    () => (isVirtualized ? windowDevices : visibleDevices),
+    [isVirtualized, windowDevices, visibleDevices]
+  );
+
+  const jumpToDeviceIndex = useCallback(
+    (targetIdx: number) => {
+      const clamped = Math.max(0, Math.min(Math.max(0, visibleTotalCount - 1), Math.floor(targetIdx)));
+      setJumpInputValue(String(clamped + 1));
+      if (!isVirtualized) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      const { cols, rowStride } = gridMetrics;
+      const targetRow = Math.floor(clamped / cols);
+      const targetVirtualY = targetRow * rowStride;
+      const frac =
+        windowRange.totalScrollableVirtualPx > 0
+          ? Math.min(1, targetVirtualY / windowRange.totalScrollableVirtualPx)
+          : 0;
+      const el = virtualGridOuterRef.current;
+      const gridTopDocY = el ? el.getBoundingClientRect().top + window.scrollY : 160;
+      const targetScrollY = gridTopDocY + frac * windowRange.maxRelScroll;
+      window.scrollTo({ top: Math.round(targetScrollY), behavior: 'instant' as ScrollBehavior });
+    },
+    [isVirtualized, visibleTotalCount, gridMetrics, windowRange.totalScrollableVirtualPx, windowRange.maxRelScroll]
+  );
+
   // Smooth slow up-and-down sweep from the first opened phone to the last opened phone
   const sweepDirRef = useRef<1 | -1>(1);
   const sweepPausedUntilRef = useRef<number>(0);
   const sweepHoldUntilRef = useRef<number>(0);
+  const compressionRatioRef = useRef(1);
+  compressionRatioRef.current = isVirtualized ? windowRange.compressionRatio : 1;
 
   useEffect(() => {
     if (
       !autoSweep ||
       activeSection !== 'devices' ||
-      visibleDevices.length === 0 ||
+      visibleTotalCount === 0 ||
       Boolean(focusedDeviceId) ||
       isAddOpen ||
       isPresetsOpen ||
@@ -1712,7 +2134,8 @@ export default function App() {
           if (Math.abs(window.scrollY - exactY) > 18) {
             exactY = window.scrollY;
           }
-          const speedPxPerSec = 34;
+          const comp = Math.max(1, compressionRatioRef.current);
+          const speedPxPerSec = Math.max(16, 34 / comp);
           exactY += sweepDirRef.current * speedPxPerSec * dtSec;
 
           if (exactY >= maxScroll) {
@@ -1743,7 +2166,7 @@ export default function App() {
   }, [
     autoSweep,
     activeSection,
-    visibleDevices.length,
+    visibleTotalCount,
     focusedDeviceId,
     isAddOpen,
     isPresetsOpen,
@@ -1751,9 +2174,29 @@ export default function App() {
   ]);
 
   // Budget live iframe instances dynamically (prioritizing focused + on-screen cards)
-  // so 1000+ concurrent devices remain fast and never exhaust browser tab memory.
+  // so 50,000+ concurrent devices remain fast and never exhaust browser tab memory.
   const activeFrameIds = useMemo(() => {
     const active = new Set<string>();
+    if (isVirtualized) {
+      if (focusedDeviceId) active.add(focusedDeviceId);
+      const sliceIds = new Set(renderedDevices.map((d) => d.id));
+      for (const id of manualWakeIds) {
+        if (active.size >= liveFrameBudget) break;
+        if (sliceIds.has(id)) active.add(id);
+      }
+      for (const d of renderedDevices) {
+        if (active.size >= liveFrameBudget) break;
+        if (inViewIds.has(d.id)) active.add(d.id);
+      }
+      if (active.size < liveFrameBudget) {
+        for (const d of renderedDevices) {
+          if (active.size >= liveFrameBudget) break;
+          active.add(d.id);
+        }
+      }
+      return active;
+    }
+
     if (visibleDevices.length <= liveFrameBudget) {
       for (const d of visibleDevices) active.add(d.id);
       return active;
@@ -1776,7 +2219,17 @@ export default function App() {
       }
     }
     return active;
-  }, [visibleDevices, focusedDeviceId, manualWakeIds, inViewIds, liveFrameBudget]);
+  }, [
+    isVirtualized,
+    renderedDevices,
+    visibleDevices,
+    focusedDeviceId,
+    manualWakeIds,
+    inViewIds,
+    liveFrameBudget,
+  ]);
+
+  const effectiveDeviceCount = Math.max(fleetCounts.total, devices.length);
 
   return (
     <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-[#0b0e14] text-neutral-900 dark:text-neutral-100">
@@ -1811,7 +2264,7 @@ export default function App() {
           onLayoutModeChange={handleLayoutModeChange}
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
-          deviceCount={devices.length}
+          deviceCount={effectiveDeviceCount}
           liveFrameCount={activeFrameIds.size}
           onClearAll={handleClearAll}
           realtime={realtime}
@@ -1855,21 +2308,21 @@ export default function App() {
                 />
               ))}
             </div>
-          ) : workspaceError ? null : visibleDevices.length === 0 ? (
+          ) : workspaceError ? null : visibleTotalCount === 0 ? (
             <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-10 sm:p-14 text-center max-w-lg mx-auto my-8">
               <div className="w-11 h-11 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
                 <Smartphone className="w-5 h-5" />
               </div>
               <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50">
-                {devices.length === 0 ? 'No active devices' : 'No matching devices'}
+                {effectiveDeviceCount === 0 ? 'No active devices' : 'No matching devices'}
               </h1>
               <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6">
-                {devices.length === 0
+                {effectiveDeviceCount === 0
                   ? 'Launch an emulated Android or iPhone viewport, or attach a physical device via bridge.'
                   : `No ${platformFilter} devices are currently running.`}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3">
-                {devices.length > 0 && (
+                {effectiveDeviceCount > 0 && (
                   <button
                     type="button"
                     onClick={() => setPlatformFilter('all')}
@@ -1878,7 +2331,7 @@ export default function App() {
                     Show all devices
                   </button>
                 )}
-                {devices.length === 0 && presets.length > 0 && (
+                {effectiveDeviceCount === 0 && presets.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setIsPresetsOpen(true)}
@@ -1897,82 +2350,187 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <div
-              className={
-                focusedDeviceId
-                  ? 'flex justify-center'
-                  : layoutMode === 'list'
-                    ? 'flex flex-col gap-3.5 max-w-5xl mx-auto'
-                    : visibleDevices.length === 1
-                      ? 'max-w-[360px] mx-auto'
-                      : visibleDevices.length === 2
-                        ? 'grid grid-cols-1 sm:grid-cols-2 items-start max-w-3xl mx-auto gap-5 sm:gap-6'
-                        : scaleMode === 'actual'
-                          ? 'grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 items-start gap-5 sm:gap-6'
-                          : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 items-start gap-5 sm:gap-6'
-              }
-            >
-              {visibleDevices.map((device) => {
-                const liveSession = liveSessionById.get(device.id);
-                const hasResourceSamples = Boolean(
-                  liveSession?.resourceHistory?.length || device.resourceHistory?.length
-                );
-                return (
-                  <div
-                    key={device.id}
-                    ref={(el) => registerCardRef(device.id, el)}
-                    style={
-                      visibleDevices.length > 12 && !focusedDeviceId
-                        ? {
-                            contentVisibility: 'auto',
-                            containIntrinsicSize:
-                              layoutMode === 'list' ? 'auto 160px' : 'auto 540px',
-                          }
-                        : undefined
-                    }
-                    className="w-full"
-                  >
-                    <PhoneCard
-                      device={device}
-                      scaleMode={scaleMode}
-                      layoutMode={layoutMode}
-                      isFocused={focusedDeviceId === device.id}
-                      linkPresence={presenceByUrl.get(device.current_url)}
-                      liveSession={liveSession}
-                      serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
-                      frameActive={activeFrameIds.has(device.id)}
-                      highDensity={devices.length >= 40}
-                      memoryAction={memoryActions[device.id] ?? null}
-                      initialOsScreen={
-                        initialHomeDeviceIdsRef.current.has(device.id)
-                          ? 'home'
-                          : initialBrowserDeviceIdsRef.current.has(device.id)
-                            ? 'browser'
-                            : device.current_url === 'https://example.com'
-                              ? 'home'
-                              : 'browser'
-                      }
-                      workspaceOsView={workspaceOsView}
-                      onWakeFrame={handleWakeFrame}
-                      aiActive={aiActive}
-                      serverAutoBrowse={serverAutoBrowseIds.has(device.id)}
-                      autoScrollDevices={autoSweep}
-                      stopAiNonce={stopAiNonce}
-                      aiInstruction={aiInstruction}
-                      onAiError={handleAiError}
-                      onStopDeviceAutoBrowse={handleStopDeviceAutoBrowse}
-                      onToggleFocus={handleToggleFocus}
-                      onNavigate={handleNavigateDevice}
-                      onChangeLoadMode={handleChangeLoadMode}
-                      onInput={handleDeviceInput}
-                      onHeartbeat={handleHeartbeat}
-                      onScreenshot={setSnapshotDevice}
-                      onRemove={handleRemoveDevice}
-                    />
+            <>
+              {isVirtualized && (
+                <div className="mb-4 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white/95 dark:bg-[#131720]/95 backdrop-blur-sm px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-16 z-20 shadow-xs">
+                  <div className="flex items-center gap-2 text-xs text-neutral-700 dark:text-neutral-200 font-medium tabular-nums">
+                    <span>
+                      Phones #{(windowRange.startIndex + 1).toLocaleString()}–#
+                      {Math.min(
+                        visibleTotalCount,
+                        windowRange.startIndex + Math.max(renderedDevices.length, 1)
+                      ).toLocaleString()}{' '}
+                      of {visibleTotalCount.toLocaleString()}
+                    </span>
+                    {windowLoading && (
+                      <span className="text-blue-600 dark:text-blue-400">Loading window…</span>
+                    )}
                   </div>
-                );
-              })}
-            </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, visibleTotalCount - 1)}
+                      value={Math.min(windowRange.startIndex, Math.max(0, visibleTotalCount - 1))}
+                      onChange={(e) => jumpToDeviceIndex(Number(e.target.value) || 0)}
+                      aria-label="Scroll across fleet"
+                      className="w-32 sm:w-44 accent-blue-600 cursor-pointer"
+                    />
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => jumpToDeviceIndex(0)}
+                        className="min-h-[30px] px-2 text-[11px] font-medium border border-neutral-200 dark:border-neutral-800 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                      >
+                        #1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToDeviceIndex(windowRange.startIndex - 100)}
+                        className="min-h-[30px] px-2 text-[11px] font-medium border border-neutral-200 dark:border-neutral-800 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                      >
+                        -100
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToDeviceIndex(windowRange.startIndex + 100)}
+                        className="min-h-[30px] px-2 text-[11px] font-medium border border-neutral-200 dark:border-neutral-800 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                      >
+                        +100
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpToDeviceIndex(visibleTotalCount - 1)}
+                        className="min-h-[30px] px-2 text-[11px] font-medium border border-neutral-200 dark:border-neutral-800 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                      >
+                        #{visibleTotalCount.toLocaleString()}
+                      </button>
+                    </div>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const parsed = Math.floor(Number(jumpInputValue) || 1);
+                        jumpToDeviceIndex(parsed - 1);
+                      }}
+                      className="flex items-center gap-1"
+                    >
+                      <input
+                        type="number"
+                        min={1}
+                        max={visibleTotalCount}
+                        value={jumpInputValue}
+                        onChange={(e) => setJumpInputValue(e.target.value)}
+                        aria-label="Jump to phone number"
+                        className="w-20 min-h-[30px] px-2 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg text-neutral-900 dark:text-neutral-100 tabular-nums focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="submit"
+                        className="min-h-[30px] px-2.5 text-[11px] font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors cursor-pointer"
+                      >
+                        Go
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
+
+              <div
+                ref={virtualGridOuterRef}
+                style={
+                  isVirtualized && windowRange.containerHeight > 0
+                    ? { position: 'relative', height: `${windowRange.containerHeight}px` }
+                    : undefined
+                }
+              >
+                <div
+                  style={
+                    isVirtualized && windowRange.containerHeight > 0
+                      ? { position: 'absolute', top: `${windowRange.innerTop}px`, left: 0, right: 0 }
+                      : undefined
+                  }
+                  className={
+                    focusedDeviceId
+                      ? 'flex justify-center'
+                      : layoutMode === 'list'
+                        ? 'flex flex-col gap-3.5 max-w-5xl mx-auto'
+                        : visibleTotalCount === 1
+                          ? 'max-w-[360px] mx-auto'
+                          : visibleTotalCount === 2
+                            ? 'grid grid-cols-1 sm:grid-cols-2 items-start max-w-3xl mx-auto gap-5 sm:gap-6'
+                            : scaleMode === 'actual'
+                              ? 'grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 items-start gap-5 sm:gap-6'
+                              : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 items-start gap-5 sm:gap-6'
+                  }
+                >
+                  {renderedDevices.map((device) => {
+                    const liveSession = liveSessionById.get(device.id);
+                    const hasResourceSamples = Boolean(
+                      liveSession?.resourceHistory?.length || device.resourceHistory?.length
+                    );
+                    const fallbackScreen: DeviceOsScreen =
+                      defaultBulkOsScreenRef.current === 'home' && device.current_url === 'https://example.com'
+                        ? 'home'
+                        : 'browser';
+                    return (
+                      <div
+                        key={device.id}
+                        ref={(el) => registerCardRef(device.id, el)}
+                        style={
+                          !isVirtualized && visibleDevices.length > 12 && !focusedDeviceId
+                            ? {
+                                contentVisibility: 'auto',
+                                containIntrinsicSize:
+                                  layoutMode === 'list' ? 'auto 160px' : 'auto 540px',
+                              }
+                            : undefined
+                        }
+                        className="w-full"
+                      >
+                        <PhoneCard
+                          device={device}
+                          scaleMode={scaleMode}
+                          layoutMode={layoutMode}
+                          isFocused={focusedDeviceId === device.id}
+                          linkPresence={presenceByUrl.get(device.current_url)}
+                          liveSession={liveSession}
+                          serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
+                          frameActive={activeFrameIds.has(device.id)}
+                          highDensity={effectiveDeviceCount >= 40}
+                          memoryAction={memoryActions[device.id] ?? null}
+                          initialOsScreen={
+                            initialHomeDeviceIdsRef.current.has(device.id)
+                              ? 'home'
+                              : initialBrowserDeviceIdsRef.current.has(device.id)
+                                ? 'browser'
+                                : device.current_url === 'https://example.com' &&
+                                    effectiveDeviceCount <= VIRTUAL_THRESHOLD
+                                  ? 'home'
+                                  : fallbackScreen
+                          }
+                          workspaceOsView={workspaceOsView}
+                          onWakeFrame={handleWakeFrame}
+                          aiActive={aiActive}
+                          serverAutoBrowse={serverAutoBrowseIds.has(device.id)}
+                          autoScrollDevices={autoSweep}
+                          stopAiNonce={stopAiNonce}
+                          aiInstruction={aiInstruction}
+                          onAiError={handleAiError}
+                          onStopDeviceAutoBrowse={handleStopDeviceAutoBrowse}
+                          onToggleFocus={handleToggleFocus}
+                          onNavigate={handleNavigateDevice}
+                          onChangeLoadMode={handleChangeLoadMode}
+                          onInput={handleDeviceInput}
+                          onHeartbeat={handleHeartbeat}
+                          onScreenshot={setSnapshotDevice}
+                          onRemove={handleRemoveDevice}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
           )}
         </main>
       </div>
@@ -2018,7 +2576,7 @@ export default function App() {
       {activeSection === 'scraper' && (
         <main className="flex-1">
           <ScraperPanel
-            deviceCount={devices.length}
+            deviceCount={effectiveDeviceCount}
             results={scrapeResults}
             isScraping={isScraping}
             onScrape={handleScrapeAll}
