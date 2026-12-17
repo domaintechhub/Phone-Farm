@@ -58,11 +58,13 @@ interface PhoneCardProps {
   workspaceOsView?: { mode: DeviceOsScreen; nonce: number } | null;
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
+  serverAutoBrowse?: boolean;
   stopAiNonce?: number;
   aiInstruction: string;
   onAiError: (message: string) => void;
+  onStopDeviceAutoBrowse?: (id: string) => void;
   onToggleFocus: (id: string) => void;
-  onNavigate: (id: string, url: string) => Promise<void>;
+  onNavigate: (id: string, url: string, autoStartBrowse?: boolean) => Promise<void>;
   onChangeLoadMode: (id: string, mode: LoadMode) => Promise<void>;
   onInput: (
     id: string,
@@ -101,9 +103,11 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   workspaceOsView,
   onWakeFrame,
   aiActive,
+  serverAutoBrowse = false,
   stopAiNonce = 0,
   aiInstruction,
   onAiError,
+  onStopDeviceAutoBrowse,
   onToggleFocus,
   onNavigate,
   onChangeLoadMode,
@@ -117,10 +121,14 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const [isLoading, setIsLoading] = useState(frameActive);
   const [containerWidth, setContainerWidth] = useState<number>(280);
   const [aiStatusText, setAiStatusText] = useState<string | null>(null);
-  const [localAutoBrowse, setLocalAutoBrowse] = useState(false);
+  const [localAutoBrowse, setLocalAutoBrowse] = useState(serverAutoBrowse);
+  const [tabVisible, setTabVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
   const [srcReady, setSrcReady] = useState(!highDensity || isFocused);
   const [osScreen, setOsScreen] = useState<DeviceOsScreen>(() => {
     if (initialOsScreen) return initialOsScreen;
+    if (aiActive || serverAutoBrowse) return 'browser';
     return device.current_url === 'https://example.com' ? 'home' : 'browser';
   });
   const effectiveAiActive = aiActive || localAutoBrowse;
@@ -201,10 +209,21 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   }, [workspaceOsView]);
 
   useEffect(() => {
-    if (aiActive) {
+    if (aiActive || serverAutoBrowse) {
       setOsScreen('browser');
+      if (serverAutoBrowse) {
+        setLocalAutoBrowse(true);
+      }
     }
-  }, [aiActive]);
+  }, [aiActive, serverAutoBrowse]);
+
+  useEffect(() => {
+    const onVis = () => {
+      setTabVisible(document.visibilityState === 'visible');
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
 
   useEffect(() => {
     if (stopAiNonce > 0) {
@@ -267,6 +286,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
   // In Direct mode (cross-origin iframe), Standby Auto Browse, or real devices, track live heartbeats cleanly
   useEffect(() => {
+    if (!tabVisible && effectiveAiActive && device.kind === 'emulated') {
+      // Server-side background browse engine drives this device while browser tab is hidden
+      return;
+    }
     if (device.kind === 'emulated' && !frameActive) {
       if (!effectiveAiActive) {
         if (device.browserStatus === 'loading' || device.browserStatus === 'browsing') {
@@ -276,9 +299,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       }
       const pingStandby = () => {
         const isVisible = document.visibilityState === 'visible';
+        if (!isVisible) return;
         onHeartbeat(device.id, {
-          visible: isVisible,
-          inFocus: isVisible,
+          visible: true,
+          inFocus: true,
           pageLoaded: true,
         });
       };
@@ -299,6 +323,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
     const ping = (pageLoaded = false) => {
       const isVisible = document.visibilityState === 'visible';
+      if (!isVisible && effectiveAiActive && device.kind === 'emulated') return;
       onHeartbeat(device.id, {
         visible: isVisible,
         inFocus: isVisible,
@@ -320,7 +345,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [device.id, device.kind, device.browserStatus, frameActive, effectiveAiActive, loadMode, isLoading, onHeartbeat]);
+  }, [device.id, device.kind, device.browserStatus, frameActive, effectiveAiActive, tabVisible, loadMode, isLoading, onHeartbeat]);
 
   const callbacksRef = useRef({ onNavigate, onInput, onAiError, onHeartbeat });
   callbacksRef.current = { onNavigate, onInput, onAiError, onHeartbeat };
@@ -376,10 +401,14 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     }
   }, [effectiveAiActive, device.current_url]);
 
-  // AI Human Browsing loop powered by Gemini on the server (throttled for 100+ devices)
+  // AI Human Browsing loop powered by Gemini on the server (hands off cleanly to server background loop when tab is hidden)
   useEffect(() => {
     if (!effectiveAiActive) {
       setAiStatusText(null);
+      return;
+    }
+    if (!tabVisible) {
+      setAiStatusText('Running in background…');
       return;
     }
     if ((frameActive && isLoading) || device.kind !== 'emulated') {
@@ -639,7 +668,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [effectiveAiActive, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
+  }, [effectiveAiActive, tabVisible, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
 
   const scaleFactor = containerWidth / cssWidth;
 
@@ -653,7 +682,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       setLocalAutoBrowse(true);
     }
     try {
-      await onNavigate(device.id, trimmed);
+      await onNavigate(device.id, trimmed, autoStartBrowse && device.kind === 'emulated');
       if (urlsEqual(prevUrl, trimmed) || urlsEqual(prevUrl, `https://${trimmed}`)) {
         setRefreshNonce((n) => n + 1);
       }
@@ -774,7 +803,16 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => setOsScreen((prev) => (prev === 'home' ? 'browser' : 'home'))}
+              onClick={() =>
+                setOsScreen((prev) => {
+                  const next = prev === 'home' ? 'browser' : 'home';
+                  if (next === 'home' && localAutoBrowse) {
+                    setLocalAutoBrowse(false);
+                    onStopDeviceAutoBrowse?.(device.id);
+                  }
+                  return next;
+                })
+              }
               aria-label={osScreen === 'home' ? 'Open browser' : 'Show OS Home Screen'}
               title={osScreen === 'home' ? 'Switch to Browser view' : 'Show real OS Home Screen & apps'}
               className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
@@ -847,7 +885,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             {localAutoBrowse && !aiActive && (
               <button
                 type="button"
-                onClick={() => setLocalAutoBrowse(false)}
+                onClick={() => {
+                  setLocalAutoBrowse(false);
+                  onStopDeviceAutoBrowse?.(device.id);
+                }}
                 className="text-[10px] font-medium text-neutral-500 hover:text-red-600 dark:text-neutral-400 dark:hover:text-red-400 shrink-0 cursor-pointer"
               >
                 Stop

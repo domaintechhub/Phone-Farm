@@ -3,6 +3,7 @@ import type {
   AiBrowseStepRequest,
   AiStartRequest,
   AiStartResponse,
+  AiStatusResponse,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
@@ -226,16 +227,17 @@ const remoteApi = {
       '/leads/auto-qualify',
       { method: 'POST', json: opts || {} }
     ),
+  aiStatus: (): Promise<AiStatusResponse> => request<AiStatusResponse>('/ai/status'),
   aiStart: (payload: AiStartRequest): Promise<AiStartResponse> =>
     request<AiStartResponse>('/ai/start', {
       method: 'POST',
       json: payload,
       keepalive: true,
     }),
-  aiStop: (): Promise<{ ok: boolean; active: boolean }> =>
+  aiStop: (payload?: { sessionIds?: string[] }): Promise<{ ok: boolean; active: boolean }> =>
     request<{ ok: boolean; active: boolean }>('/ai/stop', {
       method: 'POST',
-      json: {},
+      json: payload || {},
       keepalive: true,
     }),
   aiBrowseStep: async (payload: AiBrowseStepRequest): Promise<AiBrowsePlanResponse> => {
@@ -394,8 +396,9 @@ const staticApi: typeof remoteApi = {
   checkSearchRank: localBackend.checkSearchRank,
   resetSearchPerformance: localBackend.resetSearchPerformance,
   getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
+  aiStatus: async () => ({ active: false, instruction: '', startedAt: 0, activeDeviceIds: [] }),
   aiStart: unavailable('Auto Browse'),
-  aiStop: async () => ({ ok: true, active: false }),
+  aiStop: async (_payload?: { sessionIds?: string[] }) => ({ ok: true, active: false }),
   aiBrowseStep: unavailable('Auto Browse'),
   proxyUrl: (_sessionId: string, targetUrl: string) => targetUrl,
 };

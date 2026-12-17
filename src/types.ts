@@ -512,12 +512,20 @@ export interface AiStartDeviceTarget {
 export interface AiStartRequest {
   instruction: string;
   devices: AiStartDeviceTarget[];
+  scope?: 'all' | 'devices';
 }
 
 export interface AiStartResponse {
   ok: boolean;
   active: boolean;
   startedAt: number;
+}
+
+export interface AiStatusResponse {
+  active: boolean;
+  instruction: string;
+  startedAt: number;
+  activeDeviceIds: string[];
 }
 
 export interface SessionPresetDevice {

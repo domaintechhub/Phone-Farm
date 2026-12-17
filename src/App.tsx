@@ -182,9 +182,14 @@ export default function App() {
   const [aiActive, setAiActive] = useState(false);
   const aiActiveRef = useRef(false);
   aiActiveRef.current = aiActive;
+  const [serverAutoBrowseIds, setServerAutoBrowseIds] = useState<Set<string>>(() => new Set());
+  const autoBrowseDeviceIdsRef = useRef<Set<string>>(serverAutoBrowseIds);
+  autoBrowseDeviceIdsRef.current = serverAutoBrowseIds;
   const [aiInstruction, setAiInstruction] = useState(
     'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.'
   );
+  const aiInstructionRef = useRef(aiInstruction);
+  aiInstructionRef.current = aiInstruction;
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -203,15 +208,29 @@ export default function App() {
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
     try {
-      const [modelsRes, sessionsRes, snapshotRes] = await Promise.all([
+      const [modelsRes, sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
         api.getModels(),
         api.getSessions(),
         api.getRealtimeSnapshot(),
+        api.aiStatus().catch(() => ({
+          active: false,
+          instruction: '',
+          startedAt: 0,
+          activeDeviceIds: [],
+        })),
       ]);
       const loadedDevices = sessionsRes.devices || [];
       setModels(modelsRes.models || []);
       setDevices(loadedDevices);
       setRealtime(snapshotRes);
+      if (aiStatusRes.active) {
+        aiActiveRef.current = true;
+        setAiActive(true);
+        if (aiStatusRes.instruction) {
+          setAiInstruction(aiStatusRes.instruction);
+        }
+      }
+      setServerAutoBrowseIds(new Set(aiStatusRes.activeDeviceIds || []));
       purgeStaleParentFrameStorage(new Set(loadedDevices.map((d) => d.id)));
       setWorkspaceError(null);
     } catch (err) {
@@ -224,6 +243,35 @@ export default function App() {
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
+
+  // Resync devices, snapshot, and background AI browsing state immediately when returning to this tab
+  useEffect(() => {
+    const syncOnReturn = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const [sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
+          api.getSessions(),
+          api.getRealtimeSnapshot(),
+          api.aiStatus().catch(() => null),
+        ]);
+        if (sessionsRes?.devices) {
+          setDevices(sessionsRes.devices);
+        }
+        if (snapshotRes) {
+          setRealtime(snapshotRes);
+        }
+        if (aiStatusRes) {
+          aiActiveRef.current = aiStatusRes.active;
+          setAiActive(aiStatusRes.active);
+          setServerAutoBrowseIds(new Set(aiStatusRes.activeDeviceIds || []));
+        }
+      } catch {
+        // ignore transient sync error
+      }
+    };
+    document.addEventListener('visibilitychange', syncOnReturn);
+    return () => document.removeEventListener('visibilitychange', syncOnReturn);
+  }, [endpointVersion]);
 
   // Reconnect the event stream when the API endpoint changes.
   useEffect(() => {
@@ -300,6 +348,15 @@ export default function App() {
 
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') {
+        // Drop any queued idle/hidden transitions for devices actively auto-browsing on the server
+        for (const [id, item] of pendingHeartbeatsRef.current.entries()) {
+          if (
+            !item.visible &&
+            (aiActiveRef.current || autoBrowseDeviceIdsRef.current.has(id))
+          ) {
+            pendingHeartbeatsRef.current.delete(id);
+          }
+        }
         flush();
       }
     };
@@ -381,6 +438,29 @@ export default function App() {
       applyMitigationDispatches(toDispatch);
     }
   }, [realtime, applyMitigationDispatches]);
+
+  // Keep device list URLs & titles in sync with server background browsing updates
+  useEffect(() => {
+    if (!realtime?.activeSessions || realtime.activeSessions.length === 0) return;
+    const byId = new Map(realtime.activeSessions.map((s) => [s.id, s]));
+    setDevices((prev) => {
+      let changed = false;
+      const next = prev.map((d) => {
+        const live = byId.get(d.id);
+        if (!live) return d;
+        const urlChanged = Boolean(live.url) && live.url !== d.current_url;
+        const titleChanged = Boolean(live.pageTitle) && live.pageTitle !== d.pageTitle;
+        if (!urlChanged && !titleChanged) return d;
+        changed = true;
+        return {
+          ...d,
+          ...(urlChanged ? { current_url: live.url } : {}),
+          ...(titleChanged ? { pageTitle: live.pageTitle } : {}),
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [realtime]);
 
   const handleHeartbeat = useCallback(
     (id: string, payload: HeartbeatPayload) => {
@@ -511,30 +591,40 @@ export default function App() {
           .catch(() => {});
       } else if (data.type === 'loaded') {
         const tabVisible = document.visibilityState === 'visible';
-        handleHeartbeat(targetId, {
-          visible: (data.payload?.visible ?? true) && tabVisible,
-          inFocus: (data.payload?.inFocus ?? true) && tabVisible,
-          ...(typeof data.payload?.hasGoogleTag === 'boolean'
-            ? { hasGoogleTag: data.payload.hasGoogleTag }
-            : {}),
-          pageLoaded: true,
-          scrollPercent: data.payload?.scrollPercent,
-          title: data.payload?.title,
-          ...resourceFields,
-        });
+        const keepAliveInBg =
+          !tabVisible &&
+          (aiActiveRef.current || autoBrowseDeviceIdsRef.current.has(targetId));
+        if (!keepAliveInBg) {
+          handleHeartbeat(targetId, {
+            visible: (data.payload?.visible ?? true) && tabVisible,
+            inFocus: (data.payload?.inFocus ?? true) && tabVisible,
+            ...(typeof data.payload?.hasGoogleTag === 'boolean'
+              ? { hasGoogleTag: data.payload.hasGoogleTag }
+              : {}),
+            pageLoaded: true,
+            scrollPercent: data.payload?.scrollPercent,
+            title: data.payload?.title,
+            ...resourceFields,
+          });
+        }
       } else if (data.type === 'heartbeat' || data.type === 'visibility') {
         const tabVisible = document.visibilityState === 'visible';
-        handleHeartbeat(targetId, {
-          visible: (data.payload?.visible ?? true) && tabVisible,
-          inFocus: (data.payload?.inFocus ?? true) && tabVisible,
-          ...(typeof data.payload?.hasGoogleTag === 'boolean'
-            ? { hasGoogleTag: data.payload.hasGoogleTag }
-            : {}),
-          scrollPercent: data.payload?.scrollPercent,
-          interactionsDelta: data.payload?.interactionsDelta,
-          title: data.payload?.title,
-          ...resourceFields,
-        });
+        const keepAliveInBg =
+          !tabVisible &&
+          (aiActiveRef.current || autoBrowseDeviceIdsRef.current.has(targetId));
+        if (!keepAliveInBg) {
+          handleHeartbeat(targetId, {
+            visible: (data.payload?.visible ?? true) && tabVisible,
+            inFocus: (data.payload?.inFocus ?? true) && tabVisible,
+            ...(typeof data.payload?.hasGoogleTag === 'boolean'
+              ? { hasGoogleTag: data.payload.hasGoogleTag }
+              : {}),
+            scrollPercent: data.payload?.scrollPercent,
+            interactionsDelta: data.payload?.interactionsDelta,
+            title: data.payload?.title,
+            ...resourceFields,
+          });
+        }
       }
     };
     window.addEventListener('message', handleMessage);
@@ -844,9 +934,10 @@ export default function App() {
   );
 
   const handleClearAll = useCallback(async () => {
-    if (aiActiveRef.current) {
+    if (aiActiveRef.current || autoBrowseDeviceIdsRef.current.size > 0) {
       aiActiveRef.current = false;
       setAiActive(false);
+      setServerAutoBrowseIds(new Set());
       void api.aiStop().catch(() => {});
     }
     setStopAiNonce((n) => n + 1);
@@ -866,7 +957,7 @@ export default function App() {
   }, [pushToast]);
 
   const handleNavigateDevice = useCallback(
-    async (id: string, rawInput: string) => {
+    async (id: string, rawInput: string, autoStartBrowse = false) => {
       const trimmed = rawInput.trim();
       if (!trimmed) return;
       try {
@@ -892,6 +983,31 @@ export default function App() {
         const storageSnapshot = latestFrameStorageRef.current.get(id);
         const res = await api.navigate(id, targetUrl, attribution, storageSnapshot);
         setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+        if (autoStartBrowse && res.device.kind === 'emulated') {
+          setServerAutoBrowseIds((prev) => {
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+          });
+          void api
+            .aiStart({
+              scope: 'devices',
+              instruction:
+                aiInstructionRef.current.trim() ||
+                'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.',
+              devices: [
+                {
+                  sessionId: res.device.id,
+                  url: res.device.current_url,
+                  givenUrl: res.device.current_url,
+                  deviceName: res.device.name,
+                  osVersion: res.device.osVersion,
+                  title: res.device.pageTitle,
+                },
+              ],
+            })
+            .catch(() => {});
+        }
         if (matchedEngine) {
           pushToast('success', `Located ${targetUrl} via ${matchedEngine}`);
         }
@@ -901,6 +1017,16 @@ export default function App() {
     },
     [pushToast, searchEngine, urlInputMode]
   );
+
+  const handleStopDeviceAutoBrowse = useCallback((id: string) => {
+    setServerAutoBrowseIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    void api.aiStop({ sessionIds: [id] }).catch(() => {});
+  }, []);
 
   const handleChangeLoadMode = useCallback(
     async (id: string, mode: LoadMode) => {
@@ -1280,6 +1406,7 @@ export default function App() {
     if (aiActive) {
       aiActiveRef.current = false;
       setAiActive(false);
+      setServerAutoBrowseIds(new Set());
       setStopAiNonce((n) => n + 1);
       void api.aiStop().catch(() => {});
       pushToast('info', 'Stopped auto browsing');
@@ -1665,9 +1792,11 @@ export default function App() {
                       workspaceOsView={workspaceOsView}
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}
+                      serverAutoBrowse={serverAutoBrowseIds.has(device.id)}
                       stopAiNonce={stopAiNonce}
                       aiInstruction={aiInstruction}
                       onAiError={handleAiError}
+                      onStopDeviceAutoBrowse={handleStopDeviceAutoBrowse}
                       onToggleFocus={handleToggleFocus}
                       onNavigate={handleNavigateDevice}
                       onChangeLoadMode={handleChangeLoadMode}

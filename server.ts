@@ -3183,6 +3183,12 @@ async function startServer() {
     sessionProxyState.clear();
     linkHits.clear();
     recentHits.length = 0;
+    aiSessionActive = false;
+    aiDeviceIds.clear();
+    aiSessionGivenUrls.clear();
+    lastClientFrameBeatAt.clear();
+    bgStepLastTickAt.clear();
+    bgNextActionAt.clear();
     aiClaimedUrls.clear();
     sessionRecentUrls.clear();
     sessionPageSteps.clear();
@@ -3197,6 +3203,11 @@ async function startServer() {
       return;
     }
     sessionProxyState.delete(req.params.id);
+    aiDeviceIds.delete(req.params.id);
+    aiSessionGivenUrls.delete(req.params.id);
+    lastClientFrameBeatAt.delete(req.params.id);
+    bgStepLastTickAt.delete(req.params.id);
+    bgNextActionAt.delete(req.params.id);
     aiClaimedUrls.delete(req.params.id);
     sessionRecentUrls.delete(req.params.id);
     sessionPageSteps.delete(req.params.id);
@@ -3238,6 +3249,12 @@ async function startServer() {
       session.browserStatus = 'loading';
       session.pageTitle = undefined;
 
+      const canon = canonicalUrl(url);
+      if (isSessionAiBrowseEnabled(session.id)) {
+        aiSessionGivenUrls.set(session.id, canon);
+      }
+      lastClientFrameBeatAt.delete(session.id);
+
       const existingClaim = aiClaimedUrls.get(session.id);
       if (existingClaim && canonicalUrl(existingClaim.url) === canon) {
         aiClaimedUrls.delete(session.id);
@@ -3249,6 +3266,10 @@ async function startServer() {
 
       recordLinkVisit(session, url, session.detectedTrackers || [], 'open', true);
       updated.push(session);
+    }
+
+    if (aiSessionActive && isSafeExternalHttpUrl(url)) {
+      void ensureSiteLinksDiscovered(canon);
     }
 
     updated.sort((a, b) => a.createdAt - b.createdAt);
@@ -3313,6 +3334,13 @@ async function startServer() {
     session.pageTitle = undefined;
 
     const canon = canonicalUrl(url);
+    if (isSessionAiBrowseEnabled(session.id)) {
+      aiSessionGivenUrls.set(session.id, canon);
+      if (isSafeExternalHttpUrl(canon)) {
+        void ensureSiteLinksDiscovered(canon);
+      }
+    }
+    lastClientFrameBeatAt.delete(session.id);
     const existingClaim = aiClaimedUrls.get(session.id);
     if (existingClaim && canonicalUrl(existingClaim.url) === canon) {
       aiClaimedUrls.delete(session.id);
@@ -3558,6 +3586,7 @@ async function startServer() {
     session.inFocus = Boolean(visible && inFocus);
 
     if (visible && inFocus) {
+      lastClientFrameBeatAt.set(session.id, now);
       let deltaMs = 0;
       if (session.browserStatus === 'browsing' && session.lastHeartbeatAt > 0) {
         deltaMs = Math.max(0, Math.min(now - session.lastHeartbeatAt, 8000));
@@ -3581,8 +3610,22 @@ async function startServer() {
       session.browserStatus = 'browsing';
       session.lastHeartbeatAt = now;
     } else {
-      session.browserStatus = 'idle';
-      session.lastHeartbeatAt = now;
+      lastClientFrameBeatAt.delete(session.id);
+      if (
+        session.kind === 'emulated' &&
+        isSessionAiBrowseEnabled(session.id) &&
+        body?.forceIdle !== true
+      ) {
+        // Keep active server background browsing alive when the user switches tabs or leaves the page
+        session.inFocus = true;
+        if (session.browserStatus !== 'browsing') {
+          session.browserStatus = 'browsing';
+          session.lastHeartbeatAt = now;
+        }
+      } else {
+        session.browserStatus = 'idle';
+        session.lastHeartbeatAt = now;
+      }
     }
 
     maybeAutoQualifySession(session, now);
@@ -3869,6 +3912,7 @@ async function startServer() {
 
   const siteKnownLinks = new Map<string, Map<string, string>>();
   const siteLinksFetchedAt = new Map<string, number>();
+  const sitePageTitles = new Map<string, string>();
   const sitePageSignals = new Map<
     string,
     { ctas: PageCtaOption[]; forms: PageFormOption[]; updatedAt: number }
@@ -3877,6 +3921,19 @@ async function startServer() {
   const aiClaimedUrls = new Map<string, { url: string; claimedAt: number }>();
   const sessionRecentUrls = new Map<string, string[]>();
   const sessionPageSteps = new Map<string, { url: string; steps: number }>();
+  let aiSessionActive = false;
+  let aiSessionStartedAt = 0;
+  let aiSessionInstruction =
+    'Browse naturally across separate pages on this site: read sections, scroll smoothly, and explore pages independently.';
+  const aiDeviceIds = new Set<string>();
+  const aiSessionGivenUrls = new Map<string, string>();
+  const lastClientFrameBeatAt = new Map<string, number>();
+  const bgStepLastTickAt = new Map<string, number>();
+  const bgNextActionAt = new Map<string, number>();
+
+  function isSessionAiBrowseEnabled(sessionId: string): boolean {
+    return aiSessionActive || aiDeviceIds.has(sessionId);
+  }
   const AI_CLAIM_TTL_MS = 25_000;
   const SITE_LINKS_TTL_MS = 120_000;
   const SERVER_LEAD_CTA_RE =
@@ -3979,6 +4036,14 @@ async function startServer() {
       });
 
       const keyUrl = canonicalUrl(baseUrl);
+      const rawTitle = $('title').first().text().replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (rawTitle) {
+        if (sitePageTitles.size >= 400 && !sitePageTitles.has(keyUrl)) {
+          const oldestTitle = sitePageTitles.keys().next().value;
+          if (oldestTitle) sitePageTitles.delete(oldestTitle);
+        }
+        sitePageTitles.set(keyUrl, rawTitle);
+      }
       if (sitePageSignals.size >= 400) {
         const oldest = sitePageSignals.keys().next().value;
         if (oldest) sitePageSignals.delete(oldest);
@@ -4535,42 +4600,78 @@ async function startServer() {
     };
   }
 
-  let aiSessionActive = false;
-  let aiSessionStartedAt = 0;
+  app.get('/api/ai/status', (_req, res) => {
+    for (const sid of aiDeviceIds) {
+      if (!sessions.has(sid)) {
+        aiDeviceIds.delete(sid);
+      }
+    }
+    res.json({
+      active: aiSessionActive,
+      instruction: aiSessionInstruction,
+      startedAt: aiSessionStartedAt,
+      activeDeviceIds: Array.from(aiDeviceIds),
+    });
+  });
 
-  // Non-blocking start endpoint: immediately acknowledges start and discovers same-site links in background
+  // Non-blocking start endpoint: immediately acknowledges start, seeds background browsing, and discovers same-site links
   app.post('/api/ai/start', (req, res) => {
     const startedAt = Date.now();
-    aiSessionActive = true;
-    aiSessionStartedAt = startedAt;
-    aiClaimedUrls.clear();
-    sessionPageSteps.clear();
+    const scope = req.body?.scope === 'devices' ? 'devices' : 'all';
+    if (typeof req.body?.instruction === 'string' && req.body.instruction.trim()) {
+      aiSessionInstruction = req.body.instruction.trim().slice(0, 500);
+    }
+
+    if (scope === 'all') {
+      aiSessionActive = true;
+      aiSessionStartedAt = startedAt;
+      aiClaimedUrls.clear();
+      sessionPageSteps.clear();
+    } else if (!aiSessionStartedAt) {
+      aiSessionStartedAt = startedAt;
+    }
 
     const rawTargets = Array.isArray(req.body?.devices) ? req.body.devices : [];
     const urlsToWarm = new Set<string>();
 
-    for (const item of rawTargets.slice(0, 200)) {
+    for (const item of rawTargets.slice(0, 1500)) {
       if (!item || typeof item.url !== 'string') continue;
+      const sid = typeof item.sessionId === 'string' ? item.sessionId.trim() : '';
       const rawUrl = normalizeUrl(item.url);
-      if (isSafeExternalHttpUrl(rawUrl)) {
-        urlsToWarm.add(canonicalUrl(rawUrl));
-      }
-      if (typeof item.givenUrl === 'string' && item.givenUrl.trim()) {
-        const rawGiven = normalizeUrl(item.givenUrl);
-        if (isSafeExternalHttpUrl(rawGiven)) {
-          urlsToWarm.add(canonicalUrl(rawGiven));
+      const rawGiven =
+        typeof item.givenUrl === 'string' && item.givenUrl.trim()
+          ? normalizeUrl(item.givenUrl)
+          : rawUrl;
+      if (sid && sessions.has(sid)) {
+        if (scope === 'devices') {
+          aiDeviceIds.add(sid);
+        }
+        const anchor = isSafeExternalHttpUrl(rawGiven) ? canonicalUrl(rawGiven) : canonicalUrl(rawUrl);
+        aiSessionGivenUrls.set(sid, anchor);
+        if (!bgNextActionAt.has(sid)) {
+          bgNextActionAt.set(sid, startedAt + randomInt(400, 1800));
         }
       }
-      if (urlsToWarm.size >= 40) break;
+      if (urlsToWarm.size < 40 && isSafeExternalHttpUrl(rawUrl)) {
+        urlsToWarm.add(canonicalUrl(rawUrl));
+      }
+      if (urlsToWarm.size < 40 && isSafeExternalHttpUrl(rawGiven)) {
+        urlsToWarm.add(canonicalUrl(rawGiven));
+      }
     }
 
-    if (urlsToWarm.size === 0) {
-      for (const session of sessions.values()) {
-        if (session.kind !== 'emulated') continue;
+    for (const session of sessions.values()) {
+      if (session.kind !== 'emulated') continue;
+      if (scope === 'all' && !aiSessionGivenUrls.has(session.id)) {
+        aiSessionGivenUrls.set(session.id, canonicalUrl(session.current_url));
+        if (!bgNextActionAt.has(session.id)) {
+          bgNextActionAt.set(session.id, startedAt + randomInt(400, 1800));
+        }
+      }
+      if (urlsToWarm.size < 40) {
         const url = canonicalUrl(session.current_url);
         if (isSafeExternalHttpUrl(url)) {
           urlsToWarm.add(url);
-          if (urlsToWarm.size >= 40) break;
         }
       }
     }
@@ -4593,8 +4694,29 @@ async function startServer() {
     void Promise.all(warmWorkers);
   });
 
-  app.post('/api/ai/stop', (_req, res) => {
+  app.post('/api/ai/stop', (req, res) => {
+    const rawIds = Array.isArray(req.body?.sessionIds) ? req.body.sessionIds : null;
+    if (rawIds && rawIds.length > 0) {
+      for (const rawId of rawIds) {
+        if (typeof rawId !== 'string') continue;
+        aiDeviceIds.delete(rawId);
+        if (!aiSessionActive) {
+          aiSessionGivenUrls.delete(rawId);
+          bgStepLastTickAt.delete(rawId);
+          bgNextActionAt.delete(rawId);
+          aiClaimedUrls.delete(rawId);
+          sessionPageSteps.delete(rawId);
+        }
+      }
+      res.json({ ok: true, active: aiSessionActive });
+      return;
+    }
+
     aiSessionActive = false;
+    aiDeviceIds.clear();
+    aiSessionGivenUrls.clear();
+    bgStepLastTickAt.clear();
+    bgNextActionAt.clear();
     aiClaimedUrls.clear();
     sessionPageSteps.clear();
     res.json({ ok: true, active: false });
@@ -4712,6 +4834,301 @@ async function startServer() {
 
     res.json(coordinated);
   });
+
+  function navigateSessionInBackground(
+    session: DeviceSession,
+    rawTargetUrl: string,
+    now: number,
+    titleHint?: string
+  ) {
+    const normalized = normalizeUrl(rawTargetUrl);
+    if (!isSafeExternalHttpUrl(normalized)) return;
+    const targetUrl = canonicalUrl(normalized);
+    if (canonicalUrl(session.current_url) === targetUrl) return;
+
+    session.history = session.history.slice(0, session.historyIndex + 1);
+    if (session.history[session.history.length - 1] !== targetUrl) {
+      session.history.push(targetUrl);
+      if (session.history.length > 30) {
+        session.history = session.history.slice(-30);
+      }
+      session.historyIndex = session.history.length - 1;
+    }
+    session.current_url = targetUrl;
+    session.lastLoadedAt = now;
+    session.pageStartedAt = now;
+    session.activeBrowseMs = 0;
+    session.scrollPercent = 0;
+    session.interactions = 1;
+    session.browserStatus = 'browsing';
+    session.inFocus = true;
+    session.lastHeartbeatAt = now;
+    session.pageTitle = sitePageTitles.get(targetUrl) || titleHint || session.pageTitle;
+
+    const recent = sessionRecentUrls.get(session.id) || [];
+    if (recent[recent.length - 1] !== targetUrl) {
+      sessionRecentUrls.set(session.id, [...recent.slice(-7), targetUrl]);
+    }
+    sessionPageSteps.set(session.id, { url: targetUrl, steps: 0 });
+    recordLinkVisit(session, targetUrl, session.detectedTrackers || [], 'open', true);
+    void ensureSiteLinksDiscovered(targetUrl);
+  }
+
+  let bgDiscoveryInFlight = 0;
+  let bgCursor = 0;
+
+  function runServerBackgroundBrowseTick() {
+    if (!aiSessionActive && aiDeviceIds.size === 0) return;
+    const now = Date.now();
+    const eligible: DeviceSession[] = [];
+
+    for (const sid of aiDeviceIds) {
+      if (!sessions.has(sid)) {
+        aiDeviceIds.delete(sid);
+      }
+    }
+
+    for (const session of sessions.values()) {
+      if (session.kind !== 'emulated') continue;
+      if (!isSessionAiBrowseEnabled(session.id)) continue;
+      eligible.push(session);
+    }
+
+    if (eligible.length === 0) return;
+
+    const CLIENT_FOREGROUND_GRACE_MS = 4200;
+    const INITIAL_LOAD_GRACE_MS = 1800;
+    let backgroundUpdated = false;
+    const backgroundQueue: DeviceSession[] = [];
+
+    for (const session of eligible) {
+      const lastClientBeat = lastClientFrameBeatAt.get(session.id) || 0;
+      const clientDriving = lastClientBeat > 0 && now - lastClientBeat < CLIENT_FOREGROUND_GRACE_MS;
+      if (clientDriving) {
+        bgStepLastTickAt.delete(session.id);
+        continue;
+      }
+      if (lastClientBeat === 0 && now - (session.lastLoadedAt || 0) < INITIAL_LOAD_GRACE_MS) {
+        continue;
+      }
+
+      const prevRefAt = Math.max(
+        bgStepLastTickAt.get(session.id) || 0,
+        session.lastHeartbeatAt || 0
+      );
+      const deltaMs =
+        session.browserStatus === 'browsing' && prevRefAt > 0
+          ? Math.max(0, Math.min(now - prevRefAt, 6000))
+          : 0;
+
+      if (deltaMs > 0) {
+        session.activeBrowseMs += deltaMs;
+        session.totalBrowseMs += deltaMs;
+        const hit = linkHits.get(session.current_url);
+        if (hit) {
+          hit.totalBrowseMs += deltaMs;
+          hit.lastActiveAt = now;
+        } else {
+          linkHits.set(session.current_url, {
+            totalHits: 1,
+            totalBrowseMs: deltaMs,
+            lastActiveAt: now,
+            trackers: session.detectedTrackers || [],
+          });
+        }
+      }
+
+      if (
+        !session.hasGoogleTag &&
+        session.detectedTrackers?.some((t) =>
+          /google|gtag|gtm|plausible|umami|posthog|mixpanel|amplitude|clarity|matomo|fathom/i.test(
+            t.provider
+          )
+        )
+      ) {
+        session.hasGoogleTag = true;
+      }
+
+      session.browserStatus = 'browsing';
+      session.inFocus = true;
+      session.lastHeartbeatAt = now;
+      bgStepLastTickAt.set(session.id, now);
+      backgroundUpdated = true;
+
+      if (now >= (bgNextActionAt.get(session.id) || 0)) {
+        backgroundQueue.push(session);
+      }
+    }
+
+    if (backgroundQueue.length > 0) {
+      const maxStepsThisTick = Math.min(backgroundQueue.length, 60);
+      const startOffset = bgCursor % backgroundQueue.length;
+      bgCursor = (startOffset + maxStepsThisTick) % Math.max(1, backgroundQueue.length);
+
+      for (let idx = 0; idx < maxStepsThisTick; idx++) {
+        const session = backgroundQueue[(startOffset + idx) % backgroundQueue.length];
+        const curUrl = canonicalUrl(session.current_url);
+        const givenUrl = aiSessionGivenUrls.get(session.id) || curUrl;
+        let givenHost = '';
+        try {
+          givenHost = normalizeHost(new URL(givenUrl).hostname);
+        } catch {
+          givenHost = '';
+        }
+
+        if (
+          bgDiscoveryInFlight < 3 &&
+          givenHost &&
+          !siteKnownLinks.has(givenHost) &&
+          isSafeExternalHttpUrl(givenUrl)
+        ) {
+          bgDiscoveryInFlight += 1;
+          void ensureSiteLinksDiscovered(givenUrl).finally(() => {
+            bgDiscoveryInFlight = Math.max(0, bgDiscoveryInFlight - 1);
+          });
+        }
+
+        const links = getSiteLinksForUrl(givenHost, curUrl);
+        const cachedSignals = sitePageSignals.get(curUrl) || sitePageSignals.get(givenUrl);
+        const ctas = cachedSignals?.ctas || [];
+        const forms = cachedSignals?.forms || [];
+        const hasCtaClick = Boolean(session.leadEvents?.some((ev) => ev.type === 'cta_click'));
+
+        const prevStep = sessionPageSteps.get(session.id);
+        const stepsOnPage = prevStep && prevStep.url === curUrl ? prevStep.steps + 1 : 1;
+        sessionPageSteps.set(session.id, { url: curUrl, steps: stepsOnPage });
+
+        const basePlan = buildNaturalBrowsePlan({
+          sessionId: session.id,
+          instruction: aiSessionInstruction,
+          url: curUrl,
+          givenUrl,
+          title: session.pageTitle || sitePageTitles.get(curUrl) || '',
+          scrollPercent: session.scrollPercent,
+          historyDepth: session.historyIndex,
+          links,
+          stepsOnPage,
+          leadStage: session.leadStage,
+          hasCtaClick,
+          ctas,
+          forms,
+        });
+
+        const coordinated = assignSeparatePageForPhone(
+          session.id,
+          curUrl,
+          givenUrl,
+          links,
+          basePlan,
+          stepsOnPage,
+          session.scrollPercent
+        );
+
+        const actionsToRun = coordinated.actions.slice(0, 2);
+        let didNavigate = false;
+        let nextDelayMs = randomInt(2000, 3800);
+
+        for (const act of actionsToRun) {
+          if (act.type === 'scroll') {
+            const rawDy = act.dy ?? 180;
+            const rawDelta = Math.round((rawDy / 1400) * 100);
+            const deltaPct =
+              rawDelta === 0 && rawDy !== 0 ? (rawDy > 0 ? 10 : -10) : rawDelta;
+            session.scrollPercent = Math.max(
+              0,
+              Math.min(100, session.scrollPercent + deltaPct)
+            );
+            session.interactions += 1;
+          } else if (act.type === 'pause') {
+            session.interactions += 1;
+          } else if (act.type === 'click_cta') {
+            applyLeadEventToSession(
+              session,
+              {
+                type: 'cta_click',
+                label: act.label || 'Lead CTA',
+                url: act.targetUrl || session.current_url,
+              },
+              now
+            );
+            session.interactions += 1;
+            if (act.targetUrl && canonicalUrl(act.targetUrl) !== curUrl) {
+              navigateSessionInBackground(session, act.targetUrl, now, act.label);
+              didNavigate = true;
+              break;
+            }
+          } else if (act.type === 'start_form') {
+            applyLeadEventToSession(
+              session,
+              {
+                type: 'form_start',
+                label: act.label || 'Lead form',
+                url: session.current_url,
+              },
+              now
+            );
+            session.interactions += 1;
+          } else if (act.type === 'submit_lead') {
+            applyLeadEventToSession(
+              session,
+              {
+                type: 'generate_lead',
+                label: act.label || 'Lead form',
+                url: session.current_url,
+                contact: act.label ? { formName: act.label } : undefined,
+              },
+              now
+            );
+            session.interactions += 1;
+          } else if (act.type === 'click_link' && act.targetUrl) {
+            const matchedLink = links.find((l) => canonicalUrl(l.href) === canonicalUrl(act.targetUrl || ''));
+            navigateSessionInBackground(session, act.targetUrl, now, matchedLink?.text);
+            didNavigate = true;
+            break;
+          } else if (act.type === 'back') {
+            if (session.historyIndex > 0) {
+              session.historyIndex -= 1;
+              const backUrl = canonicalUrl(session.history[session.historyIndex]);
+              session.current_url = backUrl;
+              session.lastLoadedAt = now;
+              session.pageStartedAt = now;
+              session.activeBrowseMs = 0;
+              session.scrollPercent = 0;
+              session.interactions = 1;
+              session.browserStatus = 'browsing';
+              session.inFocus = true;
+              session.lastHeartbeatAt = now;
+              session.pageTitle = sitePageTitles.get(backUrl) || session.pageTitle;
+              sessionPageSteps.set(session.id, { url: backUrl, steps: 0 });
+              recordLinkVisit(session, backUrl, session.detectedTrackers || [], 'open', true);
+            } else {
+              navigateSessionInBackground(session, givenUrl, now);
+            }
+            didNavigate = true;
+            break;
+          }
+          if (act.pauseMs) {
+            nextDelayMs = Math.max(1800, Math.min(4500, act.pauseMs));
+          }
+        }
+
+        if (didNavigate) {
+          nextDelayMs = randomInt(2200, 3600);
+        }
+        maybeAutoQualifySession(session, now);
+        bgNextActionAt.set(session.id, now + nextDelayMs);
+      }
+    }
+
+    if (backgroundUpdated) {
+      broadcastRealtime();
+    }
+  }
+
+  // 2-second autonomous server background browse loop: keeps all phones browsing when user leaves the page or switches tabs
+  setInterval(() => {
+    runServerBackgroundBrowseTick();
+  }, 2000);
 
   // 1-second real-time presence ticker: checks active heartbeat timeouts and streams live browse timers
   let searchTickCounter = 0;
