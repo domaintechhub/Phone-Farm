@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  ArrowUpDown,
   Bookmark,
   Compass,
   Globe,
@@ -66,6 +67,8 @@ interface WorkspaceToolbarProps {
   onOpenPresets: () => void;
   workspaceOsMode?: 'home' | 'browser' | null;
   onSetWorkspaceOsMode?: (mode: 'home' | 'browser') => void;
+  autoSweep?: boolean;
+  onToggleAutoSweep?: () => void;
 }
 
 export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
@@ -103,6 +106,8 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
   onOpenPresets,
   workspaceOsMode,
   onSetWorkspaceOsMode,
+  autoSweep = true,
+  onToggleAutoSweep,
 }) => {
   const activeBrowsers = realtime?.activeBrowsers ?? 0;
   const totalBrowseMs = realtime?.totalBrowseMs ?? 0;
@@ -365,6 +370,27 @@ export const WorkspaceToolbar: React.FC<WorkspaceToolbarProps> = ({
                   <span>Web</span>
                 </button>
               </div>
+            )}
+
+            {deviceCount > 0 && onToggleAutoSweep && (
+              <button
+                type="button"
+                onClick={onToggleAutoSweep}
+                aria-pressed={autoSweep}
+                title={
+                  autoSweep
+                    ? 'Slowly moving up & down from first to last phone — click to pause'
+                    : 'Resume slow up & down sweep across opened phones'
+                }
+                className={`min-h-[36px] px-2.5 text-xs font-medium rounded-xl border inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  autoSweep
+                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-white dark:bg-[#131720] border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+                <span>{autoSweep ? 'Auto-scroll' : 'Paused'}</span>
+              </button>
             )}
           </div>
 

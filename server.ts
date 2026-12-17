@@ -1144,6 +1144,21 @@ function getEffectiveStatusAndPendingMs(
   session: DeviceSession,
   now: number
 ): { status: BrowserStatus; pendingMs: number } {
+  if (session.kind === 'emulated') {
+    if (session.browserStatus === 'loading' && now - (session.lastLoadedAt || 0) > 2200) {
+      session.browserStatus = 'browsing';
+      session.inFocus = true;
+      session.lastHeartbeatAt = now;
+    }
+    if (session.browserStatus === 'browsing') {
+      const pendingMs =
+        session.lastHeartbeatAt > 0
+          ? Math.min(Math.max(0, now - session.lastHeartbeatAt), 5000)
+          : 0;
+      return { status: 'browsing', pendingMs };
+    }
+    return { status: session.browserStatus, pendingMs: 0 };
+  }
   if (session.browserStatus === 'browsing') {
     if (session.lastHeartbeatAt > 0 && now - session.lastHeartbeatAt <= BROWSER_TIMEOUT_MS) {
       const pendingMs = Math.min(Math.max(0, now - session.lastHeartbeatAt), 5000);
@@ -2150,12 +2165,7 @@ function injectBridgeIntoHtml(
   }
 
   function isForegroundFocused() {
-    if (document.visibilityState !== 'visible') return false;
-    try {
-      return typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : true;
-    } catch (e) {
-      return true;
-    }
+    return document.visibilityState === 'visible';
   }
 
   function detectGoogleTagOrSdk() {
@@ -2504,7 +2514,7 @@ function injectBridgeIntoHtml(
     if (d.type === 'scroll' || d.type === 'ai_scroll') {
       dispatchHumanSignal();
       pendingInteractions += 1;
-      var glideMs = d.type === 'ai_scroll' ? 1150 : 480;
+      var glideMs = d.type === 'ai_scroll' ? 1550 : 480;
       suppressScrollEventsUntil = Date.now() + glideMs + 250;
       smoothHumanScroll(d.dx || 0, d.dy || 0, glideMs, function() {
         sendHeartbeat();
@@ -3016,9 +3026,10 @@ async function startServer() {
       ...(opts.wdaBase ? { wda_base: opts.wdaBase } : {}),
       createdAt: now,
       lastLoadedAt: now,
-      browserStatus: 'loading',
+      browserStatus: opts.kind === 'emulated' ? 'browsing' : 'loading',
+      inFocus: opts.kind === 'emulated',
       pageStartedAt: now,
-      lastHeartbeatAt: 0,
+      lastHeartbeatAt: opts.kind === 'emulated' ? now : 0,
       activeBrowseMs: 0,
       totalBrowseMs: 0,
       scrollPercent: 0,
@@ -3189,6 +3200,7 @@ async function startServer() {
     lastClientFrameBeatAt.clear();
     bgStepLastTickAt.clear();
     bgNextActionAt.clear();
+    bgScrollDirections.clear();
     aiClaimedUrls.clear();
     sessionRecentUrls.clear();
     sessionPageSteps.clear();
@@ -3208,6 +3220,7 @@ async function startServer() {
     lastClientFrameBeatAt.delete(req.params.id);
     bgStepLastTickAt.delete(req.params.id);
     bgNextActionAt.delete(req.params.id);
+    bgScrollDirections.delete(req.params.id);
     aiClaimedUrls.delete(req.params.id);
     sessionRecentUrls.delete(req.params.id);
     sessionPageSteps.delete(req.params.id);
@@ -3616,17 +3629,13 @@ async function startServer() {
       session.lastHeartbeatAt = now;
     } else {
       lastClientFrameBeatAt.delete(session.id);
-      if (
-        session.kind === 'emulated' &&
-        isSessionAiBrowseEnabled(session.id) &&
-        body?.forceIdle !== true
-      ) {
-        // Keep active server background browsing alive when the user switches tabs or leaves the page
+      if (session.kind === 'emulated' && body?.forceIdle !== true) {
+        // Keep opened emulated devices online/browsing even when the user switches tabs or leaves the page
         session.inFocus = true;
         if (session.browserStatus !== 'browsing') {
           session.browserStatus = 'browsing';
-          session.lastHeartbeatAt = now;
         }
+        session.lastHeartbeatAt = now;
       } else {
         session.browserStatus = 'idle';
         session.lastHeartbeatAt = now;
@@ -3935,6 +3944,7 @@ async function startServer() {
   const lastClientFrameBeatAt = new Map<string, number>();
   const bgStepLastTickAt = new Map<string, number>();
   const bgNextActionAt = new Map<string, number>();
+  const bgScrollDirections = new Map<string, 1 | -1>();
 
   function isSessionAiBrowseEnabled(sessionId: string): boolean {
     return aiSessionActive || aiDeviceIds.has(sessionId);
@@ -4373,26 +4383,39 @@ async function startServer() {
     }
 
     // Gentle human reading scroll steps (smaller distance + natural reading pause)
+    const dir = bgScrollDirections.get(opts.sessionId) ?? 1;
+    if (opts.scrollPercent >= 84) {
+      bgScrollDirections.set(opts.sessionId, -1);
+    } else if (opts.scrollPercent <= 8) {
+      bgScrollDirections.set(opts.sessionId, 1);
+    }
+    const activeDir = bgScrollDirections.get(opts.sessionId) ?? dir;
+
     actions.push({
       type: 'scroll',
-      dy: randomInt(130, 220),
+      dy: activeDir * randomInt(90, 145),
       pauseMs: randomInt(minPause, maxPause),
-      note: opts.stepsOnPage <= 1 ? `Scanning ${pageLabel}` : 'Reading page content',
+      note:
+        activeDir < 0
+          ? 'Scrolling slowly back up'
+          : opts.stepsOnPage <= 1
+            ? `Scanning ${pageLabel}`
+            : 'Reading page slowly',
     });
 
-    if (opts.stepsOnPage >= 2 && Math.random() < 0.25) {
+    if (opts.stepsOnPage >= 2 && Math.random() < 0.2) {
       actions.push({
         type: 'scroll',
-        dy: -randomInt(85, 140),
+        dy: -activeDir * randomInt(65, 110),
         pauseMs: randomInt(minPause, maxPause),
         note: 'Re-reading section',
       });
     } else {
       actions.push({
         type: 'scroll',
-        dy: randomInt(140, 240),
+        dy: activeDir * randomInt(95, 155),
         pauseMs: randomInt(minPause, maxPause),
-        note: 'Reading further down',
+        note: activeDir < 0 ? 'Scrolling slowly up' : 'Scrolling slowly down',
       });
     }
 
@@ -4883,7 +4906,7 @@ async function startServer() {
   let bgCursor = 0;
 
   function runServerBackgroundBrowseTick() {
-    if (!aiSessionActive && aiDeviceIds.size === 0) return;
+    if (sessions.size === 0) return;
     const now = Date.now();
     const eligible: DeviceSession[] = [];
 
@@ -4895,14 +4918,13 @@ async function startServer() {
 
     for (const session of sessions.values()) {
       if (session.kind !== 'emulated') continue;
-      if (!isSessionAiBrowseEnabled(session.id)) continue;
       eligible.push(session);
     }
 
     if (eligible.length === 0) return;
 
     const CLIENT_FOREGROUND_GRACE_MS = 4200;
-    const INITIAL_LOAD_GRACE_MS = 1800;
+    const INITIAL_LOAD_GRACE_MS = 1600;
     let backgroundUpdated = false;
     const backgroundQueue: DeviceSession[] = [];
 
@@ -4914,6 +4936,13 @@ async function startServer() {
         continue;
       }
       if (lastClientBeat === 0 && now - (session.lastLoadedAt || 0) < INITIAL_LOAD_GRACE_MS) {
+        // Still mark emulated sessions online immediately so opened devices always appear ON
+        if (session.browserStatus === 'loading') {
+          session.browserStatus = 'browsing';
+          session.inFocus = true;
+          session.lastHeartbeatAt = now;
+          backgroundUpdated = true;
+        }
         continue;
       }
 
@@ -4961,7 +4990,19 @@ async function startServer() {
       backgroundUpdated = true;
 
       if (now >= (bgNextActionAt.get(session.id) || 0)) {
-        backgroundQueue.push(session);
+        if (isSessionAiBrowseEnabled(session.id)) {
+          backgroundQueue.push(session);
+        } else {
+          // Always-on slow up-and-down keep-alive scroll even when full AI navigation isn't active
+          let dir = bgScrollDirections.get(session.id) ?? 1;
+          if (session.scrollPercent >= 96) dir = -1;
+          else if (session.scrollPercent <= 4) dir = 1;
+          bgScrollDirections.set(session.id, dir);
+          const stepPct = randomInt(4, 7);
+          session.scrollPercent = Math.max(0, Math.min(100, session.scrollPercent + dir * stepPct));
+          session.interactions += 1;
+          bgNextActionAt.set(session.id, now + randomInt(2400, 3800));
+        }
       }
     }
 
@@ -5143,7 +5184,7 @@ async function startServer() {
     let hasLiveOrTransition = false;
     for (const session of sessions.values()) {
       if (session.browserStatus === 'browsing') {
-        if (now - session.lastHeartbeatAt > BROWSER_TIMEOUT_MS) {
+        if (session.kind !== 'emulated' && now - session.lastHeartbeatAt > BROWSER_TIMEOUT_MS) {
           session.browserStatus = 'idle';
         }
         hasLiveOrTransition = true;

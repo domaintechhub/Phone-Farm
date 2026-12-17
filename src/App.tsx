@@ -152,6 +152,14 @@ export default function App() {
     }
   });
   const [focusedDeviceId, setFocusedDeviceId] = useState<string | null>(null);
+  const [autoSweep, setAutoSweep] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('phonefarm_auto_sweep');
+      return saved === 'false' ? false : true;
+    } catch {
+      return true;
+    }
+  });
   const [workspaceOsView, setWorkspaceOsView] = useState<{ mode: DeviceOsScreen; nonce: number } | null>(null);
   const [stopAiNonce, setStopAiNonce] = useState(0);
   const initialHomeDeviceIdsRef = useRef<Set<string>>(new Set());
@@ -349,11 +357,14 @@ export default function App() {
 
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') {
-        // Drop any queued idle/hidden transitions for devices actively auto-browsing on the server
+        const emulatedSet = new Set(
+          devicesRef.current.filter((d) => d.kind === 'emulated').map((d) => d.id)
+        );
+        // Drop any queued idle/hidden transitions for opened emulated devices so the server keeps them active
         for (const [id, item] of pendingHeartbeatsRef.current.entries()) {
           if (
             !item.visible &&
-            (aiActiveRef.current || autoBrowseDeviceIdsRef.current.has(id))
+            (emulatedSet.has(id) || aiActiveRef.current || autoBrowseDeviceIdsRef.current.has(id))
           ) {
             pendingHeartbeatsRef.current.delete(id);
           }
@@ -711,6 +722,18 @@ export default function App() {
       // ignore storage errors
     }
   };
+
+  const handleToggleAutoSweep = useCallback(() => {
+    setAutoSweep((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('phonefarm_auto_sweep', next ? 'true' : 'false');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const handleToggleTheme = () => {
     const next = !isDark;
@@ -1614,6 +1637,119 @@ export default function App() {
     [devices, focusedDeviceId, platformFilter]
   );
 
+  // Smooth slow up-and-down sweep from the first opened phone to the last opened phone
+  const sweepDirRef = useRef<1 | -1>(1);
+  const sweepPausedUntilRef = useRef<number>(0);
+  const sweepHoldUntilRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (
+      !autoSweep ||
+      activeSection !== 'devices' ||
+      visibleDevices.length === 0 ||
+      Boolean(focusedDeviceId) ||
+      isAddOpen ||
+      isPresetsOpen ||
+      Boolean(snapshotDevice)
+    ) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs: number | null = null;
+    let exactY = window.scrollY;
+
+    const pauseBriefly = () => {
+      sweepPausedUntilRef.current = Date.now() + 4500;
+      exactY = window.scrollY;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        pauseBriefly();
+      }
+    };
+
+    window.addEventListener('wheel', pauseBriefly, { passive: true });
+    window.addEventListener('touchstart', pauseBriefly, { passive: true });
+    window.addEventListener('keydown', onKeyDown, { passive: true });
+
+    const step = (ts: number) => {
+      const now = Date.now();
+      if (lastTs === null) {
+        lastTs = ts;
+        exactY = window.scrollY;
+      }
+      const dtSec = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000));
+      lastTs = ts;
+
+      const activeTag = document.activeElement?.tagName;
+      const isEditingInput =
+        activeTag === 'INPUT' ||
+        activeTag === 'TEXTAREA' ||
+        activeTag === 'SELECT' ||
+        Boolean((document.activeElement as HTMLElement | null)?.isContentEditable);
+
+      if (
+        document.visibilityState === 'visible' &&
+        !isEditingInput &&
+        now >= sweepPausedUntilRef.current &&
+        now >= sweepHoldUntilRef.current
+      ) {
+        const maxScroll = Math.max(
+          0,
+          document.documentElement.scrollHeight - window.innerHeight
+        );
+        if (maxScroll > 12) {
+          if (Math.abs(window.scrollY - exactY) > 18) {
+            exactY = window.scrollY;
+          }
+          const speedPxPerSec = 34;
+          exactY += sweepDirRef.current * speedPxPerSec * dtSec;
+
+          if (exactY >= maxScroll) {
+            exactY = maxScroll;
+            sweepDirRef.current = -1;
+            sweepHoldUntilRef.current = now + 1400;
+          } else if (exactY <= 0) {
+            exactY = 0;
+            sweepDirRef.current = 1;
+            sweepHoldUntilRef.current = now + 1400;
+          }
+
+          window.scrollTo({ top: Math.round(exactY), behavior: 'instant' as ScrollBehavior });
+        }
+      }
+
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('wheel', pauseBriefly);
+      window.removeEventListener('touchstart', pauseBriefly);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [
+    autoSweep,
+    activeSection,
+    visibleDevices.length,
+    focusedDeviceId,
+    isAddOpen,
+    isPresetsOpen,
+    snapshotDevice,
+  ]);
+
   // Budget live iframe instances dynamically (prioritizing focused + on-screen cards)
   // so 1000+ concurrent devices remain fast and never exhaust browser tab memory.
   const activeFrameIds = useMemo(() => {
@@ -1690,6 +1826,8 @@ export default function App() {
           onOpenPresets={() => setIsPresetsOpen(true)}
           workspaceOsMode={workspaceOsView?.mode === 'browser' ? 'browser' : workspaceOsView?.mode === 'home' ? 'home' : null}
           onSetWorkspaceOsMode={(mode) => setWorkspaceOsView({ mode, nonce: Date.now() })}
+          autoSweep={autoSweep}
+          onToggleAutoSweep={handleToggleAutoSweep}
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
@@ -1818,6 +1956,7 @@ export default function App() {
                       onWakeFrame={handleWakeFrame}
                       aiActive={aiActive}
                       serverAutoBrowse={serverAutoBrowseIds.has(device.id)}
+                      autoScrollDevices={autoSweep}
                       stopAiNonce={stopAiNonce}
                       aiInstruction={aiInstruction}
                       onAiError={handleAiError}

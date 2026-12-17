@@ -12,7 +12,7 @@ import {
   Sun,
   Wifi,
 } from 'lucide-react';
-import type { DeviceSession, LoadMode } from '../types.ts';
+import type { BrowserStatus, DeviceSession, LoadMode } from '../types.ts';
 import {
   AppIconSvg,
   GALAXY_DOCK_APPS,
@@ -76,6 +76,7 @@ interface DeviceOSViewportProps {
   showStaticPopupHint: boolean;
   onOpenPhoneWindow: () => void;
   isAiBrowsing?: boolean;
+  deviceStatus?: BrowserStatus;
   aiStatusText?: string | null;
   scrollPercent?: number;
 }
@@ -102,6 +103,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
   showStaticPopupHint,
   onOpenPhoneWindow,
   isAiBrowsing = false,
+  deviceStatus,
   aiStatusText,
   scrollPercent = 0,
 }) => {
@@ -770,54 +772,63 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
       {/* Main Web Content Area */}
       <div className="flex-1 min-h-0 relative bg-white">
         {!frameActive ? (
-          <div className="w-full h-full bg-neutral-50 flex flex-col items-center justify-center p-6 text-center gap-3">
-            <AppIconSvg id={brand === 'ios' ? 'safari' : 'chrome'} shape={iconShape} size={52} />
-            <div className="text-[13px] font-semibold text-neutral-800 flex items-center gap-1.5">
-              {isAiBrowsing && (
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
-              )}
-              <span>
-                {brand === 'ios' ? 'Safari' : 'Chrome'} · {isAiBrowsing ? 'Browsing live' : 'Standby'}
-              </span>
-            </div>
-            <div className="text-[12px] font-mono text-neutral-500 truncate max-w-full px-3">
-              {displayDomain}
-            </div>
-            {isAiBrowsing && (
-              <div className="w-full max-w-[260px] rounded-xl bg-white border border-blue-200 px-3 py-2 text-left space-y-1.5 shadow-xs">
-                <div className="text-[11px] font-mono text-blue-700 truncate">
-                  {aiStatusText || 'Browsing page…'}
+          (() => {
+            const isOnline =
+              isAiBrowsing ||
+              deviceStatus === 'browsing' ||
+              device.browserStatus === 'browsing';
+            return (
+              <div className="w-full h-full bg-neutral-50 flex flex-col items-center justify-center p-6 text-center gap-3">
+                <AppIconSvg id={brand === 'ios' ? 'safari' : 'chrome'} shape={iconShape} size={52} />
+                <div className="text-[13px] font-semibold text-neutral-800 flex items-center gap-1.5">
+                  {isOnline && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
+                  )}
+                  <span>
+                    {brand === 'ios' ? 'Safari' : 'Chrome'} ·{' '}
+                    {isAiBrowsing ? 'Browsing live' : isOnline ? 'Online' : 'Standby'}
+                  </span>
                 </div>
-                <div className="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-blue-600 rounded-full transition-all duration-300"
-                    style={{ width: `${Math.max(8, Math.min(100, scrollPercent || 15))}%` }}
-                  />
+                <div className="text-[12px] font-mono text-neutral-500 truncate max-w-full px-3">
+                  {displayDomain}
                 </div>
-                <div className="text-[10px] font-mono text-neutral-400 tabular-nums">
-                  Scroll depth: {scrollPercent}%
+                {isOnline && (
+                  <div className="w-full max-w-[260px] rounded-xl bg-white border border-blue-200 px-3 py-2 text-left space-y-1.5 shadow-xs">
+                    <div className="text-[11px] font-mono text-blue-700 truncate">
+                      {aiStatusText || 'Active · moving slowly up & down'}
+                    </div>
+                    <div className="h-1.5 bg-neutral-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-600 rounded-full transition-all duration-300"
+                        style={{ width: `${Math.max(8, Math.min(100, scrollPercent || 12))}%` }}
+                      />
+                    </div>
+                    <div className="text-[10px] font-mono text-neutral-400 tabular-nums">
+                      Scroll depth: {scrollPercent}%
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-center gap-2 mt-1">
+                  {onWakeFrame && (
+                    <button
+                      type="button"
+                      onClick={() => onWakeFrame(device.id)}
+                      className="px-4 py-2 text-[12px] font-medium rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
+                    >
+                      {isOnline ? 'Watch live' : 'Load page'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onChangeOsScreen('home')}
+                    className="px-4 py-2 text-[12px] font-medium rounded-xl bg-neutral-200 text-neutral-800 hover:bg-neutral-300 transition-colors cursor-pointer"
+                  >
+                    Home Screen
+                  </button>
                 </div>
               </div>
-            )}
-            <div className="flex items-center gap-2 mt-1">
-              {onWakeFrame && (
-                <button
-                  type="button"
-                  onClick={() => onWakeFrame(device.id)}
-                  className="px-4 py-2 text-[12px] font-medium rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
-                >
-                  {isAiBrowsing ? 'Watch live' : 'Load page'}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onChangeOsScreen('home')}
-                className="px-4 py-2 text-[12px] font-medium rounded-xl bg-neutral-200 text-neutral-800 hover:bg-neutral-300 transition-colors cursor-pointer"
-              >
-                Home Screen
-              </button>
-            </div>
-          </div>
+            );
+          })()
         ) : srcReady ? (
           <iframe
             ref={iframeRef}

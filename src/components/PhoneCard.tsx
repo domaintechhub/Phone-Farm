@@ -59,6 +59,7 @@ interface PhoneCardProps {
   onWakeFrame?: (id: string) => void;
   aiActive: boolean;
   serverAutoBrowse?: boolean;
+  autoScrollDevices?: boolean;
   stopAiNonce?: number;
   aiInstruction: string;
   onAiError: (message: string) => void;
@@ -104,6 +105,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   onWakeFrame,
   aiActive,
   serverAutoBrowse = false,
+  autoScrollDevices = true,
   stopAiNonce = 0,
   aiInstruction,
   onAiError,
@@ -300,19 +302,13 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     return () => window.removeEventListener('message', onMessage);
   }, [device.id]);
 
-  // In Direct mode (cross-origin iframe), Standby Auto Browse, or real devices, track live heartbeats cleanly
+  // In Direct mode (cross-origin iframe), Standby Keep-Alive, or real devices, track live heartbeats cleanly
   useEffect(() => {
-    if (!tabVisible && effectiveAiActive && device.kind === 'emulated') {
-      // Server-side background browse engine drives this device while browser tab is hidden
+    if (!tabVisible && device.kind === 'emulated') {
+      // Server-side background engine keeps all opened emulated devices online while browser tab is hidden
       return;
     }
     if (device.kind === 'emulated' && !frameActive) {
-      if (!effectiveAiActive) {
-        if (device.browserStatus === 'loading' || device.browserStatus === 'browsing') {
-          onHeartbeat(device.id, { visible: false, inFocus: false, pageLoaded: true });
-        }
-        return;
-      }
       const pingStandby = () => {
         const isVisible = document.visibilityState === 'visible';
         if (!isVisible) return;
@@ -322,12 +318,12 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
           pageLoaded: true,
         });
       };
-      const initTimer = window.setTimeout(pingStandby, Math.floor(Math.random() * 1000));
+      const initTimer = window.setTimeout(pingStandby, Math.floor(Math.random() * 1200));
       const timer = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
           onHeartbeat(device.id, { visible: true, inFocus: true });
         }
-      }, 3500);
+      }, 4200);
       return () => {
         window.clearTimeout(initTimer);
         window.clearInterval(timer);
@@ -339,7 +335,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
     const ping = (pageLoaded = false) => {
       const isVisible = document.visibilityState === 'visible';
-      if (!isVisible && effectiveAiActive && device.kind === 'emulated') return;
+      if (!isVisible && device.kind === 'emulated') return;
       onHeartbeat(device.id, {
         visible: isVisible,
         inFocus: isVisible,
@@ -361,7 +357,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [device.id, device.kind, device.browserStatus, frameActive, effectiveAiActive, tabVisible, loadMode, isLoading, onHeartbeat]);
+  }, [device.id, device.kind, frameActive, tabVisible, loadMode, isLoading, onHeartbeat]);
 
   const callbacksRef = useRef({ onNavigate, onInput, onAiError, onHeartbeat });
   callbacksRef.current = { onNavigate, onInput, onAiError, onHeartbeat };
@@ -685,6 +681,83 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       cancelled = true;
     };
   }, [effectiveAiActive, tabVisible, device.id, device.current_url, device.kind, loadMode, isLoading, frameActive]);
+
+  // Gentle slow up-and-down page scrolling inside each opened phone when AI Auto Browse isn't driving
+  const passiveScrollDirRef = useRef<1 | -1>(1);
+  const lastPassivePctRef = useRef<number | null>(null);
+  const stuckPassiveTicksRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (
+      !autoScrollDevices ||
+      !tabVisible ||
+      !frameActive ||
+      loadMode !== 'proxy' ||
+      isLoading ||
+      effectiveAiActive ||
+      osScreen !== 'browser' ||
+      device.kind !== 'emulated'
+    ) {
+      return;
+    }
+
+    let hash = 0;
+    for (let i = 0; i < device.id.length; i++) {
+      hash = (hash * 31 + device.id.charCodeAt(i)) | 0;
+    }
+    const initialDelayMs = 650 + (Math.abs(hash) % 1200);
+    let intervalId: number | null = null;
+
+    const tick = () => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win) return;
+      const pct = latestContextRef.current?.scrollPercent ?? deviceMetaRef.current.scrollPercent ?? 0;
+      if (lastPassivePctRef.current !== null && Math.abs(pct - lastPassivePctRef.current) < 1) {
+        stuckPassiveTicksRef.current += 1;
+      } else {
+        stuckPassiveTicksRef.current = 0;
+      }
+      lastPassivePctRef.current = pct;
+
+      if (pct >= 92 || (passiveScrollDirRef.current > 0 && stuckPassiveTicksRef.current >= 2 && pct > 0)) {
+        passiveScrollDirRef.current = -1;
+        stuckPassiveTicksRef.current = 0;
+      } else if (pct <= 6 || (passiveScrollDirRef.current < 0 && stuckPassiveTicksRef.current >= 2)) {
+        passiveScrollDirRef.current = 1;
+        stuckPassiveTicksRef.current = 0;
+      }
+
+      win.postMessage(
+        {
+          target: 'phonefarm-frame',
+          type: 'ai_scroll',
+          dx: 0,
+          dy: passiveScrollDirRef.current * 105,
+        },
+        '*'
+      );
+    };
+
+    const startTimer = window.setTimeout(() => {
+      tick();
+      intervalId = window.setInterval(tick, 2300);
+    }, initialDelayMs);
+
+    return () => {
+      window.clearTimeout(startTimer);
+      if (intervalId !== null) window.clearInterval(intervalId);
+    };
+  }, [
+    autoScrollDevices,
+    tabVisible,
+    frameActive,
+    loadMode,
+    isLoading,
+    effectiveAiActive,
+    osScreen,
+    device.id,
+    device.kind,
+  ]);
 
   const scaleFactor = containerWidth / cssWidth;
 
@@ -1190,6 +1263,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                       showStaticPopupHint={isStaticMode() && device.kind === 'emulated'}
                       onOpenPhoneWindow={() => openPhoneWindow(device.current_url, cssWidth, cssHeight)}
                       isAiBrowsing={effectiveAiActive}
+                      deviceStatus={liveStatus}
                       aiStatusText={aiStatusText}
                       scrollPercent={scrollPct}
                     />
@@ -1214,6 +1288,7 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||
     prev.serverAutoBrowse !== next.serverAutoBrowse ||
+    prev.autoScrollDevices !== next.autoScrollDevices ||
     prev.stopAiNonce !== next.stopAiNonce ||
     prev.serverNow !== next.serverNow ||
     prev.initialOsScreen !== next.initialOsScreen ||
