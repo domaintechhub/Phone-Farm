@@ -155,6 +155,7 @@ export default function App() {
   const [workspaceOsView, setWorkspaceOsView] = useState<{ mode: DeviceOsScreen; nonce: number } | null>(null);
   const [stopAiNonce, setStopAiNonce] = useState(0);
   const initialHomeDeviceIdsRef = useRef<Set<string>>(new Set());
+  const initialBrowserDeviceIdsRef = useRef<Set<string>>(new Set());
   const [inViewIds, setInViewIds] = useState<Set<string>>(() => new Set());
   const [manualWakeIds, setManualWakeIds] = useState<string[]>([]);
   const [liveFrameBudget, setLiveFrameBudget] = useState<number>(MAX_LIVE_FRAMES);
@@ -808,9 +809,15 @@ export default function App() {
       });
       const nextDevices = [...devicesRef.current, ...res.devices];
       if (payload.startOnHome) {
-        for (const d of res.devices) initialHomeDeviceIdsRef.current.add(d.id);
+        for (const d of res.devices) {
+          initialHomeDeviceIdsRef.current.add(d.id);
+          initialBrowserDeviceIdsRef.current.delete(d.id);
+        }
       } else {
-        for (const d of res.devices) initialHomeDeviceIdsRef.current.delete(d.id);
+        for (const d of res.devices) {
+          initialHomeDeviceIdsRef.current.delete(d.id);
+          initialBrowserDeviceIdsRef.current.add(d.id);
+        }
       }
       setDevices(nextDevices);
       if (payload.autoBrowse) {
@@ -855,8 +862,10 @@ export default function App() {
     }
     if (payload.startOnHome) {
       initialHomeDeviceIdsRef.current.add(res.device.id);
+      initialBrowserDeviceIdsRef.current.delete(res.device.id);
     } else {
       initialHomeDeviceIdsRef.current.delete(res.device.id);
+      initialBrowserDeviceIdsRef.current.add(res.device.id);
     }
     const nextDevices = [...devicesRef.current, res.device];
     setDevices(nextDevices);
@@ -913,6 +922,8 @@ export default function App() {
       });
       setFocusedDeviceId((cur) => (cur === id ? null : cur));
       setManualWakeIds((prev) => prev.filter((w) => w !== id));
+      initialHomeDeviceIdsRef.current.delete(id);
+      initialBrowserDeviceIdsRef.current.delete(id);
       latestFrameStorageRef.current.delete(id);
       memoryMonitorRef.current.markDeviceRemoved(id);
       setMemoryActions((prev) => {
@@ -945,6 +956,8 @@ export default function App() {
     setFocusedDeviceId(null);
     setManualWakeIds([]);
     setMemoryActions({});
+    initialHomeDeviceIdsRef.current.clear();
+    initialBrowserDeviceIdsRef.current.clear();
     latestFrameStorageRef.current.clear();
     memoryMonitorRef.current.resetAll();
     purgeStaleParentFrameStorage(new Set());
@@ -1080,6 +1093,8 @@ export default function App() {
           url: targetUrl,
           ...(attribution ? { attribution } : {}),
         });
+        initialHomeDeviceIdsRef.current.delete(res.device.id);
+        initialBrowserDeviceIdsRef.current.add(res.device.id);
         const nextDevices = [res.device];
         setDevices(nextDevices);
         if (autoBrowse) {
@@ -1095,6 +1110,10 @@ export default function App() {
       }
 
       const res = await api.navigateAll(targetUrl, attribution);
+      for (const d of res.devices) {
+        initialHomeDeviceIdsRef.current.delete(d.id);
+        initialBrowserDeviceIdsRef.current.add(d.id);
+      }
       setDevices(res.devices);
       if (autoBrowse) {
         startAutoBrowseForDevices(res.devices);
@@ -1343,6 +1362,10 @@ export default function App() {
           }
         }
 
+        for (const d of finalDevices) {
+          initialHomeDeviceIdsRef.current.delete(d.id);
+          initialBrowserDeviceIdsRef.current.add(d.id);
+        }
         setDevices(finalDevices);
         if (payload.autoBrowse) {
           startAutoBrowseForDevices(finalDevices);
@@ -1785,9 +1808,11 @@ export default function App() {
                       initialOsScreen={
                         initialHomeDeviceIdsRef.current.has(device.id)
                           ? 'home'
-                          : device.current_url === 'https://example.com'
-                            ? 'home'
-                            : 'browser'
+                          : initialBrowserDeviceIdsRef.current.has(device.id)
+                            ? 'browser'
+                            : device.current_url === 'https://example.com'
+                              ? 'home'
+                              : 'browser'
                       }
                       workspaceOsView={workspaceOsView}
                       onWakeFrame={handleWakeFrame}

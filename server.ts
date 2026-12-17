@@ -3234,6 +3234,9 @@ async function startServer() {
       session.history = session.history.slice(0, session.historyIndex + 1);
       if (session.history[session.history.length - 1] !== url) {
         session.history.push(url);
+        if (session.history.length > 30) {
+          session.history.shift();
+        }
         session.historyIndex = session.history.length - 1;
       }
       session.current_url = url;
@@ -3249,7 +3252,6 @@ async function startServer() {
       session.browserStatus = 'loading';
       session.pageTitle = undefined;
 
-      const canon = canonicalUrl(url);
       if (isSessionAiBrowseEnabled(session.id)) {
         aiSessionGivenUrls.set(session.id, canon);
       }
@@ -3321,6 +3323,9 @@ async function startServer() {
     session.history = session.history.slice(0, session.historyIndex + 1);
     if (session.history[session.history.length - 1] !== url) {
       session.history.push(url);
+      if (session.history.length > 30) {
+        session.history.shift();
+      }
       session.historyIndex = session.history.length - 1;
     }
     session.current_url = url;

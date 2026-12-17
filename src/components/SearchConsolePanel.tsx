@@ -1371,6 +1371,11 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                 {devices.length > 0 && ![1, 2, 5, 10, 20].includes(devices.length) && (
                   <option value={devices.length}>Current fleet ({devices.length})</option>
                 )}
+                {![1, 2, 5, 10, 20].includes(deviceCount) && deviceCount !== devices.length && (
+                  <option value={deviceCount}>
+                    {deviceCount} {deviceCount === 1 ? 'device' : 'devices'}
+                  </option>
+                )}
               </select>
             </div>
 

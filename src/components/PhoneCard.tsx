@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Camera,
@@ -142,6 +142,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const wasAiActiveRef = useRef<boolean>(false);
   const lastHandledMemoryNonceRef = useRef<number>(0);
   const lastHandledOsNonceRef = useRef<number>(workspaceOsView?.nonce ?? 0);
+  const prevServerAutoBrowseRef = useRef<boolean>(serverAutoBrowse);
   const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
@@ -209,13 +210,28 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   }, [workspaceOsView]);
 
   useEffect(() => {
+    const wasServerAuto = prevServerAutoBrowseRef.current;
+    prevServerAutoBrowseRef.current = serverAutoBrowse;
     if (aiActive || serverAutoBrowse) {
       setOsScreen('browser');
       if (serverAutoBrowse) {
         setLocalAutoBrowse(true);
       }
+    } else if (wasServerAuto && !serverAutoBrowse) {
+      setLocalAutoBrowse(false);
     }
   }, [aiActive, serverAutoBrowse]);
+
+  const handleChangeOsScreen = useCallback(
+    (nextScreen: DeviceOsScreen) => {
+      if (nextScreen === 'home' && localAutoBrowse) {
+        setLocalAutoBrowse(false);
+        onStopDeviceAutoBrowse?.(device.id);
+      }
+      setOsScreen(nextScreen);
+    },
+    [device.id, localAutoBrowse, onStopDeviceAutoBrowse]
+  );
 
   useEffect(() => {
     const onVis = () => {
@@ -803,16 +819,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() =>
-                setOsScreen((prev) => {
-                  const next = prev === 'home' ? 'browser' : 'home';
-                  if (next === 'home' && localAutoBrowse) {
-                    setLocalAutoBrowse(false);
-                    onStopDeviceAutoBrowse?.(device.id);
-                  }
-                  return next;
-                })
-              }
+              onClick={() => handleChangeOsScreen(osScreen === 'home' ? 'browser' : 'home')}
               aria-label={osScreen === 'home' ? 'Open browser' : 'Show OS Home Screen'}
               title={osScreen === 'home' ? 'Switch to Browser view' : 'Show real OS Home Screen & apps'}
               className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
@@ -1161,7 +1168,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                       cssWidth={cssWidth}
                       cssHeight={cssHeight}
                       osScreen={osScreen}
-                      onChangeOsScreen={setOsScreen}
+                      onChangeOsScreen={handleChangeOsScreen}
                       frameActive={frameActive}
                       isListLayout={isListLayout}
                       isLoading={isLoading}
@@ -1206,6 +1213,7 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.frameActive !== next.frameActive ||
     prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||
+    prev.serverAutoBrowse !== next.serverAutoBrowse ||
     prev.stopAiNonce !== next.stopAiNonce ||
     prev.serverNow !== next.serverNow ||
     prev.initialOsScreen !== next.initialOsScreen ||

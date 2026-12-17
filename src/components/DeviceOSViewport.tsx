@@ -217,14 +217,15 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
   const iconShape: 'ios' | 'pixel' | 'galaxy' =
     brand === 'pixel' ? 'pixel' : brand === 'galaxy' ? 'galaxy' : 'ios';
 
-  const statusTextColor =
-    osScreen === 'home' || (osScreen === 'browser' && !frameActive)
-      ? 'text-white'
-      : 'text-neutral-900';
+  const statusTextColor = osScreen === 'home' ? 'text-white' : 'text-neutral-900';
 
   const statusBgClass =
-    osScreen === 'browser' && frameActive
-      ? 'bg-white border-b border-neutral-200/80'
+    osScreen === 'browser'
+      ? frameActive
+        ? 'bg-white border-b border-neutral-200/80'
+        : brand === 'ios'
+          ? 'bg-neutral-50'
+          : 'bg-[#f8f9fa]'
       : osScreen === 'settings'
         ? 'bg-[#f2f2f7] text-neutral-900'
         : 'bg-transparent';
@@ -703,7 +704,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
 
   return (
     <div className="w-full h-full flex flex-col bg-white overflow-hidden">
-      {renderStatusBar(frameActive)}
+      {renderStatusBar(true)}
 
       {/* Android Chrome Top Omnibox */}
       {brand !== 'ios' && (
