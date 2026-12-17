@@ -243,6 +243,13 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
     >
       <div className="flex items-center gap-1.5 text-[12px] font-semibold tracking-tight tabular-nums">
         <span>{timeText}</span>
+        {(device.kind === 'emulated' || deviceStatus === 'browsing') && (
+          <span
+            className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"
+            title="Device active"
+            aria-hidden="true"
+          />
+        )}
         {brand !== 'ios' && (
           <span className="text-[10px] opacity-80 flex items-center gap-1">
             <span>•</span>
@@ -775,6 +782,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
           (() => {
             const isOnline =
               isAiBrowsing ||
+              device.kind === 'emulated' ||
               deviceStatus === 'browsing' ||
               device.browserStatus === 'browsing';
             return (

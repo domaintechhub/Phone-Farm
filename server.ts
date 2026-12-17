@@ -3192,6 +3192,7 @@ async function startServer() {
       loadMode,
       attribution,
     });
+    broadcastRealtime(true);
     res.status(201).json({ device: session });
   });
 
@@ -3477,9 +3478,11 @@ async function startServer() {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+    const now = Date.now();
     session.loadMode = req.body?.loadMode === 'direct' ? 'direct' : 'proxy';
-    session.browserStatus = 'loading';
-    session.lastHeartbeatAt = 0;
+    session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
+    session.inFocus = session.kind === 'emulated';
+    session.lastHeartbeatAt = session.kind === 'emulated' ? now : 0;
     broadcastRealtime();
     res.json({ ok: true, device: session });
   });
@@ -3524,10 +3527,11 @@ async function startServer() {
     session.lastLoadedAt = now;
     session.pageStartedAt = now;
     session.activeBrowseMs = 0;
-    session.lastHeartbeatAt = 0;
+    session.lastHeartbeatAt = session.kind === 'emulated' ? now : 0;
     session.scrollPercent = 0;
     session.interactions = 0;
-    session.browserStatus = 'loading';
+    session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
+    session.inFocus = session.kind === 'emulated';
     session.pageTitle = undefined;
 
     const canon = canonicalUrl(url);
@@ -3548,6 +3552,7 @@ async function startServer() {
     }
 
     recordLinkVisit(session, url, session.detectedTrackers || [], 'open');
+    broadcastRealtime();
     res.json({ ok: true, device: session });
   });
 
@@ -3579,11 +3584,13 @@ async function startServer() {
         session.lastLoadedAt = now;
         session.pageStartedAt = now;
         session.activeBrowseMs = 0;
-        session.lastHeartbeatAt = 0;
+        session.lastHeartbeatAt = session.kind === 'emulated' ? now : 0;
         session.scrollPercent = 0;
         session.interactions = 0;
-        session.browserStatus = 'loading';
+        session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
+        session.inFocus = session.kind === 'emulated';
         recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'open');
+        broadcastRealtime();
       }
       res.json({ ok: true, device: session });
       return;

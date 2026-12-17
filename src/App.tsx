@@ -542,12 +542,21 @@ export default function App() {
         if (!live) return d;
         const urlChanged = Boolean(live.url) && live.url !== d.current_url;
         const titleChanged = Boolean(live.pageTitle) && live.pageTitle !== d.pageTitle;
-        if (!urlChanged && !titleChanged) return d;
+        const statusChanged = live.status !== d.browserStatus;
+        const browseChanged = live.activeBrowseMs !== d.activeBrowseMs;
+        const scrollChanged = live.scrollPercent !== d.scrollPercent;
+        if (!urlChanged && !titleChanged && !statusChanged && !browseChanged && !scrollChanged) {
+          return d;
+        }
         changed = true;
         return {
           ...d,
           ...(urlChanged ? { current_url: live.url } : {}),
           ...(titleChanged ? { pageTitle: live.pageTitle } : {}),
+          browserStatus: live.status,
+          activeBrowseMs: live.activeBrowseMs,
+          totalBrowseMs: live.totalBrowseMs,
+          scrollPercent: live.scrollPercent,
         };
       });
       return changed ? next : prev;
@@ -958,7 +967,10 @@ export default function App() {
       setPlatformFilter('all');
       setFocusedDeviceId(null);
       setActiveSection('devices');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      sweepDirRef.current = 1;
+      sweepHoldUntilRef.current = 0;
+      sweepPausedUntilRef.current = 0;
+      window.scrollTo({ top: 0, behavior: 'auto' });
       const launchedText = qty.toLocaleString();
       pushToast(
         'success',
@@ -1014,7 +1026,10 @@ export default function App() {
     setPlatformFilter('all');
     setFocusedDeviceId(null);
     setActiveSection('devices');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    sweepDirRef.current = 1;
+    sweepHoldUntilRef.current = 0;
+    sweepPausedUntilRef.current = 0;
+    window.scrollTo({ top: 0, behavior: 'auto' });
     pushToast(
       'success',
       payload.autoBrowse
@@ -1764,7 +1779,10 @@ export default function App() {
     if (preset.platformFilter) setPlatformFilter(preset.platformFilter);
     if (preset.scaleMode) setScaleMode(preset.scaleMode);
     setActiveSection('devices');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    sweepDirRef.current = 1;
+    sweepHoldUntilRef.current = 0;
+    sweepPausedUntilRef.current = 0;
+    window.scrollTo({ top: 0, behavior: 'auto' });
 
     if (restoredDevices.length === 0 && failedCount > 0) {
       pushToast('error', `Failed to restore "${preset.name}"`);
@@ -1989,10 +2007,14 @@ export default function App() {
     if (immediate) {
       setWindowDevices(immediate);
       setWindowLoading(false);
-      // Prefetch next chunk softly so downward scroll stays instant
+      // Prefetch adjacent chunks in both directions so top-to-bottom and back-to-top scroll stays instant
       const nextChunk = chunkA + WINDOW_PAGE_SIZE;
       if (nextChunk < visibleTotalCount && !windowCacheRef.current.has(`${platformFilter}:${nextChunk}`)) {
         void loadChunk(nextChunk).catch(() => {});
+      }
+      const prevChunk = chunkA - WINDOW_PAGE_SIZE;
+      if (prevChunk >= 0 && !windowCacheRef.current.has(`${platformFilter}:${prevChunk}`)) {
+        void loadChunk(prevChunk).catch(() => {});
       }
       return;
     }
@@ -2057,12 +2079,10 @@ export default function App() {
     [isVirtualized, visibleTotalCount, gridMetrics, windowRange.totalScrollableVirtualPx, windowRange.maxRelScroll]
   );
 
-  // Smooth slow up-and-down sweep from the first opened phone to the last opened phone
+  // Smooth continuous top-to-bottom and back-to-top sweep across all opened devices
   const sweepDirRef = useRef<1 | -1>(1);
   const sweepPausedUntilRef = useRef<number>(0);
   const sweepHoldUntilRef = useRef<number>(0);
-  const compressionRatioRef = useRef(1);
-  compressionRatioRef.current = isVirtualized ? windowRange.compressionRatio : 1;
 
   useEffect(() => {
     if (
@@ -2077,12 +2097,15 @@ export default function App() {
       return;
     }
 
+    const prevScrollBehavior = document.documentElement.style.scrollBehavior;
+    document.documentElement.style.scrollBehavior = 'auto';
+
     let rafId = 0;
     let lastTs: number | null = null;
     let exactY = window.scrollY;
 
     const pauseBriefly = () => {
-      sweepPausedUntilRef.current = Date.now() + 4500;
+      sweepPausedUntilRef.current = Date.now() + 2800;
       exactY = window.scrollY;
     };
 
@@ -2131,24 +2154,26 @@ export default function App() {
           document.documentElement.scrollHeight - window.innerHeight
         );
         if (maxScroll > 12) {
-          if (Math.abs(window.scrollY - exactY) > 18) {
+          if (Math.abs(window.scrollY - exactY) > 40) {
             exactY = window.scrollY;
           }
-          const comp = Math.max(1, compressionRatioRef.current);
-          const speedPxPerSec = Math.max(16, 34 / comp);
+          const speedPxPerSec =
+            maxScroll <= 8000
+              ? 58
+              : maxScroll / Math.min(80, Math.max(24, maxScroll / 900));
           exactY += sweepDirRef.current * speedPxPerSec * dtSec;
 
           if (exactY >= maxScroll) {
             exactY = maxScroll;
             sweepDirRef.current = -1;
-            sweepHoldUntilRef.current = now + 1400;
+            sweepHoldUntilRef.current = now + 1200;
           } else if (exactY <= 0) {
             exactY = 0;
             sweepDirRef.current = 1;
-            sweepHoldUntilRef.current = now + 1400;
+            sweepHoldUntilRef.current = now + 1200;
           }
 
-          window.scrollTo({ top: Math.round(exactY), behavior: 'instant' as ScrollBehavior });
+          window.scrollTo({ top: exactY, behavior: 'auto' });
         }
       }
 
@@ -2162,6 +2187,7 @@ export default function App() {
       window.removeEventListener('wheel', pauseBriefly);
       window.removeEventListener('touchstart', pauseBriefly);
       window.removeEventListener('keydown', onKeyDown);
+      document.documentElement.style.scrollBehavior = prevScrollBehavior;
     };
   }, [
     autoSweep,
@@ -2481,7 +2507,7 @@ export default function App() {
                             ? {
                                 contentVisibility: 'auto',
                                 containIntrinsicSize:
-                                  layoutMode === 'list' ? 'auto 160px' : 'auto 540px',
+                                  layoutMode === 'list' ? 'auto 172px' : 'auto 660px',
                               }
                             : undefined
                         }
@@ -2494,7 +2520,11 @@ export default function App() {
                           isFocused={focusedDeviceId === device.id}
                           linkPresence={presenceByUrl.get(device.current_url)}
                           liveSession={liveSession}
-                          serverNow={hasResourceSamples ? realtime?.serverNow : undefined}
+                          serverNow={
+                            hasResourceSamples || (!liveSession && device.kind === 'emulated')
+                              ? realtime?.serverNow
+                              : undefined
+                          }
                           frameActive={activeFrameIds.has(device.id)}
                           highDensity={effectiveDeviceCount >= 40}
                           memoryAction={memoryActions[device.id] ?? null}

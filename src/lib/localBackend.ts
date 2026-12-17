@@ -283,8 +283,16 @@ function load(): void {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return;
     const list = JSON.parse(raw) as DeviceSession[];
+    const now = Date.now();
     for (const s of list) {
-      sessions.set(s.id, { ...s, loadMode: 'direct', browserStatus: 'loading', lastHeartbeatAt: 0 });
+      const isEmulated = s.kind === 'emulated';
+      sessions.set(s.id, {
+        ...s,
+        loadMode: 'direct',
+        browserStatus: isEmulated ? 'browsing' : 'loading',
+        inFocus: isEmulated,
+        lastHeartbeatAt: isEmulated ? now : 0,
+      });
       const n = Number(/^dev-(\d+)-/.exec(s.id)?.[1] || 0);
       if (n >= nextId) nextId = n + 1;
     }
@@ -344,10 +352,11 @@ function resetPage(session: DeviceSession, now: number): void {
   session.lastLoadedAt = now;
   session.pageStartedAt = now;
   session.activeBrowseMs = 0;
-  session.lastHeartbeatAt = 0;
+  session.lastHeartbeatAt = session.kind === 'emulated' ? now : 0;
   session.scrollPercent = 0;
   session.interactions = 0;
-  session.browserStatus = 'loading';
+  session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
+  session.inFocus = session.kind === 'emulated';
 }
 
 function getSession(id: string): DeviceSession {
@@ -621,9 +630,10 @@ export const localBackend = {
       loadMode: 'direct',
       createdAt: now,
       lastLoadedAt: now,
-      browserStatus: 'loading',
+      browserStatus: 'browsing',
+      inFocus: true,
       pageStartedAt: now,
-      lastHeartbeatAt: 0,
+      lastHeartbeatAt: now,
       activeBrowseMs: 0,
       totalBrowseMs: 0,
       scrollPercent: 0,
@@ -679,9 +689,10 @@ export const localBackend = {
         loadMode: 'direct',
         createdAt: now,
         lastLoadedAt: now,
-        browserStatus: 'loading',
+        browserStatus: 'browsing',
+        inFocus: true,
         pageStartedAt: now,
-        lastHeartbeatAt: 0,
+        lastHeartbeatAt: now,
         activeBrowseMs: 0,
         totalBrowseMs: 0,
         scrollPercent: 0,

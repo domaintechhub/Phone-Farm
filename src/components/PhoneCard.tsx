@@ -309,29 +309,25 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       return;
     }
     if (device.kind === 'emulated' && !frameActive) {
-      const pingStandby = () => {
+      const pingStandby = (pageLoaded = false) => {
         const isVisible = document.visibilityState === 'visible';
         if (!isVisible) return;
         onHeartbeat(device.id, {
           visible: true,
           inFocus: true,
-          pageLoaded: true,
+          ...(pageLoaded ? { pageLoaded: true } : {}),
         });
       };
-      const initTimer = window.setTimeout(pingStandby, Math.floor(Math.random() * 1200));
+      pingStandby(true);
       const timer = window.setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          onHeartbeat(device.id, { visible: true, inFocus: true });
-        }
+        pingStandby(false);
       }, 4200);
       return () => {
-        window.clearTimeout(initTimer);
         window.clearInterval(timer);
       };
     }
 
     if (device.kind === 'emulated' && loadMode !== 'direct') return;
-    if (isLoading && device.kind === 'emulated') return;
 
     const ping = (pageLoaded = false) => {
       const isVisible = document.visibilityState === 'visible';
@@ -829,8 +825,22 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     ? linkPresence.detectedTrackers
     : device.detectedTrackers || [];
 
-  const liveStatus = liveSession?.status ?? device.browserStatus ?? 'loading';
-  const liveDurationMs = liveSession?.activeBrowseMs ?? device.activeBrowseMs ?? 0;
+  const rawLiveStatus =
+    liveSession?.status ??
+    (device.kind === 'emulated' && device.browserStatus === 'loading'
+      ? 'browsing'
+      : device.browserStatus) ??
+    (device.kind === 'emulated' ? 'browsing' : 'loading');
+  const liveStatus =
+    device.kind === 'emulated' && rawLiveStatus === 'loading' ? 'browsing' : rawLiveStatus;
+  const liveDurationMs =
+    liveSession?.activeBrowseMs ??
+    (liveStatus === 'browsing' && device.pageStartedAt
+      ? Math.max(
+          device.activeBrowseMs ?? 0,
+          Math.max(0, (serverNow ?? Date.now()) - device.pageStartedAt)
+        )
+      : device.activeBrowseMs ?? 0);
   const scrollPct = liveSession?.scrollPercent ?? device.scrollPercent ?? 0;
   const resourceSamples = liveSession?.resourceHistory ?? device.resourceHistory;
 
