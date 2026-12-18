@@ -219,6 +219,16 @@ export function requireRole(minRole: AuthRole): express.RequestHandler {
 }
 
 export function csrfProtectionMiddleware(allowedOrigin?: string): express.RequestHandler {
+  const configuredOrigins = new Set<string>();
+  for (const raw of [allowedOrigin, process.env.APP_URL, process.env.SHARED_APP_URL]) {
+    if (!raw) continue;
+    try {
+      configuredOrigins.add(new URL(raw.trim()).origin.toLowerCase());
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
   return (req, res, next) => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
@@ -226,18 +236,36 @@ export function csrfProtectionMiddleware(allowedOrigin?: string): express.Reques
       return;
     }
     const origin = req.get('origin');
-    const host = req.get('host');
     if (origin) {
-      let originHost = '';
+      let originUrl: URL | null = null;
       try {
-        originHost = new URL(origin).host;
+        originUrl = new URL(origin);
       } catch {
-        originHost = '';
+        originUrl = null;
       }
-      const sameOrigin = Boolean(host && originHost && originHost === host);
-      const exactAllowed = Boolean(allowedOrigin && origin === allowedOrigin);
+      const originHost = originUrl ? originUrl.host.toLowerCase() : '';
+      const originCanonical = originUrl ? originUrl.origin.toLowerCase() : '';
+
+      const rawHost = (req.get('host') || '').trim().toLowerCase();
+      const rawFwdHost = (req.get('x-forwarded-host') || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const expressHost = (req.hostname || '').trim().toLowerCase();
+      const originHostname = originUrl ? originUrl.hostname.toLowerCase() : '';
+
+      const sameHost = Boolean(
+        originHost &&
+          ((rawHost && originHost === rawHost) ||
+            (rawFwdHost && originHost === rawFwdHost) ||
+            (expressHost && originHostname === expressHost))
+      );
+      const secFetchSite = (req.get('sec-fetch-site') || '').trim().toLowerCase();
+      const browserSameOrigin = secFetchSite === 'same-origin';
+      const exactAllowed = Boolean(originCanonical && configuredOrigins.has(originCanonical));
       const bearer = (req.get('authorization') || '').toLowerCase().startsWith('bearer ');
-      if (!sameOrigin && !exactAllowed && !bearer) {
+
+      if (!sameHost && !browserSameOrigin && !exactAllowed && !bearer) {
         res.status(403).json({ error: 'CSRF check failed: cross-origin state mutation rejected.' });
         return;
       }
