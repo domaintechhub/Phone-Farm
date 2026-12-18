@@ -45,7 +45,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [countText, setCountText] = useState<string>('1');
   const [mixModels, setMixModels] = useState<boolean>(true);
   const [wdaBase, setWdaBase] = useState<string>('http://127.0.0.1:8100');
-  const [adbBridge, setAdbBridge] = useState<string>('');
+  const [adbBridge, setAdbBridge] = useState<string>('http://127.0.0.1:5037');
   const [trafficPreset, setTrafficPreset] = useState<string>('direct');
   const [campaign, setCampaign] = useState<string>('');
   const [groupName, setGroupName] = useState<string>('');
@@ -54,6 +54,8 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(false);
+  const prevPlatformRef = useRef<DevicePlatform>(platform);
 
   useDialogA11y(isOpen, panelRef, onClose);
 
@@ -83,7 +85,9 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   }, [platformModels]);
 
   useEffect(() => {
-    if (isOpen) {
+    const justOpened = isOpen && !prevOpenRef.current;
+    prevOpenRef.current = isOpen;
+    if (justOpened) {
       setUrl(defaultUrl);
       const isNameQuery = Boolean(defaultUrl.trim()) && !looksLikeUrlOrDomain(defaultUrl);
       setAutoBrowse(isNameQuery);
@@ -93,13 +97,19 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   }, [isOpen, defaultUrl]);
 
   useEffect(() => {
+    const platformChanged = prevPlatformRef.current !== platform;
+    prevPlatformRef.current = platform;
+    const stillValid = platformModels.some((m) => m.model === model);
+    if (!platformChanged && stillValid) {
+      return;
+    }
     const preferred = platform === 'ios' ? 'iPhone 15' : 'Pixel 8';
     if (platformModels.some((m) => m.model === preferred)) {
       setModel(preferred);
     } else if (platformModels.length > 0) {
       setModel(platformModels[0].model);
     }
-  }, [platform, platformModels]);
+  }, [platform, platformModels, model]);
 
   if (!isOpen) return null;
 
@@ -297,7 +307,15 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                 className="w-full min-h-[44px] px-3 text-sm font-mono bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
               />
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1.5 leading-relaxed">
-                Requires USB debugging enabled with Chrome open on a connected Android bridge.
+                Uses your local or tunneled PhoneFarm ADB bridge (default <span className="font-mono">http://127.0.0.1:5037</span>).{' '}
+                <button
+                  type="button"
+                  onClick={() => setKind('emulated')}
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                >
+                  Switch to Emulated
+                </button>{' '}
+                if no physical device is attached.
               </p>
             </div>
           )}

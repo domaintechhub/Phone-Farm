@@ -1057,7 +1057,7 @@ export default function App() {
     } else if (payload.platform === 'android') {
       res = await api.addAndroidReal({
         url: normalized,
-        adb_bridge: payload.adbBridge,
+        adb_bridge: payload.adbBridge || 'http://127.0.0.1:5037',
         model: payload.model,
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
@@ -2091,7 +2091,7 @@ export default function App() {
           if (item.platform === 'android') {
             const res = await api.addAndroidReal({
               url: normalized,
-              adb_bridge: item.wdaBase,
+              adb_bridge: item.wdaBase || 'http://127.0.0.1:5037',
               model: item.model,
             });
             return res.device;
@@ -2521,14 +2521,27 @@ export default function App() {
     let lastProgrammaticY = Math.round(window.scrollY);
 
     const pauseBriefly = () => {
-      sweepPausedUntilRef.current = Date.now() + 2800;
+      sweepPausedUntilRef.current = Date.now() + 3200;
       exactY = window.scrollY;
       lastProgrammaticY = Math.round(window.scrollY);
     };
 
     const onPointerDown = (e: PointerEvent) => {
       const clientW = document.documentElement.clientWidth;
-      if (e.clientX >= clientW - 28 || e.clientY >= window.innerHeight - 28) {
+      const target = e.target instanceof Element ? e.target : null;
+      const nearScrollbar =
+        e.clientX >= clientW - 28 || e.clientY >= window.innerHeight - 28;
+      const onInteractiveControl = Boolean(
+        target?.closest('select, input, textarea, button, a, label')
+      );
+      if (nearScrollbar || onInteractiveControl) {
+        pauseBriefly();
+      }
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('select, input, textarea')) {
         pauseBriefly();
       }
     };
@@ -2550,6 +2563,7 @@ export default function App() {
     window.addEventListener('wheel', pauseBriefly, { passive: true });
     window.addEventListener('touchstart', pauseBriefly, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('focusin', onFocusIn, { passive: true });
     window.addEventListener('keydown', onKeyDown, { passive: true });
 
     const step = (ts: number) => {
@@ -2616,6 +2630,7 @@ export default function App() {
       window.removeEventListener('wheel', pauseBriefly);
       window.removeEventListener('touchstart', pauseBriefly);
       window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('focusin', onFocusIn);
       window.removeEventListener('keydown', onKeyDown);
       document.documentElement.style.scrollBehavior = prevScrollBehavior;
     };

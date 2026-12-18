@@ -106,33 +106,58 @@ async function request<T>(path: string, opts: RequestInit & { json?: unknown } =
   const { json, headers, ...rest } = opts;
   const token = getAuthToken();
   const demoRole = getDemoRole();
-  const res = await fetch(`${apiPrefix()}${path}`, {
-    ...rest,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : { 'X-PhoneFarm-Role': demoRole }),
-      ...(headers || {}),
-    },
-    body: json !== undefined ? JSON.stringify(json) : opts.body,
-  });
+  const maxAttempts = 4;
 
-  const text = await res.text();
-  let data: Record<string, unknown> = {};
-  try {
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    if (res.ok) {
-      throw new Error('The server returned an invalid API response.');
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(`${apiPrefix()}${path}`, {
+        ...rest,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-PhoneFarm-Role': demoRole }),
+          ...(headers || {}),
+        },
+        body: json !== undefined ? JSON.stringify(json) : opts.body,
+      });
+    } catch (networkErr) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      throw networkErr instanceof Error
+        ? networkErr
+        : new Error('Unable to reach server — please retry.');
     }
+
+    if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts - 1) {
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      continue;
+    }
+
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      if (res.ok) {
+        throw new Error('The server returned an invalid API response.');
+      }
+    }
+
+    if (!res.ok) {
+      const fallbackMsg =
+        res.status === 502 || res.status === 503 || res.status === 504
+          ? 'Server is starting up or temporarily busy — please try again.'
+          : res.statusText || `Request failed (${res.status})`;
+      const errMsg = (typeof data.error === 'string' && data.error) || fallbackMsg;
+      throw new Error(errMsg);
+    }
+
+    return data as T;
   }
 
-  if (!res.ok) {
-    const errMsg =
-      (typeof data.error === 'string' && data.error) || res.statusText || `HTTP ${res.status}`;
-    throw new Error(errMsg);
-  }
-
-  return data as T;
+  throw new Error('Server is temporarily unavailable — please try again.');
 }
 
 // Static hosting (GitHub Pages) with no configured server runs fully in the browser.

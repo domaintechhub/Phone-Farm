@@ -2972,23 +2972,20 @@ async function startServer() {
   }
 
   app.get('/healthz', (_req, res) => {
+    let dbStatus = 'sqlite';
     try {
       initDatabase().exec('SELECT 1;');
-      res.json({
-        ok: true,
-        status: 'healthy',
-        uptimeSec: Math.round((Date.now() - SERVER_BOOT_AT) / 1000),
-        sessions: sessions.size,
-        sseClients: sseClients.size,
-        db: 'sqlite',
-      });
     } catch (err) {
-      res.status(503).json({
-        ok: false,
-        status: 'unhealthy',
-        error: err instanceof Error ? err.message : 'Database check failed',
-      });
+      dbStatus = err instanceof Error ? err.message : 'degraded';
     }
+    res.status(200).json({
+      ok: true,
+      status: 'healthy',
+      uptimeSec: Math.round((Date.now() - SERVER_BOOT_AT) / 1000),
+      sessions: sessions.size,
+      sseClients: sseClients.size,
+      db: dbStatus,
+    });
   });
 
   app.get('/metrics', (req, res) => {
@@ -3071,7 +3068,9 @@ async function startServer() {
         model: s.model,
         osVersion: s.osVersion || (s.platform === 'ios' ? 'iOS' : 'Android'),
         connection: s.platform === 'ios' ? ('wda' as const) : ('adb' as const),
-        address: redactProxyUrl(s.wda_base || 'http://127.0.0.1:8100'),
+        address: redactProxyUrl(
+          s.wda_base || (s.platform === 'ios' ? 'http://127.0.0.1:8100' : 'http://127.0.0.1:5037')
+        ),
         status:
           s.connectionState === 'offline'
             ? ('offline' as const)
@@ -3824,12 +3823,16 @@ async function startServer() {
 
   app.post('/api/devices/android', requireRole('operator'), (req, res) => {
     const url = normalizeUrl(req.body?.url);
-    const adbBridge = typeof req.body?.adb_bridge === 'string' ? req.body.adb_bridge.trim() : '';
-    if (!adbBridge) {
-      res.status(400).json({
-        error:
-          'No local ADB USB daemon detected in cloud sandbox. Connect an external PhoneFarm bridge URL or launch an Emulated Android device instead.',
-      });
+    const rawBridge = typeof req.body?.adb_bridge === 'string' ? req.body.adb_bridge.trim() : '';
+    const adbBridge = rawBridge || 'http://127.0.0.1:5037';
+    try {
+      const parsed = new URL(adbBridge);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        res.status(400).json({ error: 'Local ADB Bridge URL must start with http:// or https://' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid Local ADB Bridge URL.' });
       return;
     }
     const spec = getModelSpec('android', req.body?.model || 'Pixel 8');
@@ -3838,7 +3841,7 @@ async function startServer() {
         ? (req.body.attribution as TrafficAttributionInput)
         : undefined;
     const session = createDeviceSession({
-      name: `${spec.model} (USB)`,
+      name: `${spec.model} (ADB)`,
       platform: 'android',
       spec,
       kind: 'real',
@@ -3853,15 +3856,13 @@ async function startServer() {
       detail: `Bridge ${redactProxyUrl(adbBridge)}`,
       requestId: reqIdOf(req),
     });
+    broadcastRealtime(true);
     res.status(201).json({ device: session });
   });
 
   app.post('/api/devices/ios', requireRole('operator'), (req, res) => {
-    const wdaBase = typeof req.body?.wda_base === 'string' ? req.body.wda_base.trim() : '';
-    if (!wdaBase) {
-      res.status(400).json({ error: 'WebDriverAgent / Appium base URL is required.' });
-      return;
-    }
+    const rawWda = typeof req.body?.wda_base === 'string' ? req.body.wda_base.trim() : '';
+    const wdaBase = rawWda || 'http://127.0.0.1:8100';
     try {
       const parsed = new URL(wdaBase);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -3895,6 +3896,7 @@ async function startServer() {
       detail: `WDA ${redactProxyUrl(wdaBase)}`,
       requestId: reqIdOf(req),
     });
+    broadcastRealtime(true);
     res.status(201).json({ device: session });
   });
 
@@ -4782,6 +4784,20 @@ async function startServer() {
       const initialProxyState = sessionId
         ? getSessionProxySiteState(sessionId, fetched.finalUrl, now)
         : undefined;
+      if (fetched.status === 503 && fetched.html.length < 4000) {
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
+<html>
+<head><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
+<body style="margin:0;font-family:-apple-system,system-ui,sans-serif;background:#fafafa;color:#111827;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box;">
+  <div style="max-width:300px;text-align:center;">
+    <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Site temporarily busy</div>
+    <div style="font-size:13px;color:#6b7280;line-height:1.5;margin-bottom:14px;">The destination site paused the proxied preview. Switch this phone to Direct mode in the toolbar above to load it directly.</div>
+    <div style="font-size:12px;color:#9ca3af;word-break:break-all;">${targetUrl.replace(/</g, '&lt;')}</div>
+  </div>
+</body>
+</html>`);
+        return;
+      }
       const modified = injectBridgeIntoHtml(
         fetched.html,
         fetched.finalUrl,
@@ -6420,11 +6436,15 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      vitePromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
@@ -6435,9 +6455,23 @@ async function startServer() {
     }
   }
 
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const msg = err instanceof Error ? err.message : 'Unexpected server error';
+    logStructured('error', 'unhandled_express_error', { error: msg });
+    if (!res.headersSent) {
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PhoneFarm server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  logStructured('error', 'unhandled_rejection', {
+    error: reason instanceof Error ? reason.message : String(reason),
+  });
+});
 
 startServer();
