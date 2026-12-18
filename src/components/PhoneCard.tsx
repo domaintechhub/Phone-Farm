@@ -147,6 +147,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   });
   const effectiveAiActive = aiActive || localAutoBrowse;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const settingsScrollRef = useRef<HTMLDivElement | null>(null);
   const screenWrapRef = useRef<HTMLDivElement | null>(null);
   const latestContextRef = useRef<PageContextSnapshot | null>(null);
   const recentAiActionsRef = useRef<string[]>([]);
@@ -157,6 +158,8 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const lastHandledMemoryNonceRef = useRef<number>(0);
   const lastHandledOsNonceRef = useRef<number>(workspaceOsView?.nonce ?? 0);
   const prevServerAutoBrowseRef = useRef<boolean>(serverAutoBrowse);
+  const pendingScrollDyRef = useRef<number>(0);
+  const manualScrollPauseUntilRef = useRef<number>(0);
   const loadMode: LoadMode = device.loadMode === 'direct' ? 'direct' : 'proxy';
 
   useEffect(() => {
@@ -291,6 +294,15 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     }
   }, [memoryAction, frameActive, loadMode, device.kind]);
 
+  const flushPendingScroll = useCallback(() => {
+    const dy = pendingScrollDyRef.current;
+    if (dy === 0) return;
+    const win = iframeRef.current?.contentWindow;
+    if (!frameActive || loadMode !== 'proxy' || !win) return;
+    pendingScrollDyRef.current = 0;
+    win.postMessage({ target: 'phonefarm-frame', type: 'scroll', dx: 0, dy }, '*');
+  }, [frameActive, loadMode]);
+
   // Capture live DOM readiness & context updates from this phone's proxied iframe
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
@@ -305,6 +317,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
       }
       if (data.type === 'loaded') {
         setIsLoading(false);
+        flushPendingScroll();
       } else if (data.type === 'context' && data.payload) {
         latestContextRef.current = data.payload;
         setIsLoading(false);
@@ -312,7 +325,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [device.id]);
+  }, [device.id, flushPendingScroll]);
 
   // In Direct mode (cross-origin iframe), Standby Keep-Alive, or real devices, track live heartbeats cleanly
   useEffect(() => {
@@ -717,6 +730,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
     let intervalId: number | null = null;
 
     const tick = () => {
+      if (Date.now() < manualScrollPauseUntilRef.current) return;
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
       const pct = latestContextRef.current?.scrollPercent ?? deviceMetaRef.current.scrollPercent ?? 0;
@@ -801,6 +815,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
 
   const handleFrameLoad = () => {
     setIsLoading(false);
+    flushPendingScroll();
     onHeartbeat(device.id, {
       visible: document.visibilityState === 'visible',
       pageLoaded: true,
@@ -808,13 +823,43 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   };
 
   const handleScroll = (dy: number) => {
-    if (frameActive && loadMode === 'proxy' && iframeRef.current?.contentWindow) {
+    manualScrollPauseUntilRef.current = Date.now() + 5000;
+
+    if (osScreen === 'settings') {
+      settingsScrollRef.current?.scrollBy({ top: dy, behavior: 'smooth' });
+      return;
+    }
+
+    if (osScreen === 'home') {
+      setOsScreen('browser');
+      if (!frameActive) {
+        onWakeFrame?.(device.id);
+      }
+      pendingScrollDyRef.current += dy;
+      void onInput(device.id, { type: 'scroll', dx: 0, dy, standby: true });
+      return;
+    }
+
+    if (!frameActive) {
+      onWakeFrame?.(device.id);
+      pendingScrollDyRef.current += dy;
+      void onInput(device.id, { type: 'scroll', dx: 0, dy, standby: true });
+      return;
+    }
+
+    if (loadMode === 'proxy') {
+      if (isLoading || !iframeRef.current?.contentWindow) {
+        pendingScrollDyRef.current += dy;
+        void onInput(device.id, { type: 'scroll', dx: 0, dy, standby: true });
+        return;
+      }
       iframeRef.current.contentWindow.postMessage(
         { target: 'phonefarm-frame', type: 'scroll', dx: 0, dy },
         '*'
       );
       return;
     }
+
     void onInput(device.id, { type: 'scroll', dx: 0, dy, standby: true });
   };
 
@@ -1406,6 +1451,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                       deviceStatus={liveStatus}
                       aiStatusText={aiStatusText}
                       scrollPercent={scrollPct}
+                      settingsScrollRef={settingsScrollRef}
                     />
                   </div>
                 </div>
@@ -1454,8 +1500,12 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
 
   if (
     pLive.status !== nLive.status ||
+    pLive.connectionState !== nLive.connectionState ||
     pLive.scrollPercent !== nLive.scrollPercent ||
     pLive.url !== nLive.url ||
+    pLive.batteryPercent !== nLive.batteryPercent ||
+    pLive.networkType !== nLive.networkType ||
+    pLive.lastAction !== nLive.lastAction ||
     Math.floor(pLive.activeBrowseMs / 1000) !== Math.floor(nLive.activeBrowseMs / 1000)
   ) {
     return false;

@@ -79,6 +79,7 @@ interface DeviceOSViewportProps {
   deviceStatus?: BrowserStatus;
   aiStatusText?: string | null;
   scrollPercent?: number;
+  settingsScrollRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
@@ -106,6 +107,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
   deviceStatus,
   aiStatusText,
   scrollPercent = 0,
+  settingsScrollRef,
 }) => {
   const brand = getDeviceBrandStyle(device);
   const dynamicIsland = brand === 'ios' && isDynamicIslandModel(device.model);
@@ -637,7 +639,7 @@ export const DeviceOSViewport: React.FC<DeviceOSViewportProps> = ({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4 text-[13px]">
+      <div ref={settingsScrollRef} className="flex-1 overflow-y-auto p-4 space-y-4 text-[13px]">
         <div className="bg-white rounded-2xl border border-neutral-200/80 divide-y divide-neutral-200/70 overflow-hidden">
           <div className="px-4 py-3 flex items-center justify-between">
             <span className="text-neutral-500">Device Name</span>

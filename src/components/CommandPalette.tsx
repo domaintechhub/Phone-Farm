@@ -291,9 +291,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .slice(0, 18);
   }, [actions, query]);
 
+  const listRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     setSelectedIdx(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!open || filtered.length === 0) return;
+    const target = listRef.current?.querySelector(`[data-cmd-idx="${selectedIdx}"]`);
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView({ block: 'nearest' });
+    }
+  }, [open, selectedIdx, filtered.length]);
 
   if (!open) return null;
 
@@ -321,9 +331,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                setSelectedIdx((i) => Math.min(filtered.length - 1, i + 1));
+                if (filtered.length === 0) return;
+                setSelectedIdx((i) => Math.min(filtered.length - 1, Math.max(0, i) + 1));
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
+                if (filtered.length === 0) return;
                 setSelectedIdx((i) => Math.max(0, i - 1));
               } else if (e.key === 'Enter' && filtered[selectedIdx]) {
                 e.preventDefault();
@@ -343,7 +355,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </button>
         </div>
 
-        <div className="max-h-80 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800/70">
+        <div ref={listRef} className="max-h-80 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800/70">
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-xs text-neutral-500">
               No matching commands or devices found.
@@ -353,6 +365,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <button
                 key={item.id}
                 type="button"
+                data-cmd-idx={idx}
                 onClick={item.run}
                 onMouseEnter={() => setSelectedIdx(idx)}
                 className={`w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${

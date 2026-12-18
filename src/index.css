@@ -11,6 +11,11 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
   }
 
   h1, h2, h3, .font-display {
@@ -92,18 +97,18 @@
   }
 }
 
-/* Subtle minimalist scrollbars */
-::-webkit-scrollbar {
+/* Subtle thin scrollbars for compact internal panes without hiding window scrollbar arrows */
+.pf-thin-scrollbar::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-::-webkit-scrollbar-track {
+.pf-thin-scrollbar::-webkit-scrollbar-track {
   background: transparent;
 }
-::-webkit-scrollbar-thumb {
+.pf-thin-scrollbar::-webkit-scrollbar-thumb {
   background: rgba(115, 115, 115, 0.25);
   border-radius: 9999px;
 }
-::-webkit-scrollbar-thumb:hover {
+.pf-thin-scrollbar::-webkit-scrollbar-thumb:hover {
   background: rgba(115, 115, 115, 0.45);
 }

@@ -2133,20 +2133,25 @@ function injectBridgeIntoHtml(
   var sentLoaded = false;
 
   function findScrollableContainer() {
-    var root = document.scrollingElement || document.documentElement || document.body;
-    if (root && root.scrollHeight - (window.innerHeight || root.clientHeight || 0) > 16) {
-      return null;
-    }
+    var docEl = document.documentElement;
+    var body = document.body;
+    var root = document.scrollingElement || docEl || body;
     try {
-      var candidates = document.querySelectorAll('main, [role="main"], #__next, #root, #app, div');
+      var docOv = docEl ? window.getComputedStyle(docEl).overflowY : '';
+      var bodyOv = body ? window.getComputedStyle(body).overflowY : '';
+      var rootAllowsScroll = docOv !== 'hidden' && (root !== body || bodyOv !== 'hidden');
+      if (root && rootAllowsScroll && root.scrollHeight - (window.innerHeight || root.clientHeight || 0) > 16) {
+        return null;
+      }
+      var candidates = document.querySelectorAll('body, main, [role="main"], #__next, #root, #app, section, article, div');
       var best = null;
       var bestRoom = 16;
-      for (var i = 0; i < candidates.length && i < 150; i++) {
+      for (var i = 0; i < candidates.length && i < 250; i++) {
         var el = candidates[i];
         var room = el.scrollHeight - el.clientHeight;
-        if (room > bestRoom && el.clientHeight >= 200) {
+        if (room > bestRoom && el.clientHeight >= 80) {
           var style = window.getComputedStyle(el);
-          if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+          if (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') {
             bestRoom = room;
             best = el;
           }
@@ -2601,8 +2606,26 @@ function injectBridgeIntoHtml(
       activeScrollRaf = 0;
     }
     var container = findScrollableContainer();
-    var startX = container ? container.scrollLeft : (window.pageXOffset || document.documentElement.scrollLeft || 0);
-    var startY = container ? container.scrollTop : (window.pageYOffset || document.documentElement.scrollTop || 0);
+    var docEl = document.scrollingElement || document.documentElement;
+    var bodyEl = document.body;
+    var startX = container ? container.scrollLeft : (window.pageXOffset || (docEl && docEl.scrollLeft) || (bodyEl && bodyEl.scrollLeft) || 0);
+    var startY = container ? container.scrollTop : (window.pageYOffset || (docEl && docEl.scrollTop) || (bodyEl && bodyEl.scrollTop) || 0);
+    var maxScrollY = container
+      ? Math.max(0, container.scrollHeight - container.clientHeight)
+      : Math.max(
+          0,
+          Math.max(docEl ? docEl.scrollHeight : 0, bodyEl ? bodyEl.scrollHeight : 0) -
+            (window.innerHeight || (docEl && docEl.clientHeight) || 0)
+        );
+    var maxScrollX = container
+      ? Math.max(0, container.scrollWidth - container.clientWidth)
+      : Math.max(
+          0,
+          Math.max(docEl ? docEl.scrollWidth : 0, bodyEl ? bodyEl.scrollWidth : 0) -
+            (window.innerWidth || (docEl && docEl.clientWidth) || 0)
+        );
+    var goalX = Math.max(0, Math.min(maxScrollX, startX + (dx || 0)));
+    var goalY = Math.max(0, Math.min(maxScrollY, startY + (dy || 0)));
     var startTime = null;
 
     function step(ts) {
@@ -2610,8 +2633,8 @@ function injectBridgeIntoHtml(
       var elapsed = ts - startTime;
       var t = durationMs > 0 ? Math.min(1, elapsed / durationMs) : 1;
       var eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-      var targetX = startX + (dx || 0) * eased;
-      var targetY = startY + (dy || 0) * eased;
+      var targetX = startX + (goalX - startX) * eased;
+      var targetY = startY + (goalY - startY) * eased;
       if (container) {
         container.scrollTop = targetY;
         container.scrollLeft = targetX;
@@ -2620,6 +2643,16 @@ function injectBridgeIntoHtml(
           window.scrollTo({ left: targetX, top: targetY, behavior: 'instant' });
         } catch (err) {
           window.scrollTo(targetX, targetY);
+        }
+        if (Math.abs(targetY - startY) > 2) {
+          var currentY = window.pageYOffset || (docEl && docEl.scrollTop) || (bodyEl && bodyEl.scrollTop) || 0;
+          if (Math.abs(currentY - startY) < 1) {
+            if (docEl) docEl.scrollTop = targetY;
+            if (bodyEl) bodyEl.scrollTop = targetY;
+            try {
+              window.dispatchEvent(new Event('scroll'));
+            } catch (e) {}
+          }
         }
       }
       if (t < 1) {

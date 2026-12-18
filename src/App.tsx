@@ -1385,6 +1385,14 @@ export default function App() {
                   redo: async () => {
                     await api.bulkSessions({ action: 'remove', ids });
                     setDevices((prev) => prev.filter((d) => !removedSet.has(d.id)));
+                    setFleetCounts((prev) => ({
+                      total: Math.max(0, prev.total - ids.length),
+                      ios: Math.max(0, prev.ios - snapshot.filter((d) => d.platform === 'ios').length),
+                      android: Math.max(
+                        0,
+                        prev.android - snapshot.filter((d) => d.platform === 'android').length
+                      ),
+                    }));
                     invalidateWindowCache();
                   },
                 });
@@ -1404,14 +1412,15 @@ export default function App() {
 
       try {
         await api.bulkSessions({ action, ids, value });
+        const idSet = new Set(ids);
         const prevMap = new Map(
           devicesRef.current
-            .filter((d) => selectedIds.has(d.id))
+            .filter((d) => idSet.has(d.id))
             .map((d) => [d.id, { pinned: d.pinned, group: d.group, tags: d.tags }])
         );
         setDevices((prev) =>
           prev.map((d) => {
-            if (!selectedIds.has(d.id)) return d;
+            if (!idSet.has(d.id)) return d;
             if (action === 'pin') return { ...d, pinned: true };
             if (action === 'unpin') return { ...d, pinned: false };
             if (action === 'group') return { ...d, group: value || '' };
@@ -1430,14 +1439,14 @@ export default function App() {
               await api.bulkSessions({ action: action === 'pin' ? 'unpin' : 'pin', ids });
               setDevices((prev) =>
                 prev.map((d) =>
-                  selectedIds.has(d.id) ? { ...d, pinned: Boolean(prevMap.get(d.id)?.pinned) } : d
+                  idSet.has(d.id) ? { ...d, pinned: Boolean(prevMap.get(d.id)?.pinned) } : d
                 )
               );
             },
             redo: async () => {
               await api.bulkSessions({ action, ids });
               setDevices((prev) =>
-                prev.map((d) => (selectedIds.has(d.id) ? { ...d, pinned: action === 'pin' } : d))
+                prev.map((d) => (idSet.has(d.id) ? { ...d, pinned: action === 'pin' } : d))
               );
             },
           });
@@ -1925,7 +1934,7 @@ export default function App() {
           id,
           storageSnapshot ? { ...payload, storageState: storageSnapshot } : payload
         );
-        if (payload.type === 'back') {
+        if (res?.device) {
           setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
         }
       } catch {
@@ -2447,7 +2456,13 @@ export default function App() {
       const clamped = Math.max(0, Math.min(Math.max(0, visibleTotalCount - 1), Math.floor(targetIdx)));
       setJumpInputValue(String(clamped + 1));
       if (!isVirtualized) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        const target = visibleDevices[clamped];
+        const cardEl = target ? cardElsRef.current.get(target.id) : null;
+        if (cardEl) {
+          cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
         return;
       }
       const { cols, rowStride } = gridMetrics;
@@ -2462,7 +2477,14 @@ export default function App() {
       const targetScrollY = gridTopDocY + frac * windowRange.maxRelScroll;
       window.scrollTo({ top: Math.round(targetScrollY), behavior: 'instant' as ScrollBehavior });
     },
-    [isVirtualized, visibleTotalCount, gridMetrics, windowRange.totalScrollableVirtualPx, windowRange.maxRelScroll]
+    [
+      isVirtualized,
+      visibleDevices,
+      visibleTotalCount,
+      gridMetrics,
+      windowRange.totalScrollableVirtualPx,
+      windowRange.maxRelScroll,
+    ]
   );
 
   // Smooth continuous top-to-bottom and back-to-top sweep across all opened devices
@@ -2471,11 +2493,18 @@ export default function App() {
   const sweepHoldUntilRef = useRef<number>(0);
 
   useEffect(() => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (
       !autoSweep ||
+      prefersReducedMotion ||
       activeSection !== 'devices' ||
       visibleTotalCount === 0 ||
       Boolean(focusedDeviceId) ||
+      Boolean(inspectedDeviceId) ||
+      commandPaletteOpen ||
+      confirmState.open ||
       isAddOpen ||
       isPresetsOpen ||
       Boolean(snapshotDevice)
@@ -2489,10 +2518,19 @@ export default function App() {
     let rafId = 0;
     let lastTs: number | null = null;
     let exactY = window.scrollY;
+    let lastProgrammaticY = Math.round(window.scrollY);
 
     const pauseBriefly = () => {
       sweepPausedUntilRef.current = Date.now() + 2800;
       exactY = window.scrollY;
+      lastProgrammaticY = Math.round(window.scrollY);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      const clientW = document.documentElement.clientWidth;
+      if (e.clientX >= clientW - 28 || e.clientY >= window.innerHeight - 28) {
+        pauseBriefly();
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2511,6 +2549,7 @@ export default function App() {
 
     window.addEventListener('wheel', pauseBriefly, { passive: true });
     window.addEventListener('touchstart', pauseBriefly, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('keydown', onKeyDown, { passive: true });
 
     const step = (ts: number) => {
@@ -2518,6 +2557,7 @@ export default function App() {
       if (lastTs === null) {
         lastTs = ts;
         exactY = window.scrollY;
+        lastProgrammaticY = Math.round(window.scrollY);
       }
       const dtSec = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000));
       lastTs = ts;
@@ -2529,7 +2569,11 @@ export default function App() {
         activeTag === 'SELECT' ||
         Boolean((document.activeElement as HTMLElement | null)?.isContentEditable);
 
-      if (
+      if (Math.abs(window.scrollY - lastProgrammaticY) > 4) {
+        sweepPausedUntilRef.current = now + 2800;
+        exactY = window.scrollY;
+        lastProgrammaticY = Math.round(window.scrollY);
+      } else if (
         document.visibilityState === 'visible' &&
         !isEditingInput &&
         now >= sweepPausedUntilRef.current &&
@@ -2540,9 +2584,6 @@ export default function App() {
           document.documentElement.scrollHeight - window.innerHeight
         );
         if (maxScroll > 12) {
-          if (Math.abs(window.scrollY - exactY) > 40) {
-            exactY = window.scrollY;
-          }
           const speedPxPerSec =
             maxScroll <= 8000
               ? 58
@@ -2559,7 +2600,9 @@ export default function App() {
             sweepHoldUntilRef.current = now + 1200;
           }
 
-          window.scrollTo({ top: exactY, behavior: 'auto' });
+          const targetTop = Math.round(exactY);
+          lastProgrammaticY = targetTop;
+          window.scrollTo({ top: targetTop, behavior: 'auto' });
         }
       }
 
@@ -2572,6 +2615,7 @@ export default function App() {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('wheel', pauseBriefly);
       window.removeEventListener('touchstart', pauseBriefly);
+      window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
       document.documentElement.style.scrollBehavior = prevScrollBehavior;
     };
@@ -2580,6 +2624,9 @@ export default function App() {
     activeSection,
     visibleTotalCount,
     focusedDeviceId,
+    inspectedDeviceId,
+    commandPaletteOpen,
+    confirmState.open,
     isAddOpen,
     isPresetsOpen,
     snapshotDevice,

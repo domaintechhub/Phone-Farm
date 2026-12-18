@@ -1591,7 +1591,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     <select
                       value={effectiveSessionId}
                       onChange={(e) => setSelectedSessionId(e.target.value)}
-                      className="flex-1 min-h-[38px] px-3 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
+                      className="flex-1 min-h-[38px] px-3 text-xs text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
                     >
                       {activeSessions.slice(0, 100).map((s) => (
                         <option key={s.id} value={s.id}>
@@ -1602,7 +1602,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     <select
                       value={eventActionType}
                       onChange={(e) => setEventActionType(e.target.value as LeadEventType)}
-                      className="sm:w-48 min-h-[38px] px-3 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
+                      className="sm:w-48 min-h-[38px] px-3 text-xs text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
                     >
                       <option value="cta_click">cta_click</option>
                       <option value="form_start">form_start</option>
@@ -1615,7 +1615,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                       value={eventReason}
                       onChange={(e) => setEventReason(e.target.value)}
                       placeholder="Note / reason"
-                      className="sm:w-48 min-h-[38px] px-3 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
+                      className="sm:w-48 min-h-[38px] px-3 text-xs text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl"
                     />
                     <button
                       type="submit"
@@ -1818,7 +1818,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     value={newViewName}
                     onChange={(e) => setNewViewName(e.target.value)}
                     placeholder="View name (e.g. Organic Search 24h)"
-                    className="flex-1 min-w-0 h-9 px-3 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+                    className="flex-1 min-w-0 h-9 px-3 text-xs text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
                   />
                   <button
                     type="submit"
@@ -1871,13 +1871,13 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     value={newSchedName}
                     onChange={(e) => setNewSchedName(e.target.value)}
                     placeholder="Report title (e.g. Daily Lead Funnel Export)"
-                    className="w-full h-9 px-3 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+                    className="w-full h-9 px-3 text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
                   />
                   <div className="grid grid-cols-3 gap-2">
                     <select
                       value={newSchedCadence}
                       onChange={(e) => setNewSchedCadence(e.target.value as 'daily' | 'weekly' | 'monthly')}
-                      className="h-9 px-2 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+                      className="h-9 px-2 text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
                     >
                       <option value="daily">Daily</option>
                       <option value="weekly">Weekly</option>
@@ -1886,7 +1886,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                     <select
                       value={newSchedFormat}
                       onChange={(e) => setNewSchedFormat(e.target.value as 'csv' | 'json')}
-                      className="h-9 px-2 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+                      className="h-9 px-2 text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
                     >
                       <option value="csv">CSV</option>
                       <option value="json">JSON</option>
@@ -1896,7 +1896,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                       value={newSchedDest}
                       onChange={(e) => setNewSchedDest(e.target.value)}
                       placeholder="Destination"
-                      className="h-9 px-2.5 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
+                      className="h-9 px-2.5 text-neutral-900 dark:text-neutral-100 bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-lg"
                     />
                   </div>
                   <button
