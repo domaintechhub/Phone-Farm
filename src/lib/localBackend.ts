@@ -1,10 +1,16 @@
 import type {
   ActiveBrowserSummary,
   AnalyticsHitEvent,
+  AnalyticsSavedView,
+  AnalyticsScheduledReport,
+  AuditLogEntry,
+  AuthRole,
+  BridgeTestResult,
   BrowserStatus,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  DiscoveredBridgeDevice,
   HeartbeatBatchItem,
   HeartbeatLeadEventInput,
   HeartbeatPayload,
@@ -13,6 +19,7 @@ import type {
   MemoryMitigationType,
   RealtimeSnapshot,
   ScrapeDeviceResult,
+  ScrapePreviewResult,
   ScrapeSpec,
   SearchEngineOption,
   SearchPagePerformanceRow,
@@ -20,11 +27,18 @@ import type {
   SearchQueryPerformanceRow,
   SearchRankCheckItem,
   SearchSeoAuditItem,
+  SessionPreset,
   TrafficAttributionInput,
   WebsiteResolveResponse,
   WebsiteSearchCandidate,
 } from '../types.ts';
 import { DEVICE_MODELS } from './deviceModels.ts';
+import {
+  appendDeviceActivity,
+  buildDeterministicIdentity,
+  deriveConnectionState,
+  tickDeviceBatteryAndNetwork,
+} from './deviceIdentity.ts';
 import { looksLikeUrlOrDomain, normalizeDirectUrl } from './urlInput.ts';
 import {
   appendAttributionToUrl,
@@ -432,6 +446,7 @@ export function buildSnapshot(): RealtimeSnapshot {
       session.latestResource = undefined;
     }
 
+    tickDeviceBatteryAndNetwork(session, now);
     activeSessions.push({
       id: session.id,
       name: session.name,
@@ -463,6 +478,14 @@ export function buildSnapshot(): RealtimeSnapshot {
       leadStage: session.leadStage || 'visitor',
       inFocus: status === 'browsing' ? session.inFocus !== false : false,
       hasGoogleTag: Boolean(session.hasGoogleTag),
+      connectionState: deriveConnectionState(session),
+      batteryPercent: session.batteryPercent,
+      networkType: session.networkType,
+      lastAction: session.lastAction,
+      isSimulated: Boolean(session.isSimulated),
+      group: session.group,
+      tags: session.tags,
+      pinned: Boolean(session.pinned),
     });
   }
 
@@ -544,6 +567,39 @@ function extractScrapeData(html: string, spec: ScrapeSpec): unknown {
       return (doc.body?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 12000);
     case 'html':
       return doc.documentElement.outerHTML.slice(0, 20000);
+    case 'regex': {
+      try {
+        const re = new RegExp((spec.selector || '[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}').slice(0, 200), 'gi');
+        return ((doc.body?.textContent || html).match(re) || []).slice(0, limit(100));
+      } catch {
+        return [];
+      }
+    }
+    case 'xpath': {
+      const out: string[] = [];
+      try {
+        const res = doc.evaluate(spec.selector || '//h1', doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (let i = 0; i < Math.min(res.snapshotLength, limit(100)); i++) {
+          const item = res.snapshotItem(i);
+          if (item?.textContent) out.push(item.textContent.trim());
+        }
+      } catch {
+        // ignore invalid xpath
+      }
+      return out;
+    }
+    case 'jsonpath': {
+      const scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
+      const out: unknown[] = [];
+      for (const s of scripts) {
+        try {
+          out.push(JSON.parse(s.textContent || '{}'));
+        } catch {
+          // skip
+        }
+      }
+      return out.slice(0, limit(20));
+    }
     case 'selector':
     default: {
       const sel = (spec.selector || 'body').trim() || 'body';
@@ -606,14 +662,19 @@ export const localBackend = {
     url?: string;
     loadMode?: LoadMode;
     attribution?: TrafficAttributionInput;
+    group?: string;
+    tags?: string[];
+    isSimulated?: boolean;
   }) => {
     const platform: DevicePlatform = body.platform === 'ios' ? 'ios' : 'android';
     const spec = getModelSpec(platform, body.model);
     const url = appendAttributionToUrl(normalizeUrl(body.url), body.attribution);
     const attribution = resolveTrafficAttribution(url, body.attribution);
     const now = Date.now();
+    const id = `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`;
+    const identity = buildDeterministicIdentity(id, spec.userAgent, 'emulated');
     const device: DeviceSession = {
-      id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
+      id,
       name: `${spec.model} #${sessions.size + 1}`,
       platform,
       model: spec.model,
@@ -638,7 +699,27 @@ export const localBackend = {
       totalBrowseMs: 0,
       scrollPercent: 0,
       interactions: 0,
+      locale: identity.locale,
+      timezone: identity.timezone,
+      carrier: identity.carrier,
+      userAgent: identity.userAgent,
+      proxyRegion: identity.proxyRegion,
+      batteryPercent: identity.batteryPercent,
+      networkType: identity.networkType,
+      connectionState: 'online',
+      isSimulated: Boolean(body.isSimulated),
+      ...(body.group ? { group: body.group } : {}),
+      ...(body.tags ? { tags: body.tags } : {}),
+      activityLog: [],
+      errorLog: [],
     };
+    appendDeviceActivity(device, {
+      type: 'session_open',
+      source: body.isSimulated ? 'demo' : 'system',
+      message: `Session opened on ${url}`,
+      url,
+      timestamp: now,
+    });
     sessions.set(device.id, device);
     recordVisit(device, url, 'open');
     if (sessions.size <= 1500) persist();
@@ -659,6 +740,8 @@ export const localBackend = {
       url?: string;
       loadMode?: LoadMode;
       attribution?: TrafficAttributionInput;
+      group?: string;
+      tags?: string[];
     }>;
   }): Promise<{ devices: DeviceSession[]; totalDevices?: number }> => {
     const created: DeviceSession[] = [];
@@ -667,12 +750,16 @@ export const localBackend = {
       platform: DevicePlatform,
       spec: DeviceModel,
       rawUrl: string,
-      attrInput?: TrafficAttributionInput
+      attrInput?: TrafficAttributionInput,
+      group?: string,
+      tags?: string[]
     ) => {
       const url = appendAttributionToUrl(rawUrl, attrInput);
       const attribution = resolveTrafficAttribution(url, attrInput);
+      const id = `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`;
+      const identity = buildDeterministicIdentity(id, spec.userAgent, 'emulated');
       const device: DeviceSession = {
-        id: `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`,
+        id,
         name: `${spec.model} #${sessions.size + 1}`,
         platform,
         model: spec.model,
@@ -697,6 +784,16 @@ export const localBackend = {
         totalBrowseMs: 0,
         scrollPercent: 0,
         interactions: 0,
+        locale: identity.locale,
+        timezone: identity.timezone,
+        carrier: identity.carrier,
+        userAgent: identity.userAgent,
+        proxyRegion: identity.proxyRegion,
+        batteryPercent: identity.batteryPercent,
+        networkType: identity.networkType,
+        connectionState: 'online',
+        ...(group ? { group } : {}),
+        ...(tags ? { tags } : {}),
       };
       sessions.set(device.id, device);
       recordVisit(device, url, 'open');
@@ -1196,4 +1293,160 @@ export const localBackend = {
   aiUnavailable: (): never => {
     throw new Error('Auto Browse needs the PhoneFarm server and is not available in the static site.');
   },
+
+  launchDemoDevices: async () => {
+    const now = Date.now();
+    const specs = [
+      { platform: 'ios' as DevicePlatform, model: 'iPhone 16 Pro', name: 'Demo iPhone 16 Pro', url: 'https://news.ycombinator.com', tags: ['demo', 'ios'], scroll: 42 },
+      { platform: 'android' as DevicePlatform, model: 'Pixel 9 Pro', name: 'Demo Pixel 9 Pro', url: 'https://en.wikipedia.org/wiki/Mobile_web', tags: ['demo', 'android'], scroll: 64 },
+      { platform: 'android' as DevicePlatform, model: 'Galaxy S25', name: 'Demo Galaxy S25', url: 'https://developer.mozilla.org', tags: ['demo', 'android'], scroll: 28 },
+    ];
+    const created: DeviceSession[] = [];
+    for (const item of specs) {
+      const spec = getModelSpec(item.platform, item.model);
+      const id = `dev-${nextId++}-${Math.random().toString(36).slice(2, 6)}`;
+      const identity = buildDeterministicIdentity(item.name, spec.userAgent, 'emulated');
+      const attribution = resolveTrafficAttribution(item.url);
+      const d: DeviceSession = {
+        id,
+        name: item.name,
+        platform: item.platform,
+        model: spec.model,
+        osVersion: spec.osVersion,
+        kind: 'emulated',
+        screen: spec.screen,
+        current_url: item.url,
+        landingUrl: item.url,
+        firstAttribution: attribution,
+        sessionAttribution: attribution,
+        leadStage: 'engaged',
+        history: [item.url],
+        historyIndex: 0,
+        loadMode: 'direct',
+        createdAt: now - 35_000,
+        lastLoadedAt: now,
+        browserStatus: 'browsing',
+        inFocus: true,
+        pageStartedAt: now - 35_000,
+        lastHeartbeatAt: now,
+        activeBrowseMs: 35_000,
+        totalBrowseMs: 35_000,
+        scrollPercent: item.scroll,
+        interactions: 5,
+        locale: identity.locale,
+        timezone: identity.timezone,
+        carrier: identity.carrier,
+        userAgent: identity.userAgent,
+        proxyRegion: identity.proxyRegion,
+        batteryPercent: identity.batteryPercent,
+        networkType: identity.networkType,
+        connectionState: 'online',
+        isSimulated: true,
+        group: 'Demo Fleet',
+        tags: item.tags,
+        pinned: item.platform === 'ios',
+        activityLog: [],
+        errorLog: [],
+      };
+      appendDeviceActivity(d, {
+        type: 'demo_boot',
+        source: 'demo',
+        message: `[Simulated] Demo device started on ${item.url}`,
+        url: item.url,
+      });
+      sessions.set(d.id, d);
+      recordVisit(d, item.url, 'open');
+      created.push(d);
+    }
+    persist();
+    return { devices: created, totalDevices: sessions.size };
+  },
+
+  patchSession: async (id: string, patch: Partial<DeviceSession>) => {
+    const d = getSession(id);
+    if (patch.group !== undefined) d.group = patch.group || undefined;
+    if (patch.tags !== undefined) d.tags = patch.tags;
+    if (patch.pinned !== undefined) d.pinned = patch.pinned;
+    if (patch.connectionState !== undefined) d.connectionState = patch.connectionState;
+    if (patch.networkType !== undefined) d.networkType = patch.networkType;
+    persist();
+    return { ok: true, device: d };
+  },
+
+  bulkSessions: async (payload: { action: string; ids?: string[]; value?: string; sessions?: DeviceSession[] }) => {
+    if (payload.action === 'restore' && Array.isArray(payload.sessions)) {
+      for (const s of payload.sessions) sessions.set(s.id, { ...s, lastHeartbeatAt: Date.now() });
+      persist();
+      return { ok: true, affected: payload.sessions.length, devices: Array.from(sessions.values()) };
+    }
+    let affected = 0;
+    for (const id of payload.ids || []) {
+      const s = sessions.get(id);
+      if (!s) continue;
+      if (payload.action === 'remove') { sessions.delete(id); affected += 1; }
+      else if (payload.action === 'pin') { s.pinned = true; affected += 1; }
+      else if (payload.action === 'unpin') { s.pinned = false; affected += 1; }
+      else if (payload.action === 'group') { s.group = payload.value || undefined; affected += 1; }
+      else if (payload.action === 'tag' && payload.value) {
+        s.tags = Array.from(new Set([...(s.tags || []), payload.value]));
+        affected += 1;
+      }
+    }
+    persist();
+    return { ok: true, affected };
+  },
+
+  getAuthSession: async () => ({ authRequired: false, authenticated: true, role: 'admin' as AuthRole }),
+  getAuditLogs: async (): Promise<{ logs: AuditLogEntry[] }> => ({ logs: [] }),
+  testBridge: async (): Promise<BridgeTestResult> => ({
+    ok: true,
+    latencyMs: 1,
+    serverVersion: 'static-browser',
+    compatible: true,
+    activeSessions: sessions.size,
+    dbEngine: 'localStorage',
+    timestamp: Date.now(),
+    authRequired: false,
+    role: 'admin',
+  }),
+  discoverBridgeDevices: async (): Promise<{ devices: DiscoveredBridgeDevice[]; note?: string }> => ({
+    devices: [],
+    note: BACKEND_ONLY,
+  }),
+  scrapePreview: async (payload: { url: string; spec: ScrapeSpec }): Promise<ScrapePreviewResult> => ({
+    url: payload.url,
+    finalUrl: payload.url,
+    ok: true,
+    matchCount: 0,
+    samples: [],
+    robotsAllowed: true,
+    suggestedSelectors: [
+      { selector: 'h1', count: 1, sample: 'Heading' },
+      { selector: 'a[href]', count: 8, sample: 'Link' },
+    ],
+    durationMs: 2,
+  }),
+  verifySearchProperty: async (url: string) => ({
+    ok: true,
+    url,
+    finalUrl: url,
+    httpStatus: 200,
+    verified: false,
+    verificationMethod: 'Static browser preview',
+    verificationToken: null,
+    isHttps: url.startsWith('https://'),
+    robotsAllowed: true,
+    canonicalUrl: null,
+    hasNoindex: false,
+    checkedAt: Date.now(),
+  }),
+  getPresets: async (): Promise<{ presets: SessionPreset[] }> => ({ presets: [] }),
+  savePreset: async (preset: SessionPreset) => ({ ok: true, preset }),
+  deletePreset: async () => ({ ok: true }),
+  getSavedViews: async (): Promise<{ views: AnalyticsSavedView[] }> => ({ views: [] }),
+  saveSavedView: async (view: AnalyticsSavedView) => ({ ok: true, view }),
+  deleteSavedView: async () => ({ ok: true }),
+  getScheduledReports: async (): Promise<{ reports: AnalyticsScheduledReport[] }> => ({ reports: [] }),
+  saveScheduledReport: async (report: AnalyticsScheduledReport) => ({ ok: true, report }),
+  deleteScheduledReport: async () => ({ ok: true }),
 };

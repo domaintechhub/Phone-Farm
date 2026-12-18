@@ -4,9 +4,15 @@ import type {
   AiStartRequest,
   AiStartResponse,
   AiStatusResponse,
+  AnalyticsSavedView,
+  AnalyticsScheduledReport,
+  AuditLogEntry,
+  AuthRole,
+  BridgeTestResult,
   DeviceModel,
   DevicePlatform,
   DeviceSession,
+  DiscoveredBridgeDevice,
   HeartbeatBatchItem,
   HeartbeatLeadEventInput,
   HeartbeatPayload,
@@ -16,17 +22,20 @@ import type {
   ProxyStorageSyncPayload,
   RealtimeSnapshot,
   ScrapeDeviceResult,
+  ScrapePreviewResult,
   ScrapeSpec,
   SearchEngineOption,
   SearchRankCheckItem,
   SearchSeoAuditItem,
+  SessionPreset,
   TrafficAttributionInput,
   WebsiteResolveResponse,
 } from '../types.ts';
 
-import { localBackend } from './localBackend.ts';
 
 const CUSTOM_BASE_KEY = 'phonefarm_api_base';
+const AUTH_TOKEN_KEY = 'phonefarm_auth_token';
+const DEMO_ROLE_KEY = 'phonefarm_demo_role';
 
 const DEFAULT_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '')
   .trim()
@@ -53,6 +62,41 @@ export function setApiBase(url: string): void {
   }
 }
 
+export function getAuthToken(): string {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token: string): void {
+  try {
+    const clean = token.trim();
+    if (clean) localStorage.setItem(AUTH_TOKEN_KEY, clean);
+    else localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getDemoRole(): AuthRole {
+  try {
+    const raw = localStorage.getItem(DEMO_ROLE_KEY);
+    return raw === 'viewer' || raw === 'operator' ? raw : 'admin';
+  } catch {
+    return 'admin';
+  }
+}
+
+export function setDemoRole(role: AuthRole): void {
+  try {
+    localStorage.setItem(DEMO_ROLE_KEY, role);
+  } catch {
+    // ignore
+  }
+}
+
 export function apiPrefix(): string {
   const base = getApiBase();
   return base ? `${base}/api` : '/api';
@@ -60,10 +104,13 @@ export function apiPrefix(): string {
 
 async function request<T>(path: string, opts: RequestInit & { json?: unknown } = {}): Promise<T> {
   const { json, headers, ...rest } = opts;
+  const token = getAuthToken();
+  const demoRole = getDemoRole();
   const res = await fetch(`${apiPrefix()}${path}`, {
     ...rest,
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : { 'X-PhoneFarm-Role': demoRole }),
       ...(headers || {}),
     },
     body: json !== undefined ? JSON.stringify(json) : opts.body,
@@ -368,6 +415,74 @@ const remoteApi = {
       json: {},
     }),
   getRealtimeSnapshot: () => request<RealtimeSnapshot>('/realtime/snapshot'),
+  launchDemoDevices: () =>
+    request<{ devices: DeviceSession[]; totalDevices?: number }>('/demo/launch', {
+      method: 'POST',
+      json: {},
+    }),
+  patchSession: (id: string, patch: Partial<DeviceSession>) =>
+    request<{ ok: boolean; device: DeviceSession }>(`/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      json: patch,
+    }),
+  bulkSessions: (payload: {
+    action: 'pin' | 'unpin' | 'group' | 'tag' | 'remove' | 'restore';
+    ids?: string[];
+    value?: string;
+    sessions?: DeviceSession[];
+  }) =>
+    request<{ ok: boolean; affected: number; devices?: DeviceSession[] }>('/sessions/bulk', {
+      method: 'POST',
+      json: payload,
+    }),
+  scrapePreview: (payload: { url: string; spec: ScrapeSpec }) =>
+    request<ScrapePreviewResult>('/scrape/preview', { method: 'POST', json: payload }),
+  verifySearchProperty: (url: string) =>
+    request<{
+      ok: boolean;
+      url: string;
+      finalUrl: string;
+      httpStatus?: number;
+      verified: boolean;
+      verificationMethod: string;
+      verificationToken: string | null;
+      isHttps: boolean;
+      robotsAllowed: boolean;
+      robotsRule?: string;
+      canonicalUrl: string | null;
+      hasNoindex: boolean;
+      checkedAt: number;
+      error?: string;
+    }>('/search/verify-property', { method: 'POST', json: { url } }),
+  getAuthSession: () =>
+    request<{ authRequired: boolean; authenticated: boolean; role: AuthRole }>('/auth/session'),
+  getAuditLogs: (limit = 80) =>
+    request<{ logs: AuditLogEntry[] }>(`/audit-logs?limit=${encodeURIComponent(String(limit))}`),
+  testBridge: () => request<BridgeTestResult>('/bridge/test'),
+  discoverBridgeDevices: () =>
+    request<{ devices: DiscoveredBridgeDevice[]; note?: string }>('/bridge/discover'),
+  getPresets: () => request<{ presets: SessionPreset[] }>('/presets'),
+  savePreset: (preset: SessionPreset) =>
+    request<{ ok: boolean; preset: SessionPreset }>('/presets', { method: 'POST', json: preset }),
+  deletePreset: (id: string) =>
+    request<{ ok: boolean }>(`/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getSavedViews: () => request<{ views: AnalyticsSavedView[] }>('/analytics/views'),
+  saveSavedView: (view: AnalyticsSavedView) =>
+    request<{ ok: boolean; view: AnalyticsSavedView }>('/analytics/views', {
+      method: 'POST',
+      json: view,
+    }),
+  deleteSavedView: (id: string) =>
+    request<{ ok: boolean }>(`/analytics/views/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getScheduledReports: () =>
+    request<{ reports: AnalyticsScheduledReport[] }>('/analytics/reports'),
+  saveScheduledReport: (report: AnalyticsScheduledReport) =>
+    request<{ ok: boolean; report: AnalyticsScheduledReport }>('/analytics/reports', {
+      method: 'POST',
+      json: report,
+    }),
+  deleteScheduledReport: (id: string) =>
+    request<{ ok: boolean }>(`/analytics/reports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   proxyUrl: (sessionId: string, targetUrl: string, nonce?: number) => {
     const params = new URLSearchParams({
       sessionId,
@@ -382,35 +497,16 @@ const unavailable = (what: string) => async (): Promise<never> => {
   throw new Error(`${what} needs the PhoneFarm server and is not available in the static site.`);
 };
 
-const staticApi: typeof remoteApi = {
-  ...remoteApi,
-  getModels: localBackend.getModels,
-  getSessions: localBackend.getSessions,
-  addEmulated: localBackend.addEmulated,
-  addEmulatedBatch: localBackend.addEmulatedBatch,
-  addAndroidReal: localBackend.addAndroidReal,
-  addIosReal: localBackend.addIosReal,
-  clearSessions: localBackend.clearSessions,
-  removeSession: localBackend.removeSession,
-  setLoadMode: localBackend.setLoadMode,
-  navigateAll: localBackend.navigateAll,
-  navigate: localBackend.navigate,
+let localBackendPromise: Promise<typeof import('./localBackend.ts').localBackend> | null = null;
+function getLocalBackend() {
+  if (!localBackendPromise) {
+    localBackendPromise = import('./localBackend.ts').then((m) => m.localBackend);
+  }
+  return localBackendPromise;
+}
+
+const staticOverrides: Partial<typeof remoteApi> = {
   syncSessionStorage: async (_id: string, _payload: ProxyStorageSyncPayload) => ({ ok: true }),
-  sendInput: localBackend.sendInput,
-  heartbeat: localBackend.heartbeat,
-  heartbeatBatch: localBackend.heartbeatBatch,
-  clearDeviceCache: localBackend.clearDeviceCache,
-  softRefreshDevice: localBackend.softRefreshDevice,
-  sweepMemory: localBackend.sweepMemory,
-  recordLeadEvent: localBackend.recordLeadEvent,
-  autoQualifyLeads: localBackend.autoQualifyLeads,
-  scrapeAll: localBackend.scrapeAll,
-  resolveWebsite: localBackend.resolveWebsite,
-  recordSearchClick: localBackend.recordSearchClick,
-  auditPageSeo: localBackend.auditPageSeo,
-  checkSearchRank: localBackend.checkSearchRank,
-  resetSearchPerformance: localBackend.resetSearchPerformance,
-  getRealtimeSnapshot: localBackend.getRealtimeSnapshot,
   aiStatus: async () => ({ active: false, instruction: '', startedAt: 0, activeDeviceIds: [] }),
   aiStart: unavailable('Auto Browse'),
   aiStop: async (_payload?: { sessionIds?: string[] }) => ({ ok: true, active: false }),
@@ -419,7 +515,18 @@ const staticApi: typeof remoteApi = {
 };
 
 export const api: typeof remoteApi = new Proxy({} as typeof remoteApi, {
-  get: (_t, key: string) => (isStaticMode() ? staticApi : remoteApi)[key as keyof typeof remoteApi],
+  get: (_t, key: string) => {
+    if (!isStaticMode()) {
+      return remoteApi[key as keyof typeof remoteApi];
+    }
+    const override = staticOverrides[key as keyof typeof remoteApi];
+    if (override) return override;
+    return async (...args: unknown[]) => {
+      const lb = await getLocalBackend();
+      const fn = lb[key as keyof typeof lb] as ((...a: unknown[]) => unknown) | undefined;
+      if (typeof fn === 'function') return fn(...args);
+      const remoteFn = remoteApi[key as keyof typeof remoteApi] as (...a: unknown[]) => unknown;
+      return remoteFn(...args);
+    };
+  },
 });
-
-export { localBackend };

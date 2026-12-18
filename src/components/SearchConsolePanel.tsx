@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDownRight,
   ArrowUpRight,
   Check,
@@ -9,13 +10,18 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Gauge,
   Globe,
   HelpCircle,
+  Lock,
   Minus,
+  Monitor,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
+  Smartphone,
   Sparkles,
   Target,
   XCircle,
@@ -30,6 +36,9 @@ import type {
   SearchSeoAuditItem,
   SearchTrendPoint,
 } from '../types.ts';
+import { api } from '../lib/api.ts';
+import { buildDeterministicIdentity } from '../lib/deviceIdentity.ts';
+import { generateCsvInWorker, triggerCsvDownload } from '../lib/exportWorkerClient.ts';
 import { formatDuration } from '../lib/format.ts';
 import { SEARCH_PERIOD_CONFIGS } from '../lib/searchMetrics.ts';
 import { looksLikeUrlOrDomain, normalizeDirectUrl } from '../lib/urlInput.ts';
@@ -53,12 +62,42 @@ interface SearchConsolePanelProps {
     autoBrowse: boolean;
   }) => Promise<void>;
   onOpenOnDevices: (url: string, autoBrowse: boolean) => Promise<void>;
+  onLaunchDemoDevices?: () => void;
   onResetSearchMetrics: () => Promise<void>;
   onGoToDevices?: () => void;
 }
 
 type KpiSeriesKey = 'clicks' | 'impressions' | 'ctr' | 'position';
-type DimensionTab = 'queries' | 'pages' | 'devices' | 'appearance' | 'rank_checks';
+type DimensionTab = 'queries' | 'pages' | 'countries' | 'devices' | 'appearance' | 'rank_checks';
+type InspectionTab = 'coverage' | 'crawl' | 'indexing' | 'rich_results' | 'serp_preview';
+
+interface PropertyVerificationResult {
+  ok: boolean;
+  url: string;
+  finalUrl: string;
+  httpStatus?: number;
+  verified: boolean;
+  verificationMethod: string;
+  verificationToken: string | null;
+  isHttps: boolean;
+  robotsAllowed: boolean;
+  robotsRule?: string;
+  canonicalUrl: string | null;
+  hasNoindex: boolean;
+  checkedAt: number;
+  error?: string;
+}
+
+interface CountryMetricRow {
+  country: string;
+  locale: string;
+  proxyRegion: string;
+  sessions: number;
+  browsingCount: number;
+  avgBrowseMs: number;
+  avgScroll: number;
+  interactions: number;
+}
 
 const SERIES_META: Record<
   KpiSeriesKey,
@@ -66,46 +105,41 @@ const SERIES_META: Record<
     label: string;
     hex: string;
     tileBg: string;
-    tileBorder: string;
     checkBg: string;
     tooltip: string;
   }
 > = {
   clicks: {
-    label: 'Total clicks',
+    label: 'Simulated clicks',
     hex: '#4285F4',
     tileBg: 'bg-[#4285F4] text-white',
-    tileBorder: 'border-[#4285F4]',
     checkBg: 'bg-white/25 text-white',
     tooltip:
-      'How many times users clicked your site in Google search results during the selected period. The percentage indicates the change compared to the previous period.',
+      'Clicks recorded across local PhoneFarm browser sessions for the selected window compared to the previous period.',
   },
   impressions: {
-    label: 'Total impressions',
+    label: 'Local search views',
     hex: '#5E35B1',
     tileBg: 'bg-[#5E35B1] text-white',
-    tileBorder: 'border-[#5E35B1]',
     checkBg: 'bg-white/25 text-white',
     tooltip:
-      "How many times your site appeared in search results during the selected period, even if users didn't click. The percentage indicates the change compared to the previous period.",
+      'Search result views observed across local device sessions and live SERP checks in this workspace.',
   },
   ctr: {
-    label: 'Average CTR',
+    label: 'Session CTR',
     hex: '#00897B',
     tileBg: 'bg-[#00897B] text-white',
-    tileBorder: 'border-[#00897B]',
     checkBg: 'bg-white/25 text-white',
     tooltip:
-      'The percentage of impressions that resulted in a click (Clicks ÷ Impressions) during the selected period.',
+      'Ratio of local search result clicks to search impressions (Clicks ÷ Impressions) across workspace sessions.',
   },
   position: {
-    label: 'Average position',
+    label: 'Observed position',
     hex: '#E67C00',
     tileBg: 'bg-[#E67C00] text-white',
-    tileBorder: 'border-[#E67C00]',
     checkBg: 'bg-white/25 text-white',
     tooltip:
-      'The average ranking position of your site in search results during the selected period (1 is highest). Lower numbers indicate stronger visibility.',
+      'Average live SERP rank observed during workspace searches and diagnostic checks (#1 is top result).',
   },
 };
 
@@ -116,6 +150,16 @@ const ENGINE_OPTIONS: Array<{ value: SearchEngineOption; label: string }> = [
   { value: 'safari', label: 'Safari' },
   { value: 'duckduckgo', label: 'DuckDuckGo' },
 ];
+
+const LOCALE_TO_COUNTRY: Record<string, string> = {
+  'en-US': 'United States',
+  'en-GB': 'United Kingdom',
+  'en-CA': 'Canada',
+  'de-DE': 'Germany',
+  'fr-FR': 'France',
+  'ja-JP': 'Japan',
+  'en-AU': 'Australia',
+};
 
 function extractOrigin(rawUrl: string): string {
   try {
@@ -140,32 +184,6 @@ function formatSignedPercent(pct: number): string {
   return '0%';
 }
 
-function escapeCsv(val: string | number): string {
-  const s = String(val);
-  if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
-}
-
-function downloadCsv(
-  filename: string,
-  headers: string[],
-  rows: Array<Array<string | number>>
-): void {
-  const lines = [
-    headers.map(escapeCsv).join(','),
-    ...rows.map((r) => r.map(escapeCsv).join(',')),
-  ];
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
 function buildHeadSnippet(audit: SearchSeoAuditItem | null, targetUrl: string, queryHint: string): string {
   const url = audit?.url || targetUrl || 'https://example.com/';
   const host = extractHost(url);
@@ -177,12 +195,12 @@ function buildHeadSnippet(audit: SearchSeoAuditItem | null, targetUrl: string, q
       ? audit.title
       : cleanQuery
         ? `${cleanQuery.replace(/\b\w/g, (c) => c.toUpperCase())} | ${brandTitle}`
-        : `${brandTitle} — Official Services & Solutions`;
+        : `${brandTitle} — Official Services & Documentation`;
   const trimmedTitle = baseTitle.slice(0, 60);
   const baseDesc =
     audit?.metaDescription && audit.metaDescription.length >= 110 && audit.metaDescription.length <= 160
       ? audit.metaDescription
-      : `Explore ${cleanQuery || brandTitle} at ${host}. Fast mobile experience, transparent pricing, and direct booking or consultation.`;
+      : `Explore ${cleanQuery || brandTitle} at ${host}. Structured mobile experience, clear navigation, and authoritative answers.`;
   const trimmedDesc = baseDesc.slice(0, 156);
 
   return [
@@ -216,7 +234,7 @@ interface MultiSeriesChartProps {
   visibleSeries: Record<KpiSeriesKey, boolean>;
 }
 
-const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSeries }) => {
+const MultiSeriesChart: React.FC<MultiSeriesChartProps> = memo(({ trend, visibleSeries }) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const width = 920;
   const height = 220;
@@ -236,40 +254,31 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
 
   const getY = (key: KpiSeriesKey, pt: SearchTrendPoint): number | null => {
     switch (key) {
-      case 'clicks': {
-        const norm = pt.clicks / maxCountAxis;
-        return padTop + innerH - norm * innerH;
-      }
-      case 'impressions': {
-        const norm = pt.impressions / maxCountAxis;
-        return padTop + innerH - norm * innerH;
-      }
-      case 'ctr': {
-        const norm = pt.ctr / maxCtr;
-        return padTop + innerH - norm * innerH;
-      }
+      case 'clicks':
+        return padTop + innerH - (pt.clicks / maxCountAxis) * innerH;
+      case 'impressions':
+        return padTop + innerH - (pt.impressions / maxCountAxis) * innerH;
+      case 'ctr':
+        return padTop + innerH - (pt.ctr / maxCtr) * innerH;
       case 'position': {
         if (pt.avgPosition <= 0) return null;
-        // Inverted axis: position #1 near the top, larger numbers lower down
         const norm = Math.min(1, Math.max(0, (pt.avgPosition - 1) / Math.max(9, maxPos - 1)));
         return padTop + norm * innerH;
       }
     }
   };
 
-  const pointsWithX = trend.map((pt, idx) => {
-    const x =
-      trend.length > 1 ? padLeft + (idx / (trend.length - 1)) * innerW : padLeft + innerW / 2;
-    return { pt, idx, x };
-  });
+  const pointsWithX = trend.map((pt, idx) => ({
+    pt,
+    idx,
+    x: trend.length > 1 ? padLeft + (idx / (trend.length - 1)) * innerW : padLeft + innerW / 2,
+  }));
 
-  const buildPath = (key: KpiSeriesKey): Array<{ x: number; y: number; pt: SearchTrendPoint; idx: number }> => {
+  const buildPath = (key: KpiSeriesKey) => {
     const pts: Array<{ x: number; y: number; pt: SearchTrendPoint; idx: number }> = [];
     for (const item of pointsWithX) {
       const y = getY(key, item.pt);
-      if (y !== null) {
-        pts.push({ x: item.x, y, pt: item.pt, idx: item.idx });
-      }
+      if (y !== null) pts.push({ x: item.x, y, pt: item.pt, idx: item.idx });
     }
     return pts;
   };
@@ -290,7 +299,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
         aria-label="Search performance trend over selected period"
         onMouseLeave={() => setHoveredIdx(null)}
       >
-        {/* Horizontal gridlines */}
         {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
           const y = padTop + frac * innerH;
           const countLabel = Math.round(maxCountAxis * (1 - frac));
@@ -329,7 +337,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
           );
         })}
 
-        {/* Hover vertical crosshair */}
         {activeHover && (
           <line
             x1={activeHover.x}
@@ -342,7 +349,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
           />
         )}
 
-        {/* Active series polylines & points */}
         {activeSeriesKeys.map((key) => {
           const pts = buildPath(key);
           if (pts.length === 0) return null;
@@ -380,7 +386,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
           );
         })}
 
-        {/* X-axis labels */}
         {pointsWithX.map(({ pt, idx, x }) => {
           const showLabel =
             pointsWithX.length <= 8 ||
@@ -401,7 +406,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
           );
         })}
 
-        {/* Interactive hover columns */}
         {pointsWithX.map(({ pt, idx, x }) => {
           const bandW = innerW / Math.max(1, pointsWithX.length);
           return (
@@ -419,7 +423,6 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
         })}
       </svg>
 
-      {/* Live Hover Readout or Subtle Caption */}
       <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400 px-2">
         {activeHover ? (
           <div className="flex flex-wrap items-center gap-3 font-medium">
@@ -433,7 +436,7 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
             )}
             {visibleSeries.impressions && (
               <span className="text-[#5E35B1] dark:text-[#b39ddb] tabular-nums">
-                Impressions: <strong>{activeHover.pt.impressions.toLocaleString()}</strong>
+                Views: <strong>{activeHover.pt.impressions.toLocaleString()}</strong>
               </span>
             )}
             {visibleSeries.ctr && (
@@ -453,8 +456,8 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
         ) : (
           <span>
             {hasAnySignal
-              ? 'Hover any point on the chart to inspect bucket clicks, impressions, CTR, and position. Click top tiles to toggle lines.'
-              : 'No search impressions or clicks recorded in this time window yet — run a live search boost or rank check below.'}
+              ? 'Hover points to inspect clicks, views, CTR, and observed position. Click KPI cards to toggle series.'
+              : 'No simulated search activity recorded in this window yet — run a query preview or live SERP rank check.'}
           </span>
         )}
         <div className="flex items-center gap-3 text-[11px]">
@@ -471,7 +474,581 @@ const MultiSeriesChart: React.FC<MultiSeriesChartProps> = ({ trend, visibleSerie
       </div>
     </div>
   );
-};
+});
+MultiSeriesChart.displayName = 'MultiSeriesChart';
+
+const RankHistoryChart: React.FC<{ history: SearchRankCheckItem[] }> = memo(({ history }) => {
+  const ranked = useMemo(
+    () => history.filter((item) => item.position !== null && item.position > 0).slice(-24),
+    [history]
+  );
+  if (ranked.length === 0) return null;
+
+  const width = 760;
+  const height = 150;
+  const padX = 36;
+  const padY = 20;
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+  const maxPos = Math.max(10, ...ranked.map((r) => r.position ?? 10));
+
+  const coords = ranked.map((r, idx) => {
+    const x = ranked.length > 1 ? padX + (idx / (ranked.length - 1)) * innerW : padX + innerW / 2;
+    const pos = r.position ?? maxPos;
+    const y = padY + (Math.min(pos - 1, maxPos - 1) / Math.max(1, maxPos - 1)) * innerH;
+    return { x, y, r };
+  });
+
+  const d = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+
+  return (
+    <div className="p-4 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-[#0e1118]/70">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <p className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+          Rank History (#1 at top)
+        </p>
+        <span className="text-[11px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+          {ranked.length} ranked snapshots
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-36 overflow-visible"
+        role="img"
+        aria-label="Observed SERP rank history chart"
+      >
+        {[0, 0.5, 1].map((frac) => {
+          const y = padY + frac * innerH;
+          const lbl = Math.max(1, Math.round(1 + frac * (maxPos - 1)));
+          return (
+            <g key={frac}>
+              <line
+                x1={padX}
+                y1={y}
+                x2={width - padX}
+                y2={y}
+                className="stroke-neutral-200 dark:stroke-neutral-800"
+                strokeDasharray="3 3"
+              />
+              <text
+                x={padX - 6}
+                y={y + 3}
+                textAnchor="end"
+                className="fill-neutral-400 text-[10px] font-mono tabular-nums"
+              >
+                #{lbl}
+              </text>
+            </g>
+          );
+        })}
+        {coords.length > 1 && (
+          <path d={d} fill="none" stroke="#E67C00" strokeWidth="2.2" strokeLinecap="round" />
+        )}
+        {coords.map((c, idx) => (
+          <g key={`${c.r.query}-${c.r.checkedAt}-${idx}`}>
+            <circle cx={c.x} cy={c.y} r="4" fill="#E67C00" stroke="#fff" strokeWidth="1.5" />
+            <text
+              x={c.x}
+              y={c.y - 8}
+              textAnchor="middle"
+              className="fill-neutral-700 dark:fill-neutral-300 text-[9px] font-mono"
+            >
+              #{c.r.position}
+            </text>
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+});
+RankHistoryChart.displayName = 'RankHistoryChart';
+
+const DimensionsTableSection = memo(function DimensionsTableSection({
+  activeTab,
+  setActiveTab,
+  tableFilter,
+  setTableFilter,
+  scopedQueries,
+  scopedPages,
+  countryRows,
+  deviceBreakdown,
+  allAudits,
+  rankResults,
+  rankHistory,
+  targetHost,
+  isBoosting,
+  onRunSingleQueryBoost,
+  onInspectSubmit,
+  onOpenOnDevices,
+}: {
+  activeTab: DimensionTab;
+  setActiveTab: (tab: DimensionTab) => void;
+  tableFilter: string;
+  setTableFilter: (val: string) => void;
+  scopedQueries: NonNullable<RealtimeSnapshot['searchPerformance']>['queries'];
+  scopedPages: NonNullable<RealtimeSnapshot['searchPerformance']>['pages'];
+  countryRows: CountryMetricRow[];
+  deviceBreakdown: Array<{
+    label: string;
+    platform: string;
+    activeCount: number;
+    browsingCount: number;
+    totalBrowseMs: number;
+    scrollSum: number;
+    scrollCount: number;
+    interactions: number;
+  }>;
+  allAudits: SearchSeoAuditItem[];
+  rankResults: SearchRankCheckItem[];
+  rankHistory: SearchRankCheckItem[];
+  targetHost: string;
+  isBoosting: boolean;
+  onRunSingleQueryBoost: (query: string, preferredUrl?: string) => void;
+  onInspectSubmit: (url: string) => void;
+  onOpenOnDevices: (url: string) => void;
+}) {
+  return (
+    <section className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl overflow-hidden">
+      <div className="px-4 sm:px-5 border-b border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Search Console dimensions"
+          className="flex items-center gap-5 overflow-x-auto no-scrollbar"
+        >
+          {(
+            [
+              { id: 'queries', label: `Queries (${scopedQueries.length})` },
+              { id: 'pages', label: `Pages (${scopedPages.length})` },
+              { id: 'countries', label: `Countries (${countryRows.length})` },
+              { id: 'devices', label: `Devices (${deviceBreakdown.length})` },
+              { id: 'appearance', label: `Search Appearance (${allAudits.length})` },
+              { id: 'rank_checks', label: `Rank Checks (${rankResults.length})` },
+            ] as Array<{ id: DimensionTab; label: string }>
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                role="tab"
+                aria-selected={active}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`py-3 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'border-blue-600 text-blue-600 dark:text-blue-400'
+                    : 'border-transparent text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="py-2 sm:py-0 relative sm:w-64">
+          <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={tableFilter}
+            onChange={(e) => setTableFilter(e.target.value)}
+            placeholder="Filter rows…"
+            className="w-full h-8 pl-8 pr-3 text-xs rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-500"
+          />
+        </div>
+      </div>
+
+      {activeTab === 'queries' && (
+        <div className="overflow-x-auto">
+          {scopedQueries.length === 0 ? (
+            <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+              No search queries recorded yet. Enter queries above and click{' '}
+              <strong>Run Search Query Test</strong> or <strong>Check Live SERP Position</strong>.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                  <th className="py-2.5 px-4 font-medium">Top queries</th>
+                  <th className="py-2.5 px-3 font-medium">Engine</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Clicks</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Views</th>
+                  <th className="py-2.5 px-3 font-medium text-right">CTR</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Position</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {scopedQueries.map((row) => (
+                  <tr
+                    key={`${row.query}-${row.topUrl}`}
+                    className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                  >
+                    <td className="py-2.5 px-4">
+                      <p className="font-medium text-neutral-900 dark:text-neutral-100">{row.query}</p>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
+                        {row.topUrl}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">{row.engine}</td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#4285F4] tabular-nums">
+                      {row.clicks.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#5E35B1] dark:text-[#b39ddb] tabular-nums">
+                      {row.impressions.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#00897B] dark:text-[#4db6ac] tabular-nums">
+                      {row.ctr.toFixed(1)}%
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
+                      {row.avgPosition > 0 ? row.avgPosition.toFixed(1) : '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <button
+                        type="button"
+                        disabled={isBoosting}
+                        onClick={() => onRunSingleQueryBoost(row.query, row.topUrl)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-neutral-700 dark:text-neutral-200 cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-3 h-3" />
+                        Preview Query
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'pages' && (
+        <div className="overflow-x-auto">
+          {scopedPages.length === 0 ? (
+            <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+              No search landing pages recorded yet.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                  <th className="py-2.5 px-4 font-medium">Top pages</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Clicks</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Views</th>
+                  <th className="py-2.5 px-3 font-medium text-right">CTR</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Position</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Active Viewports</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {scopedPages.map((p) => (
+                  <tr
+                    key={p.url}
+                    className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                  >
+                    <td className="py-2.5 px-4">
+                      <p className="font-medium text-neutral-900 dark:text-neutral-100 truncate max-w-md">
+                        {p.url}
+                      </p>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {p.domain}
+                        {p.avgBrowseMs > 0 && ` · avg ${formatDuration(Math.round(p.avgBrowseMs))}`}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#4285F4] tabular-nums">
+                      {p.clicks.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#5E35B1] dark:text-[#b39ddb] tabular-nums">
+                      {p.impressions.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#00897B] dark:text-[#4db6ac] tabular-nums">
+                      {p.ctr.toFixed(1)}%
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
+                      {p.avgPosition > 0 ? p.avgPosition.toFixed(1) : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-neutral-700 dark:text-neutral-300">
+                      {p.activeBrowsers}
+                    </td>
+                    <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => onInspectSubmit(p.url)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200 cursor-pointer"
+                      >
+                        Inspect
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenOnDevices(p.url)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                      >
+                        Open
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'countries' && (
+        <div className="overflow-x-auto">
+          {countryRows.length === 0 ? (
+            <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+              No active device locale profiles yet. Launch demo devices to inspect country &amp; proxy region distribution.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                  <th className="py-2.5 px-4 font-medium">Country / Region</th>
+                  <th className="py-2.5 px-3 font-medium">Locale</th>
+                  <th className="py-2.5 px-3 font-medium">Proxy Node</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Viewports</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Browsing Now</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Avg Dwell</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Avg Scroll</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Interactions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {countryRows.map((c) => (
+                  <tr
+                    key={`${c.locale}-${c.proxyRegion}`}
+                    className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                  >
+                    <td className="py-2.5 px-4 font-medium text-neutral-900 dark:text-neutral-100">
+                      {c.country}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-neutral-600 dark:text-neutral-400">
+                      {c.locale}
+                    </td>
+                    <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">
+                      {c.proxyRegion}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{c.sessions}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {c.browsingCount}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {formatDuration(Math.round(c.avgBrowseMs))}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {Math.round(c.avgScroll)}%
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                      {c.interactions.toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'devices' && (
+        <div className="overflow-x-auto">
+          {deviceBreakdown.length === 0 ? (
+            <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+              No active mobile viewports matching this selection.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                  <th className="py-2.5 px-4 font-medium">Mobile Device</th>
+                  <th className="py-2.5 px-3 font-medium">Platform</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Viewports</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Browsing Now</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Total Browse Time</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Avg Scroll</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Interactions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {deviceBreakdown.map((d) => (
+                  <tr
+                    key={`${d.platform}-${d.label}`}
+                    className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                  >
+                    <td className="py-2.5 px-4 font-medium text-neutral-900 dark:text-neutral-100">
+                      {d.label}
+                    </td>
+                    <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">{d.platform}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{d.activeCount}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {d.browsingCount}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {formatDuration(d.totalBrowseMs)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {d.scrollCount > 0 ? `${Math.round(d.scrollSum / d.scrollCount)}%` : '0%'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                      {d.interactions.toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'appearance' && (
+        <div className="overflow-x-auto">
+          {allAudits.length === 0 ? (
+            <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+              No pages inspected yet. Click <strong>Inspect URL</strong> above to evaluate Schema.org, OpenGraph, and snippet readiness.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                  <th className="py-2.5 px-4 font-medium">Page</th>
+                  <th className="py-2.5 px-3 font-medium text-right">SEO Score</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Words</th>
+                  <th className="py-2.5 px-3 font-medium">Schema.org</th>
+                  <th className="py-2.5 px-3 font-medium">OpenGraph</th>
+                  <th className="py-2.5 px-3 font-medium">Canonical</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Inspect</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                {allAudits.map((a) => (
+                  <tr
+                    key={a.url}
+                    className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                  >
+                    <td className="py-2.5 px-4">
+                      <p className="font-medium text-neutral-900 dark:text-neutral-100 truncate max-w-xs">
+                        {a.title || a.url}
+                      </p>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
+                        {a.url}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
+                      {a.score}/100
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {(a.wordCount ?? 0).toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {a.hasSchemaOrg ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
+                      ) : (
+                        <span className="text-amber-600 dark:text-amber-400">Missing</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {a.hasOpenGraph ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
+                      ) : (
+                        <span className="text-amber-600 dark:text-amber-400">Missing</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {a.hasCanonical ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
+                      ) : (
+                        <span className="text-amber-600 dark:text-amber-400">Missing</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onInspectSubmit(a.url)}
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200 cursor-pointer"
+                      >
+                        Re-inspect
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'rank_checks' && (
+        <div>
+          <RankHistoryChart history={rankHistory} />
+          <div className="overflow-x-auto">
+            {rankResults.length === 0 ? (
+              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+                Enter target queries above and click <strong>Check Live SERP Position</strong> to inspect where{' '}
+                <span className="font-mono">{targetHost || 'this property'}</span> currently appears.
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
+                    <th className="py-2.5 px-4 font-medium">Query</th>
+                    <th className="py-2.5 px-3 font-medium">Status</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Observed Position</th>
+                    <th className="py-2.5 px-3 font-medium">Engine</th>
+                    <th className="py-2.5 px-3 font-medium">Matched / Top URL</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                  {rankResults.map((r) => (
+                    <tr
+                      key={`${r.query}-${r.checkedAt}`}
+                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
+                    >
+                      <td className="py-2.5 px-4 font-medium text-neutral-900 dark:text-neutral-100">
+                        {r.query}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {r.found ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Found
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-neutral-500 dark:text-neutral-400">
+                            <XCircle className="w-3.5 h-3.5" /> Not in top results
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
+                        {r.position !== null ? `#${r.position}` : '—'}
+                      </td>
+                      <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">
+                        {r.matchedEngine}
+                      </td>
+                      <td className="py-2.5 px-3 text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
+                        {r.matchedUrl || (r.topCompetitorUrl ? `Top: ${r.topCompetitorUrl}` : '—')}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          disabled={isBoosting}
+                          onClick={() => onRunSingleQueryBoost(r.query, r.matchedUrl || r.targetUrl)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-neutral-700 dark:text-neutral-200 cursor-pointer whitespace-nowrap"
+                        >
+                          <Play className="w-3 h-3" />
+                          Preview Query
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+});
 
 export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   realtime,
@@ -482,13 +1059,13 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   onCheckRank,
   onBoostSearchTraffic,
   onOpenOnDevices,
+  onLaunchDemoDevices,
   onResetSearchMetrics,
   onGoToDevices,
 }) => {
   const searchPerf = realtime?.searchPerformance;
   const activeSessions = realtime?.activeSessions ?? [];
 
-  // Build available target properties dynamically from active devices, searched pages, and audits
   const knownUrls = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -531,6 +1108,15 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   const [inspecting, setInspecting] = useState(false);
   const [localAudit, setLocalAudit] = useState<SearchSeoAuditItem | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectionTab, setInspectionTab] = useState<InspectionTab>('coverage');
+
+  const [verifyingProperty, setVerifyingProperty] = useState(false);
+  const [verificationResult, setVerificationResult] = useState<PropertyVerificationResult | null>(null);
+  const [showConnectHelper, setShowConnectHelper] = useState(false);
+
+  const [serpDevice, setSerpDevice] = useState<'mobile' | 'desktop'>('mobile');
+  const [draftSerpTitle, setDraftSerpTitle] = useState('');
+  const [draftSerpDesc, setDraftSerpDesc] = useState('');
 
   const [queriesText, setQueriesText] = useState('');
   const [deviceCount, setDeviceCount] = useState<number>(Math.max(2, devices.length || 2));
@@ -538,13 +1124,14 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   const [isBoosting, setIsBoosting] = useState(false);
   const [isCheckingRank, setIsCheckingRank] = useState(false);
   const [rankResults, setRankResults] = useState<SearchRankCheckItem[]>([]);
+  const [rankHistory, setRankHistory] = useState<SearchRankCheckItem[]>([]);
 
   const [activeTab, setActiveTab] = useState<DimensionTab>('queries');
   const [tableFilter, setTableFilter] = useState('');
   const [showHeadFix, setShowHeadFix] = useState(false);
   const [copiedFix, setCopiedFix] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
-  // Sync targetUrlInput if user launches a brand new URL in Devices and currently pointing at example.com
   useEffect(() => {
     if (
       knownUrls.length > 0 &&
@@ -584,7 +1171,6 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     [normalizedTargetUrl]
   );
 
-  // Latest audit matching the selected URL (prefers localAudit if URL matches, else server snapshot)
   const activeAudit = useMemo<SearchSeoAuditItem | null>(() => {
     const audits = searchPerf?.seoAudits ?? [];
     if (localAudit && (!targetHost || extractHost(localAudit.url) === targetHost)) {
@@ -599,11 +1185,17 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     return localAudit || audits[0] || null;
   }, [localAudit, normalizedTargetUrl, searchPerf?.seoAudits, targetHost]);
 
+  useEffect(() => {
+    if (activeAudit) {
+      setDraftSerpTitle(activeAudit.title || '');
+      setDraftSerpDesc(activeAudit.metaDescription || '');
+    }
+  }, [activeAudit?.url, activeAudit?.auditedAt]);
+
   const periodCfg =
     SEARCH_PERIOD_CONFIGS.find((p) => p.key === selectedPeriod) || SEARCH_PERIOD_CONFIGS[4];
   const periodData: SearchPeriodMetrics | undefined = searchPerf?.periods?.[selectedPeriod];
 
-  // Filter queries & pages either across all tracked sites or scoped to selected host
   const allQueries = searchPerf?.queries ?? [];
   const allPages = searchPerf?.pages ?? [];
   const allAudits = searchPerf?.seoAudits ?? [];
@@ -638,6 +1230,72 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     }
     return list;
   }, [allPages, filterByProperty, targetHost, tableFilter]);
+
+  const countryRows = useMemo<CountryMetricRow[]>(() => {
+    const groups = new Map<
+      string,
+      {
+        country: string;
+        locale: string;
+        proxyRegion: string;
+        sessions: number;
+        browsingCount: number;
+        browseSum: number;
+        scrollSum: number;
+        interactions: number;
+      }
+    >();
+
+    const relevant =
+      filterByProperty && targetHost
+        ? devices.filter((d) => extractHost(d.current_url) === targetHost)
+        : devices;
+
+    for (const d of relevant) {
+      const idProfile = buildDeterministicIdentity(d.id, d.userAgent, d.kind);
+      const locale = d.locale || idProfile.locale;
+      const proxyRegion = d.proxyRegion || idProfile.proxyRegion;
+      const country = LOCALE_TO_COUNTRY[locale] || locale;
+      const key = `${locale}::${proxyRegion}`;
+      const cur = groups.get(key) || {
+        country,
+        locale,
+        proxyRegion,
+        sessions: 0,
+        browsingCount: 0,
+        browseSum: 0,
+        scrollSum: 0,
+        interactions: 0,
+      };
+      cur.sessions += 1;
+      if (d.browserStatus === 'browsing') cur.browsingCount += 1;
+      cur.browseSum += d.totalBrowseMs || 0;
+      cur.scrollSum += d.scrollPercent || 0;
+      cur.interactions += d.interactions || 0;
+      groups.set(key, cur);
+    }
+
+    const needle = tableFilter.trim().toLowerCase();
+    return Array.from(groups.values())
+      .map((g) => ({
+        country: g.country,
+        locale: g.locale,
+        proxyRegion: g.proxyRegion,
+        sessions: g.sessions,
+        browsingCount: g.browsingCount,
+        avgBrowseMs: g.sessions > 0 ? g.browseSum / g.sessions : 0,
+        avgScroll: g.sessions > 0 ? g.scrollSum / g.sessions : 0,
+        interactions: g.interactions,
+      }))
+      .filter(
+        (r) =>
+          !needle ||
+          r.country.toLowerCase().includes(needle) ||
+          r.locale.toLowerCase().includes(needle) ||
+          r.proxyRegion.toLowerCase().includes(needle)
+      )
+      .sort((a, b) => b.sessions - a.sessions || b.avgBrowseMs - a.avgBrowseMs);
+  }, [devices, filterByProperty, targetHost, tableFilter]);
 
   const deviceBreakdown = useMemo(() => {
     const groups = new Map<
@@ -684,11 +1342,15 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
 
     const needle = tableFilter.trim().toLowerCase();
     return Array.from(groups.values())
-      .filter((g) => !needle || g.label.toLowerCase().includes(needle) || g.platform.toLowerCase().includes(needle))
+      .filter(
+        (g) =>
+          !needle ||
+          g.label.toLowerCase().includes(needle) ||
+          g.platform.toLowerCase().includes(needle)
+      )
       .sort((a, b) => b.activeCount - a.activeCount || b.totalBrowseMs - a.totalBrowseMs);
   }, [activeSessions, filterByProperty, targetHost, tableFilter]);
 
-  // Real-time fleet engagement on the selected property
   const propertyFleetStats = useMemo(() => {
     const matching = targetHost
       ? activeSessions.filter((s) => extractHost(s.url) === targetHost)
@@ -702,15 +1364,40 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
       matching.length > 0
         ? matching.reduce((acc, s) => acc + (s.scrollPercent || 0), 0) / matching.length
         : 0;
-    const qualified = matching.filter((s) => s.leadStage === 'qualified').length;
+    const avgCpu =
+      matching.length > 0
+        ? matching.reduce((acc, s) => acc + (s.latestResource?.cpuPercent ?? 24), 0) /
+          matching.length
+        : 24;
     return {
       total: matching.length,
       browsing,
       avgBrowseMs,
       avgScroll,
-      qualified,
+      avgCpu,
     };
   }, [activeSessions, targetHost]);
+
+  const webVitalsEstimate = useMemo(() => {
+    const wordFactor = activeAudit?.wordCount ? Math.min(1.1, activeAudit.wordCount / 3200) : 0.45;
+    const cpuFactor = Math.min(0.8, propertyFleetStats.avgCpu / 120);
+    const lcpSec = Number((1.35 + wordFactor * 0.75 + cpuFactor * 0.45).toFixed(2));
+    const inpMs = Math.round(72 + propertyFleetStats.avgCpu * 1.45);
+    const clsScore = Number(
+      (
+        (activeAudit?.hasViewport === false ? 0.16 : 0.03) +
+        (activeAudit?.hasCanonical === false ? 0.02 : 0.01)
+      ).toFixed(2)
+    );
+    return {
+      lcpSec,
+      lcpRating: lcpSec <= 2.5 ? 'Good' : lcpSec <= 4.0 ? 'Needs Work' : 'Poor',
+      inpMs,
+      inpRating: inpMs <= 200 ? 'Good' : inpMs <= 500 ? 'Needs Work' : 'Poor',
+      clsScore,
+      clsRating: clsScore <= 0.1 ? 'Good' : clsScore <= 0.25 ? 'Needs Work' : 'Poor',
+    };
+  }, [activeAudit, propertyFleetStats.avgCpu]);
 
   const parsedQueries = useMemo(() => {
     const lines = queriesText
@@ -742,9 +1429,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     if (activeAudit?.suggestedQueries) {
       for (const q of activeAudit.suggestedQueries) add(q);
     }
-    for (const q of scopedQueries.slice(0, 6)) {
-      add(q.query);
-    }
+    for (const q of scopedQueries.slice(0, 6)) add(q.query);
     if (list.length === 0 && targetHost) {
       const rootBrand = targetHost.split('.')[0]?.replace(/[-_]/g, ' ');
       if (rootBrand) add(rootBrand);
@@ -765,9 +1450,23 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   const toggleSeries = (key: KpiSeriesKey) => {
     setVisibleSeries((prev) => {
       const activeCount = Object.values(prev).filter(Boolean).length;
-      if (prev[key] && activeCount <= 1) return prev; // Keep at least 1 metric visible
+      if (prev[key] && activeCount <= 1) return prev;
       return { ...prev, [key]: !prev[key] };
     });
+  };
+
+  const handleVerifyProperty = async (explicitUrl?: string) => {
+    const target = normalizeDirectUrl(explicitUrl || normalizedTargetUrl || defaultUrl);
+    if (!target) return;
+    setVerifyingProperty(true);
+    try {
+      const res = await api.verifySearchProperty(target);
+      setVerificationResult(res);
+    } catch (err) {
+      setInspectError(err instanceof Error ? err.message : 'Property verification check failed');
+    } finally {
+      setVerifyingProperty(false);
+    }
   };
 
   const handleInspectSubmit = async (e?: React.FormEvent, explicitUrl?: string) => {
@@ -777,7 +1476,13 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     setInspectError(null);
     setInspecting(true);
     try {
-      const audit = await onInspectUrl(raw, true);
+      const [audit] = await Promise.all([
+        onInspectUrl(raw, true),
+        api.verifySearchProperty(normalizeDirectUrl(raw)).then(
+          (v) => setVerificationResult(v),
+          () => null
+        ),
+      ]);
       if (audit) {
         setLocalAudit(audit);
         setTargetUrlInput(audit.url);
@@ -803,7 +1508,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
 
   const handleRunBoost = async () => {
     if (!normalizedTargetUrl) {
-      setInspectError('Enter a valid public website URL to improve in real time.');
+      setInspectError('Enter a valid public website URL to run simulated search preview sessions.');
       return;
     }
     const queriesToRun =
@@ -829,13 +1534,12 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
 
   const handleRunRankCheck = async () => {
     if (!normalizedTargetUrl) {
-      setInspectError('Enter a valid public website URL before checking SERP rankings.');
+      setInspectError('Enter a valid public website URL before checking SERP positions.');
       return;
     }
-    const queriesToRun =
-      parsedQueries.length > 0 ? parsedQueries : suggestedChips.slice(0, 4);
+    const queriesToRun = parsedQueries.length > 0 ? parsedQueries : suggestedChips.slice(0, 4);
     if (queriesToRun.length === 0) {
-      setInspectError('Enter at least one search query to check ranking.');
+      setInspectError('Enter at least one search query to check observed position.');
       return;
     }
     setInspectError(null);
@@ -847,6 +1551,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
         engine,
       });
       setRankResults(results);
+      setRankHistory((prev) => [...prev, ...results].slice(-48));
       setActiveTab('rank_checks');
     } finally {
       setIsCheckingRank(false);
@@ -854,9 +1559,10 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
   };
 
   const handleRunSingleQueryBoost = async (query: string, preferredUrl?: string) => {
-    const url = preferredUrl && looksLikeUrlOrDomain(preferredUrl)
-      ? normalizeDirectUrl(preferredUrl)
-      : normalizedTargetUrl;
+    const url =
+      preferredUrl && looksLikeUrlOrDomain(preferredUrl)
+        ? normalizeDirectUrl(preferredUrl)
+        : normalizedTargetUrl;
     if (!url) return;
     setIsBoosting(true);
     try {
@@ -872,84 +1578,109 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     }
   };
 
-  const handleExportCsv = () => {
-    const stamp = new Date().toISOString().slice(0, 10);
-    if (activeTab === 'queries') {
-      downloadCsv(
-        `search-console-queries-${stamp}.csv`,
-        ['Query', 'Engine', 'Clicks', 'Impressions', 'CTR (%)', 'Avg Position', 'Top URL'],
-        scopedQueries.map((q) => [
-          q.query,
-          q.engine,
-          q.clicks,
-          q.impressions,
-          q.ctr,
-          q.avgPosition,
-          q.topUrl,
-        ])
-      );
-    } else if (activeTab === 'pages') {
-      downloadCsv(
-        `search-console-pages-${stamp}.csv`,
-        ['Page URL', 'Domain', 'Clicks', 'Impressions', 'CTR (%)', 'Avg Position', 'Active Browsers'],
-        scopedPages.map((p) => [
-          p.url,
-          p.domain,
-          p.clicks,
-          p.impressions,
-          p.ctr,
-          p.avgPosition,
-          p.activeBrowsers,
-        ])
-      );
-    } else if (activeTab === 'devices') {
-      downloadCsv(
-        `search-console-devices-${stamp}.csv`,
-        ['Model', 'Platform', 'Active Viewports', 'Browsing Now', 'Total Browse (s)', 'Avg Scroll (%)', 'Interactions'],
-        deviceBreakdown.map((d) => [
-          d.label,
-          d.platform,
-          d.activeCount,
-          d.browsingCount,
-          Math.round(d.totalBrowseMs / 1000),
-          d.scrollCount > 0 ? Math.round(d.scrollSum / d.scrollCount) : 0,
-          d.interactions,
-        ])
-      );
-    } else if (activeTab === 'appearance') {
-      downloadCsv(
-        `search-console-appearance-${stamp}.csv`,
-        ['URL', 'Score', 'Word Count', 'Schema.org', 'OpenGraph', 'Canonical', 'Mobile Viewport', 'Title'],
-        allAudits.map((a) => [
-          a.url,
-          a.score,
-          a.wordCount ?? 0,
-          a.hasSchemaOrg ? 'Yes' : 'No',
-          a.hasOpenGraph ? 'Yes' : 'No',
-          a.hasCanonical ? 'Yes' : 'No',
-          a.hasViewport ? 'Yes' : 'No',
-          a.title,
-        ])
-      );
-    } else {
-      downloadCsv(
-        `search-console-rank-checks-${stamp}.csv`,
-        ['Query', 'Target URL', 'Found', 'Position', 'Engine', 'Matched URL', 'Top Competitor'],
-        rankResults.map((r) => [
-          r.query,
-          r.targetUrl,
-          r.found ? 'Yes' : 'No',
-          r.position ?? '-',
-          r.matchedEngine,
-          r.matchedUrl || '',
-          r.topCompetitorUrl || '',
-        ])
-      );
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      const stamp = new Date().toISOString().slice(0, 10);
+      if (activeTab === 'queries') {
+        const csv = await generateCsvInWorker(
+          ['Query', 'Engine', 'Clicks', 'Views', 'CTR (%)', 'Avg Position', 'Top URL'],
+          scopedQueries.map((q) => [
+            q.query,
+            q.engine,
+            q.clicks,
+            q.impressions,
+            q.ctr,
+            q.avgPosition,
+            q.topUrl,
+          ])
+        );
+        triggerCsvDownload(`search-console-queries-${stamp}.csv`, csv);
+      } else if (activeTab === 'pages') {
+        const csv = await generateCsvInWorker(
+          ['Page URL', 'Domain', 'Clicks', 'Views', 'CTR (%)', 'Avg Position', 'Active Browsers'],
+          scopedPages.map((p) => [
+            p.url,
+            p.domain,
+            p.clicks,
+            p.impressions,
+            p.ctr,
+            p.avgPosition,
+            p.activeBrowsers,
+          ])
+        );
+        triggerCsvDownload(`search-console-pages-${stamp}.csv`, csv);
+      } else if (activeTab === 'countries') {
+        const csv = await generateCsvInWorker(
+          ['Country', 'Locale', 'Proxy Node', 'Viewports', 'Browsing Now', 'Avg Dwell (s)', 'Avg Scroll (%)', 'Interactions'],
+          countryRows.map((c) => [
+            c.country,
+            c.locale,
+            c.proxyRegion,
+            c.sessions,
+            c.browsingCount,
+            Math.round(c.avgBrowseMs / 1000),
+            Math.round(c.avgScroll),
+            c.interactions,
+          ])
+        );
+        triggerCsvDownload(`search-console-countries-${stamp}.csv`, csv);
+      } else if (activeTab === 'devices') {
+        const csv = await generateCsvInWorker(
+          ['Model', 'Platform', 'Active Viewports', 'Browsing Now', 'Total Browse (s)', 'Avg Scroll (%)', 'Interactions'],
+          deviceBreakdown.map((d) => [
+            d.label,
+            d.platform,
+            d.activeCount,
+            d.browsingCount,
+            Math.round(d.totalBrowseMs / 1000),
+            d.scrollCount > 0 ? Math.round(d.scrollSum / d.scrollCount) : 0,
+            d.interactions,
+          ])
+        );
+        triggerCsvDownload(`search-console-devices-${stamp}.csv`, csv);
+      } else if (activeTab === 'appearance') {
+        const csv = await generateCsvInWorker(
+          ['URL', 'Score', 'Word Count', 'Schema.org', 'OpenGraph', 'Canonical', 'Mobile Viewport', 'Title'],
+          allAudits.map((a) => [
+            a.url,
+            a.score,
+            a.wordCount ?? 0,
+            a.hasSchemaOrg ? 'Yes' : 'No',
+            a.hasOpenGraph ? 'Yes' : 'No',
+            a.hasCanonical ? 'Yes' : 'No',
+            a.hasViewport ? 'Yes' : 'No',
+            a.title,
+          ])
+        );
+        triggerCsvDownload(`search-console-appearance-${stamp}.csv`, csv);
+      } else {
+        const csv = await generateCsvInWorker(
+          ['Query', 'Target URL', 'Found', 'Position', 'Engine', 'Matched URL', 'Top URL'],
+          rankResults.map((r) => [
+            r.query,
+            r.targetUrl,
+            r.found ? 'Yes' : 'No',
+            r.position ?? '-',
+            r.matchedEngine,
+            r.matchedUrl || '',
+            r.topCompetitorUrl || '',
+          ])
+        );
+        triggerCsvDownload(`search-console-rank-checks-${stamp}.csv`, csv);
+      }
+    } finally {
+      setExportingCsv(false);
     }
   };
 
   const headFixCode = useMemo(
-    () => buildHeadSnippet(activeAudit, normalizedTargetUrl, parsedQueries[0] || suggestedChips[0] || ''),
+    () =>
+      buildHeadSnippet(
+        activeAudit,
+        normalizedTargetUrl,
+        parsedQueries[0] || suggestedChips[0] || ''
+      ),
     [activeAudit, normalizedTargetUrl, parsedQueries, suggestedChips]
   );
 
@@ -976,11 +1707,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
       const improved = positionDelta > 0;
       return (
         <span className="inline-flex items-center gap-0.5 text-[11px] font-medium opacity-95 tabular-nums">
-          {improved ? (
-            <ArrowUpRight className="w-3 h-3" />
-          ) : (
-            <ArrowDownRight className="w-3 h-3" />
-          )}
+          {improved ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
           <span>{improved ? `+${positionDelta.toFixed(1)}` : positionDelta.toFixed(1)}</span>
         </span>
       );
@@ -1014,15 +1741,28 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
     }
   };
 
+  const showEmptyBanner =
+    allQueries.length === 0 && !activeAudit && rankResults.length === 0 && !inspecting;
+
+  const previewTitle =
+    draftSerpTitle || activeAudit?.title || 'Missing <title> tag — add 40–60 characters';
+  const previewDesc =
+    draftSerpDesc ||
+    activeAudit?.metaDescription ||
+    'Missing meta description — search engines auto-snippet page copy unless provided.';
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5">
-      {/* Page Title & Live URL Inspection Bar */}
+      {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
               Search Console
             </h1>
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-md border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200">
+              Simulated / Local Live Inspection
+            </span>
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-400">
               <span
                 className={`w-2 h-2 rounded-full ${
@@ -1033,18 +1773,19 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             </span>
           </div>
           <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-            Inspect any URL, fix 0% CTR snippet issues, check live SERP positions, and boost real organic clicks &amp; engagement across your mobile fleet.
+            Inspect live HTML, verify HTTPS/canonical/robots.txt signals, preview SERP snippets, and track observed queries across your local PhoneFarm workspace. External Google OAuth is intentionally disabled.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 min-h-[36px] px-3 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131720] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 transition-colors cursor-pointer"
+            disabled={exportingCsv}
+            onClick={() => void handleExportCsv()}
+            className="inline-flex items-center gap-1.5 min-h-[36px] px-3 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131720] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 transition-colors cursor-pointer disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
-            Export CSV
+            {exportingCsv ? 'Exporting…' : 'Export CSV'}
           </button>
           <button
             type="button"
@@ -1057,7 +1798,52 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
         </div>
       </div>
 
-      {/* GSC-style Property & URL Inspection Search Bar */}
+      {/* Actionable Empty State Banner */}
+      {showEmptyBanner && (
+        <section className="rounded-xl border border-dashed border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#131720] p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5 max-w-2xl">
+            <p className="font-display text-sm sm:text-base font-semibold text-neutral-900 dark:text-neutral-100">
+              Start inspecting search readiness &amp; live snippets
+            </p>
+            <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
+              Run a live URL inspection to check coverage, Schema.org, and Core Web Vitals signals, verify a domain using local DNS/HTML meta checks (no external Google OAuth required), or launch 3 demo devices to populate country and viewport breakdowns.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleInspectSubmit()}
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
+              Inspect a URL
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowConnectHelper(true);
+                void handleVerifyProperty();
+              }}
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#0e1118] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Connect Search Console
+            </button>
+            {onLaunchDemoDevices && (
+              <button
+                type="button"
+                onClick={onLaunchDemoDevices}
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#131720] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Launch 3 demo devices
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Property URL Bar */}
       <form
         onSubmit={(e) => void handleInspectSubmit(e)}
         className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-3 flex flex-col md:flex-row md:items-center gap-2.5"
@@ -1092,12 +1878,12 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             type="text"
             value={targetUrlInput}
             onChange={(e) => setTargetUrlInput(e.target.value)}
-            placeholder="Inspect any URL (e.g. https://www.domaintechhubs.com/)"
+            placeholder="Inspect any public URL (e.g. https://example.com/)"
             className="w-full h-9 pl-9 pr-3 text-xs sm:text-sm rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-500"
           />
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="submit"
             disabled={inspecting || !targetUrlInput.trim()}
@@ -1108,12 +1894,21 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
           </button>
           <button
             type="button"
+            disabled={verifyingProperty || !normalizedTargetUrl}
+            onClick={() => void handleVerifyProperty()}
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {verifyingProperty ? 'Checking…' : 'Verify Property'}
+          </button>
+          <button
+            type="button"
             disabled={!normalizedTargetUrl}
             onClick={() => normalizedTargetUrl && void onOpenOnDevices(normalizedTargetUrl, true)}
-            className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
           >
             <ExternalLink className="w-3.5 h-3.5" />
-            Open &amp; Browse
+            Open on Devices
           </button>
         </div>
       </form>
@@ -1127,7 +1922,169 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
         </div>
       )}
 
-      {/* Period & Filter Controls Strip */}
+      {/* Property Verification Status & Estimated Local Core Web Vitals */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <section className="lg:col-span-6 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                Property Verification Status
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowConnectHelper((v) => !v)}
+              className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            >
+              {showConnectHelper ? 'Hide setup instructions' : 'Local verification setup'}
+            </button>
+          </div>
+
+          {verificationResult ? (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-2.5 py-2">
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">Site Tag</p>
+                <p
+                  className={`font-semibold mt-0.5 ${
+                    verificationResult.verified
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {verificationResult.verified
+                    ? verificationResult.verificationMethod
+                    : 'Not Detected'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-2.5 py-2">
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">Transport</p>
+                <p className="font-semibold mt-0.5 inline-flex items-center gap-1 text-neutral-900 dark:text-neutral-100">
+                  <Lock className="w-3 h-3 text-emerald-500" />
+                  {verificationResult.isHttps ? 'HTTPS' : 'HTTP'} ·{' '}
+                  {verificationResult.httpStatus ?? '—'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-2.5 py-2">
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">robots.txt</p>
+                <p
+                  className={`font-semibold mt-0.5 ${
+                    verificationResult.robotsAllowed
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {verificationResult.robotsAllowed ? 'Allowed' : 'Disallowed'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-2.5 py-2">
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">Indexing</p>
+                <p
+                  className={`font-semibold mt-0.5 ${
+                    verificationResult.hasNoindex
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {verificationResult.hasNoindex ? 'noindex set' : 'Indexable'}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              Click <strong>Verify Property</strong> or <strong>Inspect URL</strong> to inspect live HTTP status, HTTPS, <code className="font-mono">robots.txt</code>, canonical URL, and <code className="font-mono">google-site-verification</code> meta tags directly without external OAuth.
+            </p>
+          )}
+
+          {showConnectHelper && (
+            <div className="rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/20 p-3 text-xs space-y-1.5 text-neutral-700 dark:text-neutral-300">
+              <p className="font-semibold text-neutral-900 dark:text-neutral-100">
+                Verification without Google OAuth
+              </p>
+              <p>
+                External Google OAuth sync is disabled in this environment. Add an HTML tag such as{' '}
+                <code className="font-mono text-[11px]">&lt;meta name=&quot;google-site-verification&quot; content=&quot;...&quot; /&gt;</code>{' '}
+                to your property and click <strong>Verify Property</strong> to confirm live public reachability and ownership tags directly.
+              </p>
+            </div>
+          )}
+        </section>
+
+        <section className="lg:col-span-6 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-neutral-50">
+                Core Web Vitals
+              </h2>
+            </div>
+            <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+              Estimated Local Viewport Vitals
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 text-xs">
+            <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-neutral-500">LCP</span>
+                <span
+                  className={`text-[10px] font-semibold ${
+                    webVitalsEstimate.lcpRating === 'Good'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {webVitalsEstimate.lcpRating}
+                </span>
+              </div>
+              <p className="text-base font-bold font-mono tabular-nums mt-0.5 text-neutral-900 dark:text-neutral-100">
+                {webVitalsEstimate.lcpSec}s
+              </p>
+              <p className="text-[10px] text-neutral-400">Target ≤ 2.5s</p>
+            </div>
+
+            <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-neutral-500">INP</span>
+                <span
+                  className={`text-[10px] font-semibold ${
+                    webVitalsEstimate.inpRating === 'Good'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {webVitalsEstimate.inpRating}
+                </span>
+              </div>
+              <p className="text-base font-bold font-mono tabular-nums mt-0.5 text-neutral-900 dark:text-neutral-100">
+                {webVitalsEstimate.inpMs}ms
+              </p>
+              <p className="text-[10px] text-neutral-400">Target ≤ 200ms</p>
+            </div>
+
+            <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-neutral-500">CLS</span>
+                <span
+                  className={`text-[10px] font-semibold ${
+                    webVitalsEstimate.clsRating === 'Good'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {webVitalsEstimate.clsRating}
+                </span>
+              </div>
+              <p className="text-base font-bold font-mono tabular-nums mt-0.5 text-neutral-900 dark:text-neutral-100">
+                {webVitalsEstimate.clsScore}
+              </p>
+              <p className="text-[10px] text-neutral-400">Target ≤ 0.10</p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Period & Filter Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <div
@@ -1185,7 +2142,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
         </p>
       </div>
 
-      {/* GSC Performance Card: 4 Interactive Toggle Tiles + Integrated Multi-Series Line Chart */}
+      {/* KPI Tiles + Multi-Series Chart */}
       <section
         ref={kpiRef}
         aria-label="Search Performance Overview"
@@ -1239,7 +2196,6 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                   </div>
                 </button>
 
-                {/* Tooltip toggle button */}
                 <button
                   type="button"
                   aria-label={`About ${meta.label}`}
@@ -1273,24 +2229,20 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
           })}
         </div>
 
-        <MultiSeriesChart
-          trend={periodData?.trend ?? []}
-          visibleSeries={visibleSeries}
-        />
+        <MultiSeriesChart trend={periodData?.trend ?? []} visibleSeries={visibleSeries} />
       </section>
 
-      {/* Real-Time Improvement Workspace: Organic Traffic Booster (Left) + On-Page CTR & SERP Inspector (Right) */}
+      {/* Main Split Workspace: Query Simulator & SERP Check (Left) + Tabbed URL Inspection (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left: Real-Time Organic Search & Fleet Traffic Improvement */}
-        <section className="lg:col-span-7 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 sm:p-5 space-y-4">
+        <section className="lg:col-span-6 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 className="font-display text-sm sm:text-base font-semibold text-neutral-900 dark:text-neutral-50 flex items-center gap-2">
                 <Target className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                Real-Time Search &amp; Engagement Booster
+                Simulated Search Preview &amp; SERP Checker
               </h2>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Locate this site by real search queries, capture organic clicks, check live SERP ranking, and launch mobile viewports with natural scrolling.
+                Preview landing-page behavior across mobile viewports and check live SERP ranking positions for target queries.
               </p>
             </div>
             {onGoToDevices && devices.length > 0 && (
@@ -1299,7 +2251,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                 onClick={onGoToDevices}
                 className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer shrink-0"
               >
-                View {devices.length} live {devices.length === 1 ? 'device' : 'devices'} →
+                View {devices.length} {devices.length === 1 ? 'device' : 'devices'} →
               </button>
             )}
           </div>
@@ -1321,16 +2273,15 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
               rows={3}
               value={queriesText}
               onChange={(e) => setQueriesText(e.target.value)}
-              placeholder={`e.g.\n${targetHost ? targetHost.split('.')[0] : 'kenya website development'}\nseo services in kenya`}
+              placeholder={`e.g.\n${targetHost ? targetHost.split('.')[0] : 'mobile web performance'}\ntechnical seo audit checklist`}
               className="w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] px-3 py-2 text-xs sm:text-sm text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-500 resize-y"
             />
           </div>
 
-          {/* Clickable query suggestions extracted from live page audit + GSC history */}
           {suggestedChips.length > 0 && (
             <div className="space-y-1.5">
               <span className="block text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                Quick-add keywords from page &amp; history:
+                Suggested keywords from inspected page:
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {suggestedChips.map((chip) => (
@@ -1348,7 +2299,6 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             </div>
           )}
 
-          {/* Fleet dispatch options & CTAs */}
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <div className="flex items-center gap-2">
               <label
@@ -1371,11 +2321,6 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                 {devices.length > 0 && ![1, 2, 5, 10, 20].includes(devices.length) && (
                   <option value={devices.length}>Current fleet ({devices.length})</option>
                 )}
-                {![1, 2, 5, 10, 20].includes(deviceCount) && deviceCount !== devices.length && (
-                  <option value={deviceCount}>
-                    {deviceCount} {deviceCount === 1 ? 'device' : 'devices'}
-                  </option>
-                )}
               </select>
             </div>
 
@@ -1386,7 +2331,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                 onChange={(e) => setAutoBrowseOnOpen(e.target.checked)}
                 className="rounded border-neutral-300 dark:border-neutral-700 text-blue-600 focus:ring-blue-500"
               />
-              Auto-browse &amp; scroll on open
+              Auto-scroll preview on open
             </label>
           </div>
 
@@ -1398,7 +2343,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
               className="inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 text-xs sm:text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              {isBoosting ? 'Dispatching search clicks…' : 'Search & Open on Devices'}
+              {isBoosting ? 'Running preview…' : 'Run Search Query Test'}
             </button>
 
             <button
@@ -1412,7 +2357,6 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             </button>
           </div>
 
-          {/* Live Fleet Telemetry Strip for Selected Property */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-neutral-200 dark:border-neutral-800">
             <div className="rounded-lg bg-neutral-50 dark:bg-[#0e1118] px-3 py-2">
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400">On Property</p>
@@ -1443,16 +2387,16 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
           </div>
         </section>
 
-        {/* Right: Live On-Page CTR & SERP Snippet Inspector */}
-        <section className="lg:col-span-5 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 sm:p-5 space-y-4">
+        {/* Right: Tabbed URL Inspection (Coverage / Crawl / Indexing / Rich Results / SERP Preview) */}
+        <section className="lg:col-span-6 bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl p-4 sm:p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="font-display text-sm sm:text-base font-semibold text-neutral-900 dark:text-neutral-50 flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                Live SERP Snippet &amp; CTR Fixes
+                <Activity className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                URL Inspection &amp; SERP Preview
               </h2>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Fix title, description, indexability, and schema issues that cause 0% CTR.
+                Coverage, crawlability, on-page indexing signals, structured data, and interactive SERP preview.
               </p>
             </div>
             {activeAudit && (
@@ -1470,125 +2414,293 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             )}
           </div>
 
+          <div
+            role="tablist"
+            aria-label="URL inspection tabs"
+            className="flex items-center gap-1 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800 pb-2"
+          >
+            {(
+              [
+                { id: 'coverage', label: 'Coverage' },
+                { id: 'crawl', label: 'Crawl' },
+                { id: 'indexing', label: 'Indexing' },
+                { id: 'rich_results', label: 'Rich Results' },
+                { id: 'serp_preview', label: 'SERP Preview' },
+              ] as Array<{ id: InspectionTab; label: string }>
+            ).map((t) => {
+              const active = inspectionTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setInspectionTab(t.id)}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
           {activeAudit ? (
-            <>
-              {/* Mobile Google SERP Preview */}
-              <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] p-3.5 space-y-1">
-                <p className="text-[11px] font-medium text-neutral-400 uppercase tracking-wider mb-1.5">
-                  Mobile Search Result Preview
-                </p>
-                <p className="text-[11px] text-neutral-600 dark:text-neutral-400 truncate">
-                  {activeAudit.url}
-                </p>
-                <p className="text-sm font-medium text-blue-700 dark:text-blue-400 leading-snug line-clamp-2">
-                  {activeAudit.title || 'Missing <title> tag — add 40–60 chars to earn clicks'}
-                </p>
-                <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed line-clamp-3">
-                  {activeAudit.metaDescription ||
-                    'Missing meta description — Google will auto-snippet arbitrary text, reducing CTR.'}
-                </p>
-              </div>
-
-              {/* Technical Signals Matrix */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">Indexable</span>
-                  {activeAudit.hasNoindex ? (
-                    <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-medium">
-                      <XCircle className="w-3.5 h-3.5" /> Noindex
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> OK
-                    </span>
+            <div className="space-y-3 text-xs">
+              {inspectionTab === 'coverage' && (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="flex items-center justify-between rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2">
+                      <span className="text-neutral-500">Indexable</span>
+                      {activeAudit.hasNoindex ? (
+                        <span className="text-red-600 dark:text-red-400 font-semibold">Noindex</span>
+                      ) : (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Allowed</span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2">
+                      <span className="text-neutral-500">Canonical</span>
+                      <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                        {activeAudit.hasCanonical ? 'Declared' : 'Missing'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2">
+                      <span className="text-neutral-500">HTTPS</span>
+                      <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                        {activeAudit.url.startsWith('https://') ? 'Valid' : 'HTTP'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2">
+                      <span className="text-neutral-500">robots.txt</span>
+                      <span className="font-semibold text-neutral-900 dark:text-neutral-100">
+                        {verificationResult
+                          ? verificationResult.robotsAllowed
+                            ? 'Allowed'
+                            : 'Blocked'
+                          : 'Unchecked'}
+                      </span>
+                    </div>
+                  </div>
+                  {verificationResult?.canonicalUrl && (
+                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
+                      Canonical URL: <span className="font-mono">{verificationResult.canonicalUrl}</span>
+                    </p>
                   )}
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">Title length</span>
-                  <span className="font-mono font-medium tabular-nums text-neutral-900 dark:text-neutral-100">
-                    {activeAudit.titleLength} ch
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">Meta desc</span>
-                  <span className="font-mono font-medium tabular-nums text-neutral-900 dark:text-neutral-100">
-                    {activeAudit.metaDescriptionLength} ch
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">Copy words</span>
-                  <span className="font-mono font-medium tabular-nums text-neutral-900 dark:text-neutral-100">
-                    {(activeAudit.wordCount ?? 0).toLocaleString()}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">H1 / Canonical</span>
-                  <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                    {activeAudit.hasH1 ? 'H1' : 'No H1'} · {activeAudit.hasCanonical ? 'Canon' : 'No Canon'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-2.5 py-1.5">
-                  <span className="text-neutral-600 dark:text-neutral-400">Schema / OG</span>
-                  <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                    {activeAudit.hasSchemaOrg ? 'JSON-LD' : 'No Schema'} · {activeAudit.hasOpenGraph ? 'OG' : 'No OG'}
-                  </span>
-                </div>
-              </div>
-
-              {/* Actionable Fix List */}
-              {activeAudit.recommendations.length > 0 ? (
-                <ul className="space-y-1.5 text-xs text-neutral-700 dark:text-neutral-300">
-                  {activeAudit.recommendations.slice(0, 5).map((rec, i) => (
-                    <li key={i} className="flex items-start gap-2">
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 mt-1.5 shrink-0" />
-                      <span>{rec}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-lg px-3 py-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>All core technical &amp; CTR snippet signals pass on this page.</span>
                 </div>
               )}
 
-              {/* Ready HTML <head> Meta & Schema Fix Generator */}
-              <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowHeadFix((v) => !v)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-                  >
-                    <Code2 className="w-3.5 h-3.5" />
-                    {showHeadFix ? 'Hide generated <head> tags' : 'Preview ready <head> & Schema.org fix'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyHeadFix()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 text-neutral-800 dark:text-neutral-200 cursor-pointer"
-                  >
-                    {copiedFix ? (
-                      <>
-                        <ClipboardCheck className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Copied fix</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy &lt;head&gt; Fix</span>
-                      </>
-                    )}
-                  </button>
+              {inspectionTab === 'crawl' && (
+                <div className="space-y-2">
+                  <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] p-3 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">Last live inspection</span>
+                      <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                        {new Date(activeAudit.auditedAt).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">HTTP status</span>
+                      <span className="font-mono text-neutral-900 dark:text-neutral-100">
+                        {verificationResult?.httpStatus ?? 200}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">Mobile viewport tag</span>
+                      <span className="font-medium text-neutral-900 dark:text-neutral-100">
+                        {activeAudit.hasViewport ? 'Configured' : 'Missing'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">robots.txt rule</span>
+                      <span className="font-mono text-neutral-700 dark:text-neutral-300 truncate max-w-[180px]">
+                        {verificationResult?.robotsRule || 'Allow: /'}
+                      </span>
+                    </div>
+                  </div>
                 </div>
+              )}
 
-                {showHeadFix && (
-                  <pre className="max-h-48 overflow-auto rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-950 text-neutral-100 p-3 text-[11px] font-mono leading-relaxed">
-                    {headFixCode}
-                  </pre>
-                )}
-              </div>
-            </>
+              {inspectionTab === 'indexing' && (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">Title length</span>
+                      <span className="font-mono font-semibold tabular-nums">{activeAudit.titleLength} ch</span>
+                    </div>
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">Meta description</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {activeAudit.metaDescriptionLength} ch
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">H1 headings</span>
+                      <span className="font-mono font-semibold tabular-nums">{activeAudit.h1Count}</span>
+                    </div>
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">Visible words</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {(activeAudit.wordCount ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                  {activeAudit.recommendations.length > 0 && (
+                    <ul className="space-y-1 text-neutral-700 dark:text-neutral-300">
+                      {activeAudit.recommendations.slice(0, 4).map((rec, i) => (
+                        <li key={i} className="flex items-start gap-2">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-500 mt-1.5 shrink-0" />
+                          <span>{rec}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {inspectionTab === 'rich_results' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">Schema.org JSON-LD</span>
+                      <span
+                        className={
+                          activeAudit.hasSchemaOrg
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : 'text-amber-600 dark:text-amber-400 font-semibold'
+                        }
+                      >
+                        {activeAudit.hasSchemaOrg ? 'Detected' : 'Missing'}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 flex items-center justify-between">
+                      <span className="text-neutral-500">OpenGraph meta</span>
+                      <span
+                        className={
+                          activeAudit.hasOpenGraph
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : 'text-amber-600 dark:text-amber-400 font-semibold'
+                        }
+                      >
+                        {activeAudit.hasOpenGraph ? 'Detected' : 'Missing'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowHeadFix((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                      >
+                        <Code2 className="w-3.5 h-3.5" />
+                        {showHeadFix ? 'Hide <head> snippet' : 'Preview <head> & JSON-LD template'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyHeadFix()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 text-neutral-800 dark:text-neutral-200 cursor-pointer"
+                      >
+                        {copiedFix ? (
+                          <>
+                            <ClipboardCheck className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy &lt;head&gt; Fix</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    {showHeadFix && (
+                      <pre className="max-h-44 overflow-auto rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-950 text-neutral-100 p-3 text-[11px] font-mono leading-relaxed">
+                        {headFixCode}
+                      </pre>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {inspectionTab === 'serp_preview' && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-neutral-500">
+                      Interactive snippet tester
+                    </span>
+                    <div className="inline-flex rounded-lg border border-neutral-200 dark:border-neutral-800 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setSerpDevice('mobile')}
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+                          serpDevice === 'mobile'
+                            ? 'bg-blue-600 text-white'
+                            : 'text-neutral-600 dark:text-neutral-400'
+                        }`}
+                      >
+                        <Smartphone className="w-3 h-3" /> Mobile
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSerpDevice('desktop')}
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+                          serpDevice === 'desktop'
+                            ? 'bg-blue-600 text-white'
+                            : 'text-neutral-600 dark:text-neutral-400'
+                        }`}
+                      >
+                        <Monitor className="w-3 h-3" /> Desktop
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] p-3.5 space-y-1 ${
+                      serpDevice === 'mobile' ? 'max-w-sm' : 'w-full'
+                    }`}
+                  >
+                    <p className="text-[11px] text-neutral-500 truncate">{activeAudit.url}</p>
+                    <p className="text-sm font-medium text-blue-700 dark:text-blue-400 leading-snug line-clamp-2">
+                      {previewTitle}
+                    </p>
+                    <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed line-clamp-3">
+                      {previewDesc}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div>
+                      <div className="flex justify-between text-[11px] text-neutral-500 mb-1">
+                        <span>Title suggestion ({previewTitle.length}/60 chars)</span>
+                      </div>
+                      <input
+                        type="text"
+                        value={draftSerpTitle}
+                        onChange={(e) => setDraftSerpTitle(e.target.value)}
+                        placeholder="Edit SERP title preview…"
+                        className="w-full h-8 px-2.5 text-xs rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[11px] text-neutral-500 mb-1">
+                        <span>Meta description suggestion ({previewDesc.length}/160 chars)</span>
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={draftSerpDesc}
+                        onChange={(e) => setDraftSerpDesc(e.target.value)}
+                        placeholder="Edit meta description preview…"
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] text-neutral-900 dark:text-neutral-100 resize-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="rounded-lg border border-dashed border-neutral-200 dark:border-neutral-800 p-6 text-center space-y-3">
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -1596,7 +2708,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
                 <span className="font-mono text-neutral-800 dark:text-neutral-200">
                   {targetHost || 'your target page'}
                 </span>{' '}
-                and diagnose CTR &amp; indexing gaps in real time.
+                and review coverage, indexing, structured data, and SERP previews.
               </p>
               <button
                 type="button"
@@ -1612,402 +2724,25 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
         </section>
       </div>
 
-      {/* Bottom GSC Dimensions Table Card */}
-      <section className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-xl overflow-hidden">
-        <div className="px-4 sm:px-5 border-b border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div
-            role="tablist"
-            aria-label="Search Console dimensions"
-            className="flex items-center gap-5 overflow-x-auto no-scrollbar"
-          >
-            {(
-              [
-                { id: 'queries', label: `Queries (${scopedQueries.length})` },
-                { id: 'pages', label: `Pages (${scopedPages.length})` },
-                { id: 'devices', label: `Devices (${deviceBreakdown.length})` },
-                { id: 'appearance', label: `Search Appearance (${allAudits.length})` },
-                { id: 'rank_checks', label: `Rank Checks (${rankResults.length})` },
-              ] as Array<{ id: DimensionTab; label: string }>
-            ).map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  role="tab"
-                  aria-selected={active}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`py-3 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'border-blue-600 text-blue-600 dark:text-blue-400'
-                      : 'border-transparent text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="py-2 sm:py-0 relative sm:w-64">
-            <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={tableFilter}
-              onChange={(e) => setTableFilter(e.target.value)}
-              placeholder="Filter rows…"
-              className="w-full h-8 pl-8 pr-3 text-xs rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#0e1118] text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-500"
-            />
-          </div>
-        </div>
-
-        {/* Queries Tab */}
-        {activeTab === 'queries' && (
-          <div className="overflow-x-auto">
-            {scopedQueries.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                No search queries recorded yet. Enter queries above and click{' '}
-                <strong>Search &amp; Open on Devices</strong> or <strong>Check Live SERP Position</strong>.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
-                    <th className="py-2.5 px-4 font-medium">Top queries</th>
-                    <th className="py-2.5 px-3 font-medium">Engine</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Clicks</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Impressions</th>
-                    <th className="py-2.5 px-3 font-medium text-right">CTR</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Position</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {scopedQueries.map((row) => (
-                    <tr
-                      key={`${row.query}-${row.topUrl}`}
-                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
-                    >
-                      <td className="py-2.5 px-4">
-                        <p className="font-medium text-neutral-900 dark:text-neutral-100">
-                          {row.query}
-                        </p>
-                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
-                          {row.topUrl}
-                        </p>
-                      </td>
-                      <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">
-                        {row.engine}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#4285F4] tabular-nums">
-                        {row.clicks.toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#5E35B1] dark:text-[#b39ddb] tabular-nums">
-                        {row.impressions.toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#00897B] dark:text-[#4db6ac] tabular-nums">
-                        {row.ctr.toFixed(1)}%
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
-                        {row.avgPosition > 0 ? row.avgPosition.toFixed(1) : '—'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <button
-                          type="button"
-                          disabled={isBoosting}
-                          onClick={() => void handleRunSingleQueryBoost(row.query, row.topUrl)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-neutral-700 dark:text-neutral-200 cursor-pointer whitespace-nowrap"
-                        >
-                          <Play className="w-3 h-3" />
-                          Search &amp; Browse
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {/* Pages Tab */}
-        {activeTab === 'pages' && (
-          <div className="overflow-x-auto">
-            {scopedPages.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                No indexed search landing pages recorded yet.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
-                    <th className="py-2.5 px-4 font-medium">Top pages</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Clicks</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Impressions</th>
-                    <th className="py-2.5 px-3 font-medium text-right">CTR</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Position</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Active Viewports</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {scopedPages.map((p) => (
-                    <tr
-                      key={p.url}
-                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
-                    >
-                      <td className="py-2.5 px-4">
-                        <p className="font-medium text-neutral-900 dark:text-neutral-100 truncate max-w-md">
-                          {p.url}
-                        </p>
-                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                          {p.domain}
-                          {p.avgBrowseMs > 0 && ` · avg ${formatDuration(Math.round(p.avgBrowseMs))}`}
-                        </p>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#4285F4] tabular-nums">
-                        {p.clicks.toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#5E35B1] dark:text-[#b39ddb] tabular-nums">
-                        {p.impressions.toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#00897B] dark:text-[#4db6ac] tabular-nums">
-                        {p.ctr.toFixed(1)}%
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
-                        {p.avgPosition > 0 ? p.avgPosition.toFixed(1) : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-neutral-700 dark:text-neutral-300">
-                        {p.activeBrowsers}
-                      </td>
-                      <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => void handleInspectSubmit(undefined, p.url)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200 cursor-pointer"
-                        >
-                          Inspect
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void onOpenOnDevices(p.url, true)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
-                        >
-                          Open
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {/* Devices Tab */}
-        {activeTab === 'devices' && (
-          <div className="overflow-x-auto">
-            {deviceBreakdown.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                No active mobile devices running on this selection. Launch devices or click{' '}
-                <strong>Search &amp; Open on Devices</strong> above.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
-                    <th className="py-2.5 px-4 font-medium">Mobile Device</th>
-                    <th className="py-2.5 px-3 font-medium">Platform</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Viewports</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Browsing Now</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Total Browse Time</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Avg Scroll</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Interactions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {deviceBreakdown.map((d) => (
-                    <tr
-                      key={`${d.platform}-${d.label}`}
-                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
-                    >
-                      <td className="py-2.5 px-4 font-medium text-neutral-900 dark:text-neutral-100">
-                        {d.label}
-                      </td>
-                      <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">
-                        {d.platform}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {d.activeCount}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {d.browsingCount}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {formatDuration(d.totalBrowseMs)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {d.scrollCount > 0 ? `${Math.round(d.scrollSum / d.scrollCount)}%` : '0%'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                        {d.interactions.toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {/* Search Appearance Tab */}
-        {activeTab === 'appearance' && (
-          <div className="overflow-x-auto">
-            {allAudits.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                No pages inspected yet. Use <strong>Inspect URL</strong> at the top to evaluate Schema.org, OpenGraph, and snippet readiness.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
-                    <th className="py-2.5 px-4 font-medium">Page</th>
-                    <th className="py-2.5 px-3 font-medium text-right">SEO Score</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Words</th>
-                    <th className="py-2.5 px-3 font-medium">Schema.org</th>
-                    <th className="py-2.5 px-3 font-medium">OpenGraph</th>
-                    <th className="py-2.5 px-3 font-medium">Canonical</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Inspect</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {allAudits.map((a) => (
-                    <tr
-                      key={a.url}
-                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
-                    >
-                      <td className="py-2.5 px-4">
-                        <p className="font-medium text-neutral-900 dark:text-neutral-100 truncate max-w-xs">
-                          {a.title || a.url}
-                        </p>
-                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
-                          {a.url}
-                        </p>
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
-                        {a.score}/100
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {(a.wordCount ?? 0).toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {a.hasSchemaOrg ? (
-                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
-                        ) : (
-                          <span className="text-amber-600 dark:text-amber-400">Missing</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {a.hasOpenGraph ? (
-                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
-                        ) : (
-                          <span className="text-amber-600 dark:text-amber-400">Missing</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {a.hasCanonical ? (
-                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">Present</span>
-                        ) : (
-                          <span className="text-amber-600 dark:text-amber-400">Missing</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void handleInspectSubmit(undefined, a.url)}
-                          className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200 cursor-pointer"
-                        >
-                          Re-inspect
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-
-        {/* Rank Checks Tab */}
-        {activeTab === 'rank_checks' && (
-          <div className="overflow-x-auto">
-            {rankResults.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
-                Enter target queries above and click <strong>Check Live SERP Position</strong> to see where{' '}
-                <span className="font-mono">{targetHost || 'this property'}</span> ranks right now.
-              </div>
-            ) : (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0e1118]">
-                    <th className="py-2.5 px-4 font-medium">Query</th>
-                    <th className="py-2.5 px-3 font-medium">Status</th>
-                    <th className="py-2.5 px-3 font-medium text-right">Live Position</th>
-                    <th className="py-2.5 px-3 font-medium">Engine</th>
-                    <th className="py-2.5 px-3 font-medium">Matched / Top Competitor</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                  {rankResults.map((r) => (
-                    <tr
-                      key={`${r.query}-${r.checkedAt}`}
-                      className="hover:bg-neutral-50/80 dark:hover:bg-neutral-800/30 transition-colors"
-                    >
-                      <td className="py-2.5 px-4 font-medium text-neutral-900 dark:text-neutral-100">
-                        {r.query}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {r.found ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Ranked
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-neutral-500 dark:text-neutral-400">
-                            <XCircle className="w-3.5 h-3.5" /> Not in top results
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#E67C00] dark:text-[#ffb74d] tabular-nums">
-                        {r.position !== null ? `#${r.position}` : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400">
-                        {r.matchedEngine}
-                      </td>
-                      <td className="py-2.5 px-3 text-neutral-500 dark:text-neutral-400 truncate max-w-xs">
-                        {r.matchedUrl || (r.topCompetitorUrl ? `Top: ${r.topCompetitorUrl}` : '—')}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <button
-                          type="button"
-                          disabled={isBoosting}
-                          onClick={() =>
-                            void handleRunSingleQueryBoost(r.query, r.matchedUrl || r.targetUrl)
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-neutral-200 dark:border-neutral-800 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-neutral-700 dark:text-neutral-200 cursor-pointer whitespace-nowrap"
-                        >
-                          <Play className="w-3 h-3" />
-                          Search &amp; Browse
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
-      </section>
+      {/* Memoized Dimensions Table */}
+      <DimensionsTableSection
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        tableFilter={tableFilter}
+        setTableFilter={setTableFilter}
+        scopedQueries={scopedQueries}
+        scopedPages={scopedPages}
+        countryRows={countryRows}
+        deviceBreakdown={deviceBreakdown}
+        allAudits={allAudits}
+        rankResults={rankResults}
+        rankHistory={rankHistory}
+        targetHost={targetHost}
+        isBoosting={isBoosting}
+        onRunSingleQueryBoost={(q, u) => void handleRunSingleQueryBoost(q, u)}
+        onInspectSubmit={(url) => void handleInspectSubmit(undefined, url)}
+        onOpenOnDevices={(url) => void onOpenOnDevices(url, true)}
+      />
     </div>
   );
 };

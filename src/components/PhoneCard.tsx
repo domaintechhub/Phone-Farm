@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BatteryCharging,
   Camera,
   ChevronDown,
   ChevronUp,
   Compass,
   ExternalLink,
   Home,
+  Info,
   Maximize2,
   Minimize2,
+  Pin,
   RotateCw,
+  Wifi,
   X,
 } from 'lucide-react';
 import type {
@@ -74,6 +78,10 @@ interface PhoneCardProps {
   onHeartbeat: (id: string, payload: HeartbeatPayload) => void;
   onScreenshot: (device: DeviceSession) => void;
   onRemove: (id: string) => void;
+  isSelected?: boolean;
+  onToggleSelect?: (id: string) => void;
+  onInspect?: (device: DeviceSession) => void;
+  onTogglePin?: (device: DeviceSession) => void;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -117,6 +125,10 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   onHeartbeat,
   onScreenshot,
   onRemove,
+  isSelected = false,
+  onToggleSelect,
+  onInspect,
+  onTogglePin,
 }) => {
   const [urlInput, setUrlInput] = useState(device.current_url);
   const [refreshNonce, setRefreshNonce] = useState(1);
@@ -844,68 +856,135 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
   const scrollPct = liveSession?.scrollPercent ?? device.scrollPercent ?? 0;
   const resourceSamples = liveSession?.resourceHistory ?? device.resourceHistory;
 
+  const connState =
+    liveSession?.connectionState ??
+    device.connectionState ??
+    (liveStatus === 'browsing' ? 'online' : liveStatus === 'loading' ? 'connecting' : 'idle');
+  const batteryPct = liveSession?.batteryPercent ?? device.batteryPercent ?? 88;
+  const networkType = liveSession?.networkType ?? device.networkType ?? '5G';
+  const isSimulated = Boolean(liveSession?.isSimulated ?? device.isSimulated);
+
   return (
     <article
-      className={`bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl flex transition-colors ${
+      className={`bg-white dark:bg-[#131720] border rounded-2xl transition-colors ${
+        isSelected
+          ? 'border-blue-600 ring-1 ring-blue-600/30'
+          : 'border-neutral-200 dark:border-neutral-800'
+      } ${
         isFocused
-          ? 'p-4 flex-col gap-3 w-full max-w-[440px] mx-auto'
+          ? 'p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[420px_1fr] gap-5 w-full max-w-5xl mx-auto'
           : isListLayout
-            ? 'p-3.5 sm:p-4 flex-col sm:flex-row sm:items-center gap-4 w-full'
-            : 'p-4 flex-col gap-3 w-full'
+            ? 'pf-device-card-list p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-4 w-full'
+            : 'pf-device-card p-4 flex flex-col gap-3 w-full'
       }`}
     >
-      {/* Info & Controls wrapper: 'contents' in Masonry so Bezel slots between URL bar and Trackers; flex-1 column in List */}
+      {/* Info & Controls wrapper */}
       <div
         className={
-          isListLayout ? 'flex-1 min-w-0 flex flex-col gap-2.5 sm:order-2' : 'contents'
+          isFocused
+            ? 'flex flex-col gap-3 lg:order-2'
+            : isListLayout
+              ? 'flex-1 min-w-0 flex flex-col gap-2.5 sm:order-2'
+              : 'contents'
         }
       >
         {/* Header metadata */}
-        <div className={`flex items-start justify-between gap-3 ${isListLayout ? '' : 'order-1'}`}>
-          <div className="min-w-0">
-            <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-neutral-50 truncate">
-              {device.name}
-            </h2>
-            <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums font-mono flex-wrap">
-              <span className="inline-flex items-center gap-1.5 text-neutral-700 dark:text-neutral-300">
-                <span
-                  aria-hidden="true"
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    liveStatus === 'browsing'
-                      ? 'bg-emerald-500 animate-pulse'
-                      : liveStatus === 'loading'
-                        ? 'bg-amber-400'
-                        : 'bg-neutral-400'
-                  }`}
-                />
-                {liveStatus === 'browsing'
-                  ? `Browsing ${formatDuration(liveDurationMs)}`
-                  : liveStatus === 'loading'
-                    ? 'Loading'
-                    : `Idle ${formatDuration(liveDurationMs)}`}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{device.osVersion || (device.platform === 'ios' ? 'iOS' : 'Android')}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {cssWidth}×{cssHeight}
-              </span>
-              {scrollPct > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{scrollPct}% scroll</span>
-                </>
-              )}
+        <div className={`flex items-start justify-between gap-2 ${isListLayout || isFocused ? '' : 'order-1'}`}>
+          <div className="min-w-0 flex items-start gap-2">
+            {onToggleSelect && !isFocused && (
+              <input
+                type="checkbox"
+                checked={isSelected}
+                onChange={() => onToggleSelect(device.id)}
+                aria-label={`Select ${device.name}`}
+                className="mt-1 rounded border-neutral-300 dark:border-neutral-700 text-blue-600 focus:ring-blue-600 cursor-pointer shrink-0"
+              />
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-neutral-50 truncate">
+                  {device.name}
+                </h2>
+                {isSimulated && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-300">
+                    Simulated
+                  </span>
+                )}
+                {device.group && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300">
+                    {device.group}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums font-mono flex-wrap">
+                <span className="inline-flex items-center gap-1.5 text-neutral-700 dark:text-neutral-300">
+                  <span
+                    aria-hidden="true"
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      connState === 'online'
+                        ? 'bg-emerald-500 animate-pulse'
+                        : connState === 'connecting' || connState === 'reconnecting'
+                          ? 'bg-amber-400 animate-pulse'
+                          : connState === 'offline'
+                            ? 'bg-red-500'
+                            : 'bg-neutral-400'
+                    }`}
+                  />
+                  {liveStatus === 'browsing'
+                    ? `${connState === 'online' ? 'Online' : connState} ${formatDuration(liveDurationMs)}`
+                    : liveStatus === 'loading'
+                      ? 'Connecting'
+                      : `Idle ${formatDuration(liveDurationMs)}`}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{device.osVersion || (device.platform === 'ios' ? 'iOS' : 'Android')}</span>
+                <span aria-hidden="true">·</span>
+                <span>{batteryPct}%</span>
+                <span aria-hidden="true">·</span>
+                <span>{networkType}</span>
+                {scrollPct > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{scrollPct}% scroll</span>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onInspect && (
+              <button
+                type="button"
+                onClick={() => onInspect(device)}
+                aria-label={`Inspect ${device.name}`}
+                title="Inspect identity, timeline & logs"
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              >
+                <Info className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onTogglePin && (
+              <button
+                type="button"
+                onClick={() => onTogglePin(device)}
+                aria-label={device.pinned ? `Unpin ${device.name}` : `Pin ${device.name}`}
+                title={device.pinned ? 'Unpin device' : 'Pin device to top'}
+                className={`min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                  device.pinned
+                    ? 'bg-blue-600 border-blue-600 text-white'
+                    : 'border-neutral-200 dark:border-neutral-800 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                }`}
+              >
+                <Pin className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleChangeOsScreen(osScreen === 'home' ? 'browser' : 'home')}
               aria-label={osScreen === 'home' ? 'Open browser' : 'Show OS Home Screen'}
               title={osScreen === 'home' ? 'Switch to Browser view' : 'Show real OS Home Screen & apps'}
-              className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+              className={`min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
                 osScreen === 'home'
                   ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400'
                   : 'border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
@@ -921,7 +1000,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
                   ? 'Proxy mode (isolated browser storage & frame bridge). Click for Direct mode.'
                   : 'Direct mode (native cross-origin iframe). Click for Proxy mode.'
               }
-              className="min-h-[36px] px-2 text-[11px] font-mono rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              className="min-h-[34px] px-2 text-[11px] font-mono rounded-lg border border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
             >
               {loadMode === 'proxy' ? 'Proxy' : 'Direct'}
             </button>
@@ -936,27 +1015,27 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
               }}
               aria-label={`Open ${device.current_url} in new tab`}
               title="Open in a phone-sized window"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+              className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
-              <ExternalLink className="w-4 h-4" />
+              <ExternalLink className="w-3.5 h-3.5" />
             </a>
             <button
               type="button"
               onClick={() => onToggleFocus(device.id)}
               aria-label={isFocused ? 'Exit focus view' : `Focus ${device.name}`}
               title={isFocused ? 'Exit focus view' : 'Focus device'}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+              className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
             >
-              {isFocused ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              {isFocused ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
             <button
               type="button"
               onClick={() => onRemove(device.id)}
               aria-label={`Remove ${device.name}`}
               title="Remove device"
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-red-600 dark:text-neutral-400 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
+              className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-neutral-500 hover:text-red-600 dark:text-neutral-400 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -1093,6 +1172,57 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
             <span className="sr-only sm:not-sr-only">Shot</span>
           </button>
         </div>
+        {/* Focus Mode Side Panel Inspector Summary */}
+        {isFocused && (
+          <div className="mt-2 p-3.5 rounded-xl bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[11px] uppercase tracking-wider text-neutral-500">
+                Focus Inspector
+              </span>
+              {onInspect && (
+                <button
+                  type="button"
+                  onClick={() => onInspect(device)}
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Open full drawer →
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+              <div className="p-2 rounded-lg bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800">
+                <div className="text-neutral-400 text-[10px]">Locale / Region</div>
+                <div className="text-neutral-800 dark:text-neutral-200 truncate">
+                  {device.locale || 'en-US'} · {device.proxyRegion || 'Direct'}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 flex items-center gap-2">
+                <BatteryCharging className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>{batteryPct}%</span>
+                <Wifi className="w-3.5 h-3.5 text-blue-500 ml-1 shrink-0" />
+                <span>{networkType}</span>
+              </div>
+            </div>
+            <div className="text-[11px] text-neutral-600 dark:text-neutral-300">
+              <span className="font-mono text-neutral-400">Last action: </span>
+              {liveSession?.lastAction || device.lastAction || `Viewing ${device.current_url}`}
+            </div>
+            {(device.activityLog?.length ?? 0) > 0 && (
+              <div className="space-y-1 max-h-36 overflow-y-auto pt-1 border-t border-neutral-200 dark:border-neutral-800">
+                {device.activityLog?.slice(0, 5).map((ev) => (
+                  <div key={ev.id} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate text-neutral-700 dark:text-neutral-300">
+                      [{ev.source}] {ev.message}
+                    </span>
+                    <span className="font-mono text-[10px] text-neutral-400 shrink-0">
+                      {new Date(ev.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Authentic Hardware Device Chassis (iPhone / Pixel / Samsung Galaxy) */}
@@ -1122,7 +1252,7 @@ const PhoneCardInner: React.FC<PhoneCardProps> = ({
         return (
           <div
             className={`flex justify-center ${
-              isListLayout ? 'sm:order-1 shrink-0' : 'order-4'
+              isFocused ? 'lg:order-1 shrink-0' : isListLayout ? 'sm:order-1 shrink-0' : 'order-4'
             }`}
           >
             <div
@@ -1294,6 +1424,7 @@ function arePhoneCardPropsEqual(prev: PhoneCardProps, next: PhoneCardProps): boo
     prev.scaleMode !== next.scaleMode ||
     prev.layoutMode !== next.layoutMode ||
     prev.isFocused !== next.isFocused ||
+    prev.isSelected !== next.isSelected ||
     prev.frameActive !== next.frameActive ||
     prev.highDensity !== next.highDensity ||
     prev.aiActive !== next.aiActive ||

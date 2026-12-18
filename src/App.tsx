@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Smartphone } from 'lucide-react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bookmark, Smartphone, Sparkles, X } from 'lucide-react';
 import type {
   DeviceKind,
   DeviceModel,
@@ -20,11 +20,10 @@ import type {
   SearchRankCheckItem,
   SearchSeoAuditItem,
   SessionPreset,
-  ToastMessage,
   TrafficAttributionInput,
   WebsiteResolveResponse,
 } from './types.ts';
-import { api, apiPrefix, isStaticMode, localBackend } from './lib/api.ts';
+import { api, isStaticMode } from './lib/api.ts';
 import { looksLikeUrlOrDomain, normalizeDirectUrl } from './lib/urlInput.ts';
 import {
   computeLiveFrameBudget,
@@ -33,9 +32,12 @@ import {
 } from './lib/memoryMonitor.ts';
 import { extractHeartbeatResourceFields } from './lib/resourceMetrics.ts';
 import { loadSessionPresets, saveSessionPresets } from './lib/presets.ts';
+import { realtimeStore, useRealtimeSnapshot, useSseConnected } from './lib/realtimeStore.ts';
+import { useWorkspace } from './lib/workspaceContext.tsx';
 import { Header, type ActiveSection } from './components/Header.tsx';
 import {
   WorkspaceToolbar,
+  type DeviceSortKey,
   type LayoutMode,
   type PlatformFilter,
   type ScaleMode,
@@ -43,13 +45,36 @@ import {
 } from './components/WorkspaceToolbar.tsx';
 import { PhoneCard } from './components/PhoneCard.tsx';
 import type { DeviceOsScreen } from './components/DeviceOSViewport.tsx';
-import { AddDeviceSheet } from './components/AddDeviceSheet.tsx';
-import { PresetsSheet } from './components/PresetsSheet.tsx';
-import { AnalyticsPanel } from './components/AnalyticsPanel.tsx';
-import { SearchConsolePanel } from './components/SearchConsolePanel.tsx';
-import { ScraperPanel } from './components/ScraperPanel.tsx';
-import { ScreenshotModal } from './components/ScreenshotModal.tsx';
-import { BridgePanel } from './components/BridgePanel.tsx';
+import { ConfirmDialog } from './components/ConfirmDialog.tsx';
+
+const AddDeviceSheet = lazy(() =>
+  import('./components/AddDeviceSheet.tsx').then((m) => ({ default: m.AddDeviceSheet }))
+);
+const PresetsSheet = lazy(() =>
+  import('./components/PresetsSheet.tsx').then((m) => ({ default: m.PresetsSheet }))
+);
+const ScreenshotModal = lazy(() =>
+  import('./components/ScreenshotModal.tsx').then((m) => ({ default: m.ScreenshotModal }))
+);
+const DeviceDetailDrawer = lazy(() =>
+  import('./components/DeviceDetailDrawer.tsx').then((m) => ({ default: m.DeviceDetailDrawer }))
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette.tsx').then((m) => ({ default: m.CommandPalette }))
+);
+
+const AnalyticsPanel = lazy(() =>
+  import('./components/AnalyticsPanel.tsx').then((m) => ({ default: m.AnalyticsPanel }))
+);
+const SearchConsolePanel = lazy(() =>
+  import('./components/SearchConsolePanel.tsx').then((m) => ({ default: m.SearchConsolePanel }))
+);
+const ScraperPanel = lazy(() =>
+  import('./components/ScraperPanel.tsx').then((m) => ({ default: m.ScraperPanel }))
+);
+const BridgePanel = lazy(() =>
+  import('./components/BridgePanel.tsx').then((m) => ({ default: m.BridgePanel }))
+);
 
 const MAX_LIVE_FRAMES = 12;
 const VIRTUAL_THRESHOLD = 180;
@@ -227,8 +252,48 @@ export default function App() {
   const [scrapeResults, setScrapeResults] = useState<ScrapeDeviceResult[] | null>(null);
   const [isScraping, setIsScraping] = useState(false);
 
-  const [realtime, setRealtime] = useState<RealtimeSnapshot | null>(null);
-  const [sseConnected, setSseConnected] = useState(false);
+  const realtime = useRealtimeSnapshot();
+  const sseConnected = useSseConnected();
+
+  const {
+    theme,
+    toggleTheme,
+    highContrast,
+    toggleHighContrast,
+    toasts,
+    pushToast,
+    dismissToast,
+    undoStack,
+    redoStack,
+    pushUndoable,
+    undoLast,
+    redoLast,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+  } = useWorkspace();
+  const isDark = theme === 'dark';
+
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [groupFilter, setGroupFilter] = useState('all');
+  const [sortBy, setSortBy] = useState<DeviceSortKey>('newest');
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [inspectedDeviceId, setInspectedDeviceId] = useState<string | null>(null);
+  const [launchingDemo, setLaunchingDemo] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  }>({
+    open: false,
+    title: '',
+    description: '',
+    confirmLabel: 'Confirm',
+    onConfirm: () => {},
+  });
 
   const [aiActive, setAiActive] = useState(false);
   const aiActiveRef = useRef(false);
@@ -242,24 +307,15 @@ export default function App() {
   const aiInstructionRef = useRef(aiInstruction);
   aiInstructionRef.current = aiInstruction;
 
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    if (typeof document === 'undefined') return false;
-    return document.documentElement.classList.contains('dark');
-  });
-
-  const pushToast = useCallback((type: ToastMessage['type'], message: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-2), { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3500);
-  }, []);
-
   const invalidateWindowCache = useCallback(() => {
     windowCacheRef.current.clear();
     windowInFlightRef.current.clear();
     setWindowCacheVersion((v) => v + 1);
+  }, []);
+
+  const handleNavigateSection = useCallback((sec: ActiveSection) => {
+    setActiveSection(sec);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   const applySessionResponseCounts = useCallback(
@@ -279,23 +335,35 @@ export default function App() {
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
     try {
-      const [modelsRes, sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
+      const [modelsRes, sessionsRes, aiStatusRes, presetsRes] = await Promise.all([
         api.getModels(),
         api.getSessions({ offset: 0, limit: 200 }),
-        api.getRealtimeSnapshot(),
         api.aiStatus().catch(() => ({
           active: false,
           instruction: '',
           startedAt: 0,
           activeDeviceIds: [],
         })),
+        api.getPresets().catch(() => null),
+        realtimeStore.refreshNow(),
       ]);
       const loadedDevices = sessionsRes.devices || [];
       applySessionResponseCounts(sessionsRes);
       invalidateWindowCache();
       setModels(modelsRes.models || []);
       setDevices(loadedDevices);
-      setRealtime(snapshotRes);
+      if (presetsRes?.presets && presetsRes.presets.length > 0) {
+        setPresets((prev) => {
+          const map = new Map<string, SessionPreset>();
+          for (const p of presetsRes.presets) map.set(p.id, p);
+          for (const p of prev) {
+            if (!map.has(p.id)) map.set(p.id, p);
+          }
+          const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+          saveSessionPresets(merged);
+          return merged;
+        });
+      }
       if (aiStatusRes.active) {
         aiActiveRef.current = true;
         setAiActive(true);
@@ -324,18 +392,15 @@ export default function App() {
     const syncOnReturn = async () => {
       if (document.visibilityState !== 'visible') return;
       try {
-        const [sessionsRes, snapshotRes, aiStatusRes] = await Promise.all([
+        const [sessionsRes, aiStatusRes] = await Promise.all([
           api.getSessions({ offset: 0, limit: 200 }),
-          api.getRealtimeSnapshot(),
           api.aiStatus().catch(() => null),
+          realtimeStore.refreshNow(),
         ]);
         if (sessionsRes?.devices) {
           applySessionResponseCounts(sessionsRes);
           invalidateWindowCache();
           setDevices(sessionsRes.devices);
-        }
-        if (snapshotRes) {
-          setRealtime(snapshotRes);
         }
         if (aiStatusRes) {
           aiActiveRef.current = aiStatusRes.active;
@@ -350,39 +415,42 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', syncOnReturn);
   }, [endpointVersion, applySessionResponseCounts, invalidateWindowCache]);
 
-  // Reconnect the event stream when the API endpoint changes.
+  // Reconnect the shared SSE store if endpoint changes
   useEffect(() => {
-    if (isStaticMode()) {
-      const stop = localBackend.subscribe(setRealtime, () => setSseConnected(true));
-      return () => {
-        stop();
-        setSseConnected(false);
-      };
+    if (endpointVersion > 0) {
+      realtimeStore.reconnect();
     }
-    const clientId = `tab-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36)}`;
-    const url = `${apiPrefix()}/realtime/stream?clientId=${encodeURIComponent(clientId)}`;
-    const es = new EventSource(url);
+  }, [endpointVersion]);
 
-    es.onopen = () => {
-      setSseConnected(true);
-    };
-    es.onmessage = (ev) => {
-      try {
-        const snapshot = JSON.parse(ev.data) as RealtimeSnapshot;
-        setRealtime(snapshot);
-      } catch {
-        // ignore malformed event
+  // Global keyboard shortcuts: Ctrl/Cmd+K command palette, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      const editing =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean((document.activeElement as HTMLElement | null)?.isContentEditable);
+      if (editing) return;
+      if (lower === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        void undoLast();
+      } else if ((lower === 'z' && e.shiftKey) || lower === 'y') {
+        e.preventDefault();
+        void redoLast();
       }
     };
-    es.onerror = () => {
-      setSseConnected(false);
-    };
-
-    return () => {
-      es.close();
-      setSseConnected(false);
-    };
-  }, [endpointVersion]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setCommandPaletteOpen, undoLast, redoLast]);
 
   const pendingHeartbeatsRef = useRef<Map<string, HeartbeatBatchItem>>(new Map());
 
@@ -824,16 +892,7 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleTheme = () => {
-    const next = !isDark;
-    setIsDark(next);
-    document.documentElement.classList.toggle('dark', next);
-    try {
-      localStorage.setItem('phonefarm_theme', next ? 'dark' : 'light');
-    } catch {
-      // ignore storage errors
-    }
-  };
+  const handleToggleTheme = toggleTheme;
 
   const startAutoBrowseForDevices = useCallback(
     (targetDevices: DeviceSession[], totalFleetHint?: number) => {
@@ -890,6 +949,7 @@ export default function App() {
     attribution?: TrafficAttributionInput;
     autoBrowse?: boolean;
     startOnHome?: boolean;
+    group?: string;
   }) => {
     const rawInput = payload.url.trim();
     let normalized = 'https://example.com';
@@ -935,6 +995,11 @@ export default function App() {
         url: normalized,
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
+      if (payload.group) {
+        const createdIds = res.devices.map((d) => d.id);
+        await api.bulkSessions({ action: 'group', ids: createdIds, value: payload.group }).catch(() => {});
+        res.devices = res.devices.map((d) => ({ ...d, group: payload.group }));
+      }
       const totalNow = typeof res.totalDevices === 'number' ? res.totalDevices : fleetCountsRef.current.total + qty;
       defaultBulkOsScreenRef.current = payload.startOnHome ? 'home' : 'browser';
       invalidateWindowCache();
@@ -1004,6 +1069,11 @@ export default function App() {
         ...(effectiveAttribution ? { attribution: effectiveAttribution } : {}),
       });
     }
+    if (payload.group) {
+      const patched = await api.patchSession(res.device.id, { group: payload.group }).catch(() => null);
+      if (patched?.device) res = { device: patched.device };
+      else res.device = { ...res.device, group: payload.group };
+    }
     if (payload.startOnHome) {
       initialHomeDeviceIdsRef.current.add(res.device.id);
       initialBrowserDeviceIdsRef.current.delete(res.device.id);
@@ -1037,6 +1107,96 @@ export default function App() {
         : `Launched ${res.device.name}`
     );
   };
+
+  const handleLaunchDemoDevices = useCallback(async () => {
+    if (launchingDemo) return;
+    setLaunchingDemo(true);
+    try {
+      const res = await api.launchDemoDevices();
+      const created = res.devices || [];
+      if (created.length > 0) {
+        const createdIds = created.map((d) => d.id);
+        setDevices((prev) => {
+          const existing = new Set(prev.map((d) => d.id));
+          return [...prev, ...created.filter((d) => !existing.has(d.id))];
+        });
+        setFleetCounts((prev) => ({
+          total: typeof res.totalDevices === 'number' ? res.totalDevices : prev.total + created.length,
+          ios: prev.ios + created.filter((d) => d.platform === 'ios').length,
+          android: prev.android + created.filter((d) => d.platform === 'android').length,
+        }));
+        invalidateWindowCache();
+        setActiveSection('devices');
+        pushUndoable({
+          label: `Launch ${created.length} demo devices`,
+          undo: async () => {
+            await api.bulkSessions({ action: 'remove', ids: createdIds });
+            setDevices((prev) => prev.filter((d) => !createdIds.includes(d.id)));
+            setFleetCounts((prev) => ({
+              total: Math.max(0, prev.total - created.length),
+              ios: Math.max(0, prev.ios - created.filter((d) => d.platform === 'ios').length),
+              android: Math.max(0, prev.android - created.filter((d) => d.platform === 'android').length),
+            }));
+            invalidateWindowCache();
+          },
+          redo: async () => {
+            await api.bulkSessions({ action: 'restore', sessions: created });
+            setDevices((prev) => [...prev, ...created]);
+            setFleetCounts((prev) => ({
+              total: prev.total + created.length,
+              ios: prev.ios + created.filter((d) => d.platform === 'ios').length,
+              android: prev.android + created.filter((d) => d.platform === 'android').length,
+            }));
+            invalidateWindowCache();
+          },
+        });
+        pushToast('success', `Launched ${created.length} simulated demo devices`, {
+          label: 'Undo',
+          onAction: () => void undoLast(),
+        });
+        void realtimeStore.refreshNow();
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to launch demo devices');
+    } finally {
+      setLaunchingDemo(false);
+    }
+  }, [launchingDemo, invalidateWindowCache, pushUndoable, pushToast, undoLast]);
+
+  const handlePatchDevice = useCallback(
+    async (id: string, patch: Partial<DeviceSession>) => {
+      try {
+        const res = await api.patchSession(id, patch);
+        setDevices((prev) => prev.map((d) => (d.id === id ? res.device : d)));
+        invalidateWindowCache();
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to update device');
+      }
+    },
+    [invalidateWindowCache, pushToast]
+  );
+
+  const handleTogglePin = useCallback(
+    (device: DeviceSession) => {
+      const nextPinned = !device.pinned;
+      void handlePatchDevice(device.id, { pinned: nextPinned });
+      pushUndoable({
+        label: nextPinned ? `Pin ${device.name}` : `Unpin ${device.name}`,
+        undo: () => handlePatchDevice(device.id, { pinned: !nextPinned }),
+        redo: () => handlePatchDevice(device.id, { pinned: nextPinned }),
+      });
+    },
+    [handlePatchDevice, pushUndoable]
+  );
+
+  const handleToggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const handleRecordLeadEvent = useCallback(
     async (sessionId: string, payload: HeartbeatLeadEventInput) => {
@@ -1109,7 +1269,9 @@ export default function App() {
     [pushToast, invalidateWindowCache]
   );
 
-  const handleClearAll = useCallback(async () => {
+  const executeClearAll = useCallback(async () => {
+    const previousSnapshot = devicesRef.current.slice(0, 200);
+    const prevCounts = { ...fleetCountsRef.current };
     if (aiActiveRef.current || autoBrowseDeviceIdsRef.current.size > 0) {
       aiActiveRef.current = false;
       setAiActive(false);
@@ -1118,6 +1280,8 @@ export default function App() {
     }
     setStopAiNonce((n) => n + 1);
     setDevices([]);
+    setSelectedIds(new Set());
+    setInspectedDeviceId(null);
     setFleetCounts({ total: 0, ios: 0, android: 0 });
     invalidateWindowCache();
     setFocusedDeviceId(null);
@@ -1130,11 +1294,170 @@ export default function App() {
     purgeStaleParentFrameStorage(new Set());
     try {
       await api.clearSessions();
-      pushToast('info', 'Cleared all devices');
+      if (previousSnapshot.length > 0 && prevCounts.total <= 200) {
+        pushUndoable({
+          label: `Clear ${previousSnapshot.length} devices`,
+          undo: async () => {
+            await api.bulkSessions({ action: 'restore', sessions: previousSnapshot });
+            setDevices(previousSnapshot);
+            setFleetCounts(prevCounts);
+            invalidateWindowCache();
+          },
+          redo: async () => {
+            await api.clearSessions();
+            setDevices([]);
+            setFleetCounts({ total: 0, ios: 0, android: 0 });
+            invalidateWindowCache();
+          },
+        });
+        pushToast('info', `Cleared ${previousSnapshot.length} devices`, {
+          label: 'Undo',
+          onAction: () => void undoLast(),
+        });
+      } else {
+        pushToast('info', 'Cleared all devices');
+      }
+      void realtimeStore.refreshNow();
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Failed to clear devices');
     }
-  }, [pushToast, invalidateWindowCache]);
+  }, [pushToast, invalidateWindowCache, pushUndoable, undoLast]);
+
+  const handleRequestClearAll = useCallback(() => {
+    const count = Math.max(fleetCountsRef.current.total, devicesRef.current.length);
+    if (count === 0) return;
+    setConfirmState({
+      open: true,
+      title: `Clear all ${count.toLocaleString()} devices?`,
+      description:
+        'This closes all active viewports and stops background browsing on the fleet. You can undo clearing up to 200 devices.',
+      confirmLabel: 'Clear all devices',
+      danger: true,
+      onConfirm: async () => {
+        setConfirmState((prev) => ({ ...prev, open: false }));
+        await executeClearAll();
+      },
+    });
+  }, [executeClearAll]);
+
+  const handleBulkAction = useCallback(
+    async (action: 'pin' | 'unpin' | 'group' | 'tag' | 'remove', value?: string) => {
+      const ids = Array.from(selectedIds);
+      if (ids.length === 0) return;
+
+      if (action === 'remove') {
+        const snapshot = devicesRef.current.filter((d) => selectedIds.has(d.id));
+        setConfirmState({
+          open: true,
+          title: `Remove ${ids.length} selected ${ids.length === 1 ? 'device' : 'devices'}?`,
+          description: 'Selected device sessions will be terminated.',
+          confirmLabel: `Remove ${ids.length}`,
+          danger: true,
+          onConfirm: async () => {
+            setConfirmState((prev) => ({ ...prev, open: false }));
+            try {
+              await api.bulkSessions({ action: 'remove', ids });
+              const removedSet = new Set(ids);
+              setDevices((prev) => prev.filter((d) => !removedSet.has(d.id)));
+              setSelectedIds(new Set());
+              setFleetCounts((prev) => ({
+                total: Math.max(0, prev.total - ids.length),
+                ios: Math.max(0, prev.ios - snapshot.filter((d) => d.platform === 'ios').length),
+                android: Math.max(
+                  0,
+                  prev.android - snapshot.filter((d) => d.platform === 'android').length
+                ),
+              }));
+              invalidateWindowCache();
+              if (snapshot.length > 0) {
+                pushUndoable({
+                  label: `Remove ${snapshot.length} devices`,
+                  undo: async () => {
+                    await api.bulkSessions({ action: 'restore', sessions: snapshot });
+                    setDevices((prev) => [...prev, ...snapshot]);
+                    setFleetCounts((prev) => ({
+                      total: prev.total + snapshot.length,
+                      ios: prev.ios + snapshot.filter((d) => d.platform === 'ios').length,
+                      android: prev.android + snapshot.filter((d) => d.platform === 'android').length,
+                    }));
+                    invalidateWindowCache();
+                  },
+                  redo: async () => {
+                    await api.bulkSessions({ action: 'remove', ids });
+                    setDevices((prev) => prev.filter((d) => !removedSet.has(d.id)));
+                    invalidateWindowCache();
+                  },
+                });
+                pushToast('info', `Removed ${ids.length} devices`, {
+                  label: 'Undo',
+                  onAction: () => void undoLast(),
+                });
+              }
+              void realtimeStore.refreshNow();
+            } catch (err) {
+              pushToast('error', err instanceof Error ? err.message : 'Bulk remove failed');
+            }
+          },
+        });
+        return;
+      }
+
+      try {
+        await api.bulkSessions({ action, ids, value });
+        const prevMap = new Map(
+          devicesRef.current
+            .filter((d) => selectedIds.has(d.id))
+            .map((d) => [d.id, { pinned: d.pinned, group: d.group, tags: d.tags }])
+        );
+        setDevices((prev) =>
+          prev.map((d) => {
+            if (!selectedIds.has(d.id)) return d;
+            if (action === 'pin') return { ...d, pinned: true };
+            if (action === 'unpin') return { ...d, pinned: false };
+            if (action === 'group') return { ...d, group: value || '' };
+            if (action === 'tag' && value) {
+              const tags = Array.from(new Set([...(d.tags || []), value]));
+              return { ...d, tags };
+            }
+            return d;
+          })
+        );
+        invalidateWindowCache();
+        if (action === 'pin' || action === 'unpin') {
+          pushUndoable({
+            label: `${action === 'pin' ? 'Pin' : 'Unpin'} ${ids.length} devices`,
+            undo: async () => {
+              await api.bulkSessions({ action: action === 'pin' ? 'unpin' : 'pin', ids });
+              setDevices((prev) =>
+                prev.map((d) =>
+                  selectedIds.has(d.id) ? { ...d, pinned: Boolean(prevMap.get(d.id)?.pinned) } : d
+                )
+              );
+            },
+            redo: async () => {
+              await api.bulkSessions({ action, ids });
+              setDevices((prev) =>
+                prev.map((d) => (selectedIds.has(d.id) ? { ...d, pinned: action === 'pin' } : d))
+              );
+            },
+          });
+        }
+        pushToast(
+          'success',
+          action === 'pin'
+            ? `Pinned ${ids.length} devices`
+            : action === 'unpin'
+              ? `Unpinned ${ids.length} devices`
+              : action === 'group'
+                ? `Moved ${ids.length} devices to "${value || 'Ungrouped'}"`
+                : `Tagged ${ids.length} devices with #${value}`
+        );
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Bulk action failed');
+      }
+    },
+    [selectedIds, invalidateWindowCache, pushUndoable, pushToast, undoLast]
+  );
 
   const handleNavigateDevice = useCallback(
     async (id: string, rawInput: string, autoStartBrowse = false) => {
@@ -1682,6 +2005,8 @@ export default function App() {
         url: d.current_url,
         loadMode: d.loadMode === 'direct' ? 'direct' : 'proxy',
         ...(d.wda_base ? { wdaBase: d.wda_base } : {}),
+        ...(d.group ? { group: d.group } : {}),
+        ...(d.tags && d.tags.length > 0 ? { tags: d.tags } : {}),
       })),
     };
     setPresets((prev) => {
@@ -1689,6 +2014,7 @@ export default function App() {
       saveSessionPresets(next);
       return next;
     });
+    void api.savePreset(preset).catch(() => {});
     pushToast(
       'success',
       fleetCounts.total > sample.length
@@ -1697,12 +2023,23 @@ export default function App() {
     );
   };
 
+  const handleImportPreset = (preset: SessionPreset) => {
+    setPresets((prev) => {
+      const next = [preset, ...prev.filter((p) => p.id !== preset.id)];
+      saveSessionPresets(next);
+      return next;
+    });
+    void api.savePreset(preset).catch(() => {});
+    pushToast('success', `Imported preset "${preset.name}" (${preset.devices.length} devices)`);
+  };
+
   const handleDeletePreset = (id: string) => {
     setPresets((prev) => {
       const next = prev.filter((p) => p.id !== id);
       saveSessionPresets(next);
       return next;
     });
+    void api.deletePreset(id).catch(() => {});
     pushToast('info', 'Removed preset');
   };
 
@@ -1819,25 +2156,74 @@ export default function App() {
     return map;
   }, [realtime]);
 
-  const visibleDevices = useMemo(
-    () =>
-      devices.filter((d) => {
-        if (focusedDeviceId) return d.id === focusedDeviceId;
-        if (platformFilter === 'all') return true;
-        return d.platform === platformFilter;
-      }),
-    [devices, focusedDeviceId, platformFilter]
-  );
+  const availableGroups = useMemo(() => {
+    const groups = new Set<string>();
+    for (const d of devices) {
+      if (d.group) groups.add(d.group);
+    }
+    return Array.from(groups).sort((a, b) => a.localeCompare(b));
+  }, [devices]);
 
-  const visibleTotalCount = focusedDeviceId
-    ? visibleDevices.length
-    : platformFilter === 'ios'
-      ? Math.max(fleetCounts.ios, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
-      : platformFilter === 'android'
-        ? Math.max(fleetCounts.android, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
-        : Math.max(fleetCounts.total, visibleDevices.length);
+  const hasLocalDeviceFilter =
+    Boolean(deviceSearch.trim()) || groupFilter !== 'all' || pinnedOnly;
 
-  const isVirtualized = visibleTotalCount > VIRTUAL_THRESHOLD && !focusedDeviceId;
+  const visibleDevices = useMemo(() => {
+    const needle = deviceSearch.trim().toLowerCase();
+    const filtered = devices.filter((d) => {
+      if (focusedDeviceId) return d.id === focusedDeviceId;
+      if (platformFilter !== 'all' && d.platform !== platformFilter) return false;
+      if (groupFilter !== 'all' && (d.group || '') !== groupFilter) return false;
+      if (pinnedOnly && !d.pinned) return false;
+      if (needle) {
+        const match =
+          d.name.toLowerCase().includes(needle) ||
+          d.model.toLowerCase().includes(needle) ||
+          d.current_url.toLowerCase().includes(needle) ||
+          (d.group || '').toLowerCase().includes(needle) ||
+          (d.locale || '').toLowerCase().includes(needle) ||
+          (d.tags || []).some((t) => t.toLowerCase().includes(needle));
+        if (!match) return false;
+      }
+      return true;
+    });
+
+    if (sortBy === 'newest' && !hasLocalDeviceFilter) return filtered;
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (sortBy === 'pinned') {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        return b.createdAt - a.createdAt;
+      }
+      if (sortBy === 'name') {
+        return a.name.localeCompare(b.name);
+      }
+      if (sortBy === 'activeTime') {
+        return (b.totalBrowseMs || 0) - (a.totalBrowseMs || 0);
+      }
+      return b.createdAt - a.createdAt;
+    });
+    return sorted;
+  }, [
+    devices,
+    focusedDeviceId,
+    platformFilter,
+    groupFilter,
+    pinnedOnly,
+    deviceSearch,
+    sortBy,
+    hasLocalDeviceFilter,
+  ]);
+
+  const visibleTotalCount =
+    focusedDeviceId || hasLocalDeviceFilter
+      ? visibleDevices.length
+      : platformFilter === 'ios'
+        ? Math.max(fleetCounts.ios, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
+        : platformFilter === 'android'
+          ? Math.max(fleetCounts.android, fleetCounts.total <= VIRTUAL_THRESHOLD ? visibleDevices.length : 0)
+          : Math.max(fleetCounts.total, visibleDevices.length);
+
+  const isVirtualized = visibleTotalCount > VIRTUAL_THRESHOLD && !focusedDeviceId && !hasLocalDeviceFilter;
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -2255,14 +2641,31 @@ export default function App() {
     liveFrameBudget,
   ]);
 
+  const inspectedDevice = useMemo(
+    () => devices.find((d) => d.id === inspectedDeviceId) || null,
+    [devices, inspectedDeviceId]
+  );
+
   const effectiveDeviceCount = Math.max(fleetCounts.total, devices.length);
 
+  const panelFallback = (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12">
+      <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-8 space-y-3 animate-pulse">
+        <div className="h-5 w-48 bg-neutral-200 dark:bg-neutral-800 rounded" />
+        <div className="h-32 w-full bg-neutral-100 dark:bg-neutral-900 rounded-xl" />
+      </div>
+    </div>
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-[#0b0e14] text-neutral-900 dark:text-neutral-100">
+    <div className="min-h-screen flex flex-col pb-16 md:pb-0 bg-neutral-50 dark:bg-[#0b0e14] text-neutral-900 dark:text-neutral-100">
       <Header
         activeSection={activeSection}
-        onNavigate={setActiveSection}
+        onNavigate={handleNavigateSection}
         onAddPhone={() => setIsAddOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        highContrast={highContrast}
+        onToggleHighContrast={toggleHighContrast}
       />
 
       {/* Keep devices workspace mounted across tabs so live viewports stay active and timed */}
@@ -2292,36 +2695,83 @@ export default function App() {
           onToggleTheme={handleToggleTheme}
           deviceCount={effectiveDeviceCount}
           liveFrameCount={activeFrameIds.size}
-          onClearAll={handleClearAll}
+          onClearAll={handleRequestClearAll}
           realtime={realtime}
           sseConnected={sseConnected}
           aiActive={aiActive}
           aiInstruction={aiInstruction}
           onAiInstructionChange={setAiInstruction}
           onToggleAiBrowse={handleToggleAiBrowse}
-          onOpenAnalytics={() => setActiveSection('analytics')}
-          onOpenBridge={() => setActiveSection('setup')}
+          onOpenAnalytics={() => handleNavigateSection('analytics')}
+          onOpenBridge={() => handleNavigateSection('setup')}
           presetCount={presets.length}
           onOpenPresets={() => setIsPresetsOpen(true)}
-          workspaceOsMode={workspaceOsView?.mode === 'browser' ? 'browser' : workspaceOsView?.mode === 'home' ? 'home' : null}
+          workspaceOsMode={
+            workspaceOsView?.mode === 'browser'
+              ? 'browser'
+              : workspaceOsView?.mode === 'home'
+                ? 'home'
+                : null
+          }
           onSetWorkspaceOsMode={(mode) => setWorkspaceOsView({ mode, nonce: Date.now() })}
           autoSweep={autoSweep}
           onToggleAutoSweep={handleToggleAutoSweep}
+          deviceSearch={deviceSearch}
+          onDeviceSearchChange={setDeviceSearch}
+          groupFilter={groupFilter}
+          onGroupFilterChange={setGroupFilter}
+          availableGroups={availableGroups}
+          sortBy={sortBy}
+          onSortByChange={setSortBy}
+          pinnedOnly={pinnedOnly}
+          onTogglePinnedOnly={() => setPinnedOnly((p) => !p)}
+          selectedCount={selectedIds.size}
+          visibleCount={visibleDevices.length}
+          onSelectAllVisible={() => setSelectedIds(new Set(visibleDevices.map((d) => d.id)))}
+          onClearSelection={() => setSelectedIds(new Set())}
+          onBulkAction={(action, value) => void handleBulkAction(action, value)}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          onUndo={() => void undoLast()}
+          onRedo={() => void redoLast()}
         />
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
           {isStaticMode() && (
-            <div role="note" className="mb-6 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-3 text-sm text-blue-900 dark:text-blue-200">
-              Running in browser-only mode. Some sites (for example ones that send X-Frame-Options) refuse to open inside a phone frame and stay blank. Use the blue "Open in phone window" button (or ↗) to open them in a phone-sized window instead.
+            <div
+              role="note"
+              className="mb-6 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-3 text-sm text-blue-900 dark:text-blue-200"
+            >
+              Running in browser-only mode. Some sites (for example ones that send X-Frame-Options)
+              refuse to open inside a phone frame and stay blank. Use the blue &ldquo;Open in phone
+              window&rdquo; button (or ↗) to open them in a phone-sized window instead.
             </div>
           )}
           {workspaceError && (
-            <div role="alert" className="mb-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-200">
+            <div
+              role="alert"
+              className="mb-6 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-4 text-sm text-red-800 dark:text-red-200"
+            >
               <p className="font-semibold">Unable to connect to the PhoneFarm backend</p>
-              <p className="mt-1">{workspaceError}. Check that the server is running and configure its URL in Bridge settings. GitHub Pages hosts the interface only.</p>
+              <p className="mt-1">
+                {workspaceError}. Check that the server is running and configure its URL in Bridge
+                settings.
+              </p>
               <div className="mt-3 flex gap-3">
-                <button type="button" onClick={() => setActiveSection('setup')} className="underline font-medium">Bridge settings</button>
-                <button type="button" onClick={() => void loadWorkspace()} className="underline font-medium">Retry</button>
+                <button
+                  type="button"
+                  onClick={() => handleNavigateSection('setup')}
+                  className="underline font-medium"
+                >
+                  Bridge settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void loadWorkspace()}
+                  className="underline font-medium"
+                >
+                  Retry
+                </button>
               </div>
             </div>
           )}
@@ -2335,41 +2785,59 @@ export default function App() {
               ))}
             </div>
           ) : workspaceError ? null : visibleTotalCount === 0 ? (
-            <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-10 sm:p-14 text-center max-w-lg mx-auto my-8">
-              <div className="w-11 h-11 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
-                <Smartphone className="w-5 h-5" />
+            <div className="bg-white dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 rounded-2xl p-8 sm:p-12 text-center max-w-xl mx-auto my-8 shadow-xs">
+              <div className="w-12 h-12 rounded-xl bg-neutral-100 dark:bg-neutral-800 flex items-center justify-center mx-auto mb-4 text-neutral-500 dark:text-neutral-400">
+                <Smartphone className="w-6 h-6" />
               </div>
               <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50">
-                {effectiveDeviceCount === 0 ? 'No active devices' : 'No matching devices'}
+                {effectiveDeviceCount === 0 ? 'Launch your device workspace' : 'No matching devices'}
               </h1>
-              <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6">
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6 leading-relaxed">
                 {effectiveDeviceCount === 0
-                  ? 'Launch an emulated Android or iPhone viewport, or attach a physical device via bridge.'
-                  : `No ${platformFilter} devices are currently running.`}
+                  ? 'Start with 3 simulated iOS & Android demo devices (clearly labeled Simulated with seeded metrics), configure a custom fleet, or import a saved JSON preset.'
+                  : 'Your current platform, group, or search filter returned no devices.'}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3">
-                {effectiveDeviceCount > 0 && (
+                {effectiveDeviceCount > 0 ? (
                   <button
                     type="button"
-                    onClick={() => setPlatformFilter('all')}
+                    onClick={() => {
+                      setPlatformFilter('all');
+                      setGroupFilter('all');
+                      setPinnedOnly(false);
+                      setDeviceSearch('');
+                    }}
                     className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
                   >
-                    Show all devices
+                    Reset filters
                   </button>
-                )}
-                {effectiveDeviceCount === 0 && presets.length > 0 && (
+                ) : (
                   <button
                     type="button"
-                    onClick={() => setIsPresetsOpen(true)}
-                    className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer"
+                    disabled={launchingDemo}
+                    onClick={() => void handleLaunchDemoDevices()}
+                    className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer inline-flex items-center gap-2"
                   >
-                    Restore preset
+                    <Sparkles className="w-4 h-4" />
+                    <span>{launchingDemo ? 'Launching demo fleet…' : 'Launch 3 demo devices'}</span>
                   </button>
                 )}
                 <button
                   type="button"
+                  onClick={() => setIsPresetsOpen(true)}
+                  className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 rounded-xl hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Bookmark className="w-4 h-4" />
+                  <span>{presets.length > 0 ? 'Presets' : 'Import a preset'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setIsAddOpen(true)}
-                  className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors cursor-pointer"
+                  className={`min-h-[44px] px-5 py-2 text-sm font-medium rounded-xl transition-colors cursor-pointer ${
+                    effectiveDeviceCount === 0
+                      ? 'border border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                      : 'text-white bg-blue-600 hover:bg-blue-700'
+                  }`}
                 >
                   Add phone
                 </button>
@@ -2477,7 +2945,7 @@ export default function App() {
                   }
                   className={
                     focusedDeviceId
-                      ? 'flex justify-center'
+                      ? 'w-full'
                       : layoutMode === 'list'
                         ? 'flex flex-col gap-3.5 max-w-5xl mx-auto'
                         : visibleTotalCount === 1
@@ -2495,7 +2963,8 @@ export default function App() {
                       liveSession?.resourceHistory?.length || device.resourceHistory?.length
                     );
                     const fallbackScreen: DeviceOsScreen =
-                      defaultBulkOsScreenRef.current === 'home' && device.current_url === 'https://example.com'
+                      defaultBulkOsScreenRef.current === 'home' &&
+                      device.current_url === 'https://example.com'
                         ? 'home'
                         : 'browser';
                     return (
@@ -2554,6 +3023,10 @@ export default function App() {
                           onHeartbeat={handleHeartbeat}
                           onScreenshot={setSnapshotDevice}
                           onRemove={handleRemoveDevice}
+                          isSelected={selectedIds.has(device.id)}
+                          onToggleSelect={handleToggleSelect}
+                          onInspect={(d) => setInspectedDeviceId(d.id)}
+                          onTogglePin={handleTogglePin}
                         />
                       </div>
                     );
@@ -2567,102 +3040,192 @@ export default function App() {
 
       {activeSection === 'analytics' && (
         <main className="flex-1">
-          <AnalyticsPanel
-            realtime={realtime}
-            sseConnected={sseConnected}
-            onOpenAddDevice={() => setIsAddOpen(true)}
-            onRecordLeadEvent={handleRecordLeadEvent}
-            onAutoQualifyLeads={handleAutoQualifyLeads}
-            onAuditSeoUrl={handleAuditSeoUrl}
-            onResetSearchMetrics={handleResetSearchMetrics}
-          />
+          <Suspense fallback={panelFallback}>
+            <AnalyticsPanel
+              realtime={realtime}
+              sseConnected={sseConnected}
+              onOpenAddDevice={() => setIsAddOpen(true)}
+              onLaunchDemoDevices={() => void handleLaunchDemoDevices()}
+              onRecordLeadEvent={handleRecordLeadEvent}
+              onAutoQualifyLeads={handleAutoQualifyLeads}
+              onAuditSeoUrl={handleAuditSeoUrl}
+              onResetSearchMetrics={handleResetSearchMetrics}
+            />
+          </Suspense>
         </main>
       )}
 
       {activeSection === 'search_console' && (
         <main className="flex-1">
-          <SearchConsolePanel
-            realtime={realtime}
-            sseConnected={sseConnected}
-            devices={devices}
-            defaultUrl={globalUrl}
-            onInspectUrl={handleInspectSeoUrl}
-            onCheckRank={handleCheckSearchRank}
-            onBoostSearchTraffic={handleBoostSearchTraffic}
-            onOpenOnDevices={async (url, autoBrowse) => {
-              await openAndOptionallyBrowse(
-                url,
-                autoBrowse,
-                undefined,
-                buildOrganicSearchAttribution(searchEngine)
-              );
-            }}
-            onResetSearchMetrics={handleResetSearchMetrics}
-            onGoToDevices={() => setActiveSection('devices')}
-          />
+          <Suspense fallback={panelFallback}>
+            <SearchConsolePanel
+              realtime={realtime}
+              sseConnected={sseConnected}
+              devices={devices}
+              defaultUrl={globalUrl}
+              onInspectUrl={handleInspectSeoUrl}
+              onCheckRank={handleCheckSearchRank}
+              onBoostSearchTraffic={handleBoostSearchTraffic}
+              onOpenOnDevices={async (url, autoBrowse) => {
+                await openAndOptionallyBrowse(
+                  url,
+                  autoBrowse,
+                  undefined,
+                  buildOrganicSearchAttribution(searchEngine)
+                );
+              }}
+              onLaunchDemoDevices={() => void handleLaunchDemoDevices()}
+              onResetSearchMetrics={handleResetSearchMetrics}
+              onGoToDevices={() => handleNavigateSection('devices')}
+            />
+          </Suspense>
         </main>
       )}
 
       {activeSection === 'scraper' && (
         <main className="flex-1">
-          <ScraperPanel
-            deviceCount={effectiveDeviceCount}
-            results={scrapeResults}
-            isScraping={isScraping}
-            onScrape={handleScrapeAll}
-            onClearResults={() => setScrapeResults(null)}
-          />
+          <Suspense fallback={panelFallback}>
+            <ScraperPanel
+              deviceCount={effectiveDeviceCount}
+              devices={devices}
+              results={scrapeResults}
+              isScraping={isScraping}
+              onScrape={handleScrapeAll}
+              onLaunchDemoDevices={() => void handleLaunchDemoDevices()}
+              onClearResults={() => setScrapeResults(null)}
+            />
+          </Suspense>
         </main>
       )}
 
       {activeSection === 'setup' && (
         <main className="flex-1">
-          <BridgePanel onEndpointChanged={() => {
-            setEndpointVersion((version) => version + 1);
-            void loadWorkspace();
-          }} />
+          <Suspense fallback={panelFallback}>
+            <BridgePanel
+              onEndpointChanged={() => {
+                setEndpointVersion((version) => version + 1);
+                void loadWorkspace();
+              }}
+            />
+          </Suspense>
         </main>
       )}
 
-      <AddDeviceSheet
-        isOpen={isAddOpen}
-        models={models}
-        defaultUrl={globalUrl}
-        onClose={() => setIsAddOpen(false)}
-        onAdd={handleAddDevice}
+      <Suspense fallback={null}>
+        {isAddOpen && (
+          <AddDeviceSheet
+            isOpen={isAddOpen}
+            models={models}
+            defaultUrl={globalUrl}
+            onClose={() => setIsAddOpen(false)}
+            onAdd={handleAddDevice}
+          />
+        )}
+
+        {isPresetsOpen && (
+          <PresetsSheet
+            isOpen={isPresetsOpen}
+            presets={presets}
+            currentDevices={devices}
+            onClose={() => setIsPresetsOpen(false)}
+            onSavePreset={handleSavePreset}
+            onImportPreset={handleImportPreset}
+            onRestorePreset={handleRestorePreset}
+            onDeletePreset={handleDeletePreset}
+          />
+        )}
+
+        {snapshotDevice && (
+          <ScreenshotModal device={snapshotDevice} onClose={() => setSnapshotDevice(null)} />
+        )}
+
+        {inspectedDevice && (
+          <DeviceDetailDrawer
+            device={inspectedDevice}
+            liveSummary={liveSessionById.get(inspectedDevice.id)}
+            onClose={() => setInspectedDeviceId(null)}
+            onPatchDevice={handlePatchDevice}
+          />
+        )}
+      </Suspense>
+
+      <ConfirmDialog
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        confirmLabel={confirmState.confirmLabel}
+        danger={confirmState.danger}
+        onConfirm={() => void confirmState.onConfirm()}
+        onCancel={() => setConfirmState((prev) => ({ ...prev, open: false }))}
       />
 
-      <PresetsSheet
-        isOpen={isPresetsOpen}
-        presets={presets}
-        currentDevices={devices}
-        onClose={() => setIsPresetsOpen(false)}
-        onSavePreset={handleSavePreset}
-        onRestorePreset={handleRestorePreset}
-        onDeletePreset={handleDeletePreset}
-      />
+      <Suspense fallback={null}>
+        {commandPaletteOpen && (
+          <CommandPalette
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            devices={devices}
+            onNavigateSection={handleNavigateSection}
+            onOpenAddDevice={() => setIsAddOpen(true)}
+            onOpenPresets={() => setIsPresetsOpen(true)}
+            onLaunchDemo={() => void handleLaunchDemoDevices()}
+            onToggleTheme={handleToggleTheme}
+            onToggleHighContrast={toggleHighContrast}
+            onUndo={() => void undoLast()}
+            onRedo={() => void redoLast()}
+            canUndo={undoStack.length > 0}
+            canRedo={redoStack.length > 0}
+            onFocusDevice={(id) => {
+              handleNavigateSection('devices');
+              setFocusedDeviceId(id);
+            }}
+            onInspectDevice={(d) => {
+              handleNavigateSection('devices');
+              setInspectedDeviceId(d.id);
+            }}
+            onRequestClearAll={handleRequestClearAll}
+          />
+        )}
+      </Suspense>
 
-      <ScreenshotModal
-        device={snapshotDevice}
-        onClose={() => setSnapshotDevice(null)}
-      />
-
-      {/* Non-blocking status toasts */}
+      {/* Non-blocking status toasts with Undo action support */}
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 flex flex-col gap-2 pointer-events-none sm:max-w-sm"
+          className="fixed bottom-18 md:bottom-4 right-4 left-4 sm:left-auto z-50 flex flex-col gap-2 pointer-events-none sm:max-w-sm"
         >
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`pointer-events-auto px-4 py-3 rounded-xl border text-xs font-medium shadow-lg backdrop-blur-md ${
+              className={`pointer-events-auto px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-lg backdrop-blur-md flex items-center justify-between gap-3 ${
                 t.type === 'error'
                   ? 'bg-red-50/95 dark:bg-red-950/90 border-red-200 dark:border-red-900 text-red-800 dark:text-red-200'
                   : 'bg-white/95 dark:bg-[#131720]/95 border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-100'
               }`}
             >
-              {t.message}
+              <span className="min-w-0 flex-1">{t.message}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {t.actionLabel && t.onAction && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      t.onAction?.();
+                      dismissToast(t.id);
+                    }}
+                    className="px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    {t.actionLabel}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => dismissToast(t.id)}
+                  aria-label="Dismiss notification"
+                  className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           ))}
         </div>

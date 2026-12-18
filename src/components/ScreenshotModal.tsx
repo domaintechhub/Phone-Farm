@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Download, X } from 'lucide-react';
 import type { DeviceSession } from '../types.ts';
 import { api } from '../lib/api.ts';
+import { useDialogA11y } from '../lib/focusTrap.ts';
 
 interface ScreenshotModalProps {
   device: DeviceSession | null;
@@ -9,6 +10,9 @@ interface ScreenshotModalProps {
 }
 
 export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({ device, onClose }) => {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(Boolean(device), panelRef, onClose);
+
   if (!device) return null;
 
   const cssWidth = Math.round(device.screen.width / device.screen.scale);
@@ -40,7 +44,10 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({ device, onClos
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-lg bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl max-h-[90vh] flex flex-col">
+      <div
+        ref={panelRef}
+        className="w-full sm:max-w-lg bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl max-h-[90vh] flex flex-col"
+      >
         <div
           aria-hidden="true"
           className="sm:hidden w-10 h-1.5 bg-neutral-300 dark:bg-neutral-700 rounded-full mx-auto -mt-2 mb-4 shrink-0"

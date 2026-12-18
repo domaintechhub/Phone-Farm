@@ -3,6 +3,35 @@ export type DeviceKind = 'emulated' | 'real';
 export type LoadMode = 'proxy' | 'direct';
 export type BrowserStatus = 'loading' | 'browsing' | 'idle';
 
+export type ConnectionState = 'connecting' | 'online' | 'idle' | 'reconnecting' | 'offline';
+export type NetworkType = '5G' | '4G LTE' | 'Wi-Fi' | '3G' | 'Offline';
+export type AuthRole = 'admin' | 'operator' | 'viewer';
+
+export type DeviceActivitySource =
+  | 'user'
+  | 'proxy'
+  | 'auto-browse'
+  | 'system'
+  | 'scraper'
+  | 'demo';
+
+export interface DeviceActivityEvent {
+  id: string;
+  timestamp: number;
+  type: string;
+  source: DeviceActivitySource;
+  message: string;
+  url?: string;
+}
+
+export interface DeviceErrorEntry {
+  id: string;
+  timestamp: number;
+  code?: string;
+  source: string;
+  message: string;
+}
+
 export interface DeviceScreen {
   width: number;
   height: number;
@@ -151,15 +180,55 @@ export interface DeviceSession {
   memoryGuard?: DeviceMemoryGuardState;
   inFocus?: boolean;
   hasGoogleTag?: boolean;
+
+  // Deterministic identity, workspace grouping & observability
+  locale?: string;
+  timezone?: string;
+  carrier?: string;
+  userAgent?: string;
+  proxyRegion?: string;
+  batteryPercent?: number;
+  networkType?: NetworkType;
+  connectionState?: ConnectionState;
+  lastAction?: string;
+  group?: string;
+  tags?: string[];
+  pinned?: boolean;
+  isSimulated?: boolean;
+  activityLog?: DeviceActivityEvent[];
+  errorLog?: DeviceErrorEntry[];
 }
 
-export type ScrapeKind = 'selector' | 'text' | 'html' | 'links' | 'title' | 'meta';
+export type ScrapeKind =
+  | 'selector'
+  | 'xpath'
+  | 'regex'
+  | 'jsonpath'
+  | 'text'
+  | 'html'
+  | 'links'
+  | 'title'
+  | 'meta';
+
+export interface ScrapeValidationRule {
+  required?: boolean;
+  minItems?: number;
+  pattern?: string;
+}
 
 export interface ScrapeSpec {
   kind: ScrapeKind;
   selector?: string;
   attr?: string | null;
   limit?: number | null;
+  paginationSelector?: string;
+  maxPages?: number;
+  waitForSelector?: string;
+  waitMs?: number;
+  respectRobotsTxt?: boolean;
+  rateLimitMs?: number;
+  timeoutMs?: number;
+  validation?: ScrapeValidationRule;
 }
 
 export interface ScrapeDeviceResult {
@@ -171,6 +240,24 @@ export interface ScrapeDeviceResult {
   ok: boolean;
   data?: unknown;
   error?: string;
+  durationMs: number;
+  pagesScraped?: number;
+  robotsBlocked?: boolean;
+  validation?: {
+    valid: boolean;
+    issues: string[];
+  };
+}
+
+export interface ScrapePreviewResult {
+  url: string;
+  finalUrl: string;
+  ok: boolean;
+  matchCount: number;
+  samples: unknown[];
+  robotsAllowed: boolean;
+  robotsRule?: string;
+  suggestedSelectors: Array<{ selector: string; count: number; sample: string }>;
   durationMs: number;
 }
 
@@ -206,6 +293,14 @@ export interface ActiveBrowserSummary {
   leadStage?: LeadStage;
   inFocus?: boolean;
   hasGoogleTag?: boolean;
+  connectionState?: ConnectionState;
+  batteryPercent?: number;
+  networkType?: NetworkType;
+  lastAction?: string;
+  isSimulated?: boolean;
+  group?: string;
+  tags?: string[];
+  pinned?: boolean;
 }
 
 export interface AnalyticsHitEvent {
@@ -398,6 +493,7 @@ export interface RealtimeSnapshot {
   activeBrowsers: number;
   iosCount?: number;
   androidCount?: number;
+  simulatedCount?: number;
   totalOpens: number;
   totalBrowseMs: number;
   avgOnlineEngagementMs?: number;
@@ -537,6 +633,8 @@ export interface SessionPresetDevice {
   url: string;
   loadMode?: LoadMode;
   wdaBase?: string;
+  group?: string;
+  tags?: string[];
 }
 
 export interface SessionPreset {
@@ -682,4 +780,58 @@ export interface ToastMessage {
   id: string;
   type: 'info' | 'success' | 'error';
   message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export interface AnalyticsSavedView {
+  id: string;
+  name: string;
+  activeReport: string;
+  dateRange: string;
+  filterChannel?: string;
+  createdAt: number;
+}
+
+export interface AnalyticsScheduledReport {
+  id: string;
+  name: string;
+  reportKey: string;
+  cadence: 'daily' | 'weekly' | 'monthly';
+  format: 'csv' | 'json';
+  destination: string;
+  enabled: boolean;
+  nextRunAt: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: number;
+  actorRole: AuthRole;
+  action: string;
+  target?: string;
+  detail?: string;
+  requestId?: string;
+}
+
+export interface BridgeTestResult {
+  ok: boolean;
+  latencyMs: number;
+  serverVersion: string;
+  compatible: boolean;
+  activeSessions: number;
+  dbEngine: string;
+  timestamp: number;
+  authRequired: boolean;
+  role: AuthRole;
+}
+
+export interface DiscoveredBridgeDevice {
+  id: string;
+  platform: DevicePlatform;
+  model: string;
+  osVersion: string;
+  connection: 'adb' | 'wda';
+  address: string;
+  status: 'ready' | 'unauthorized' | 'offline';
 }

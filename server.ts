@@ -1,6 +1,8 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import * as cheerio from 'cheerio';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -9,6 +11,7 @@ import type {
   AiBrowseAction,
   AiBrowsePlanResponse,
   AnalyticsHitEvent,
+  AuthRole,
   BrowserStatus,
   DetectedTracker,
   DeviceModel,
@@ -58,6 +61,48 @@ import {
   pushSearchMetricEvent,
   type SearchMetricEvent,
 } from './src/lib/searchMetrics.ts';
+import {
+  appendDeviceActivity,
+  buildDeterministicIdentity,
+  deriveConnectionState,
+  tickDeviceBatteryAndNetwork,
+} from './src/lib/deviceIdentity.ts';
+import {
+  assertSafePublicUrl,
+  createRateLimiter,
+  createRequestId,
+  csrfProtectionMiddleware,
+  isSafeExternalHttpUrl,
+  logStructured,
+  redactProxyUrl,
+  requireRole,
+  resolveAuthRole,
+} from './serverSecurity.ts';
+import {
+  appendAuditLogToDb,
+  clearPersistedSessions,
+  deleteAnalyticsViewFromDb,
+  deletePersistedSession,
+  deletePresetFromDb,
+  deleteScheduledReportFromDb,
+  initDatabase,
+  listAuditLogsFromDb,
+  listPresetsFromDb,
+  listSavedViewsFromDb,
+  listScheduledReportsFromDb,
+  loadPersistedSessions,
+  persistSessionsSnapshot,
+  saveAnalyticsViewToDb,
+  savePresetToDb,
+  saveScheduledReportToDb,
+} from './serverDb.ts';
+import {
+  buildScrapePreview,
+  checkRobotsTxt,
+  extractScrapeData,
+  findNextPaginationUrl,
+  validateScrapeOutput,
+} from './serverScrape.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1066,33 +1111,6 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function isSafeExternalHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      host === 'localhost' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.endsWith('.local') ||
-      host.startsWith('127.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      host.startsWith('fc') ||
-      host.startsWith('fd') ||
-      host.startsWith('fe80:') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function getModelSpec(platform: DevicePlatform, modelName?: string): DeviceModel {
   const byPlatform = DEVICE_MODELS.filter((m) => m.platform === platform);
   if (modelName) {
@@ -1268,6 +1286,9 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
       }
     }
 
+    tickDeviceBatteryAndNetwork(session, now);
+    const connectionState = deriveConnectionState(session);
+
     if (activeSessions.length < MAX_SNAPSHOT_SESSIONS) {
       const compactHistory = highFleet && resourceHistory.length > 2 ? resourceHistory.slice(-2) : resourceHistory;
       activeSessions.push({
@@ -1301,6 +1322,14 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
         leadStage: session.leadStage || 'visitor',
         inFocus: status === 'browsing' ? session.inFocus !== false : false,
         hasGoogleTag,
+        connectionState,
+        batteryPercent: session.batteryPercent,
+        networkType: session.networkType,
+        lastAction: session.lastAction,
+        isSimulated: Boolean(session.isSimulated),
+        group: session.group,
+        tags: session.tags,
+        pinned: Boolean(session.pinned),
       });
     }
   }
@@ -1337,12 +1366,18 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
         ? Math.round(allSessionsBrowseMsSum / sessions.size)
         : 0;
 
+  let simulatedCount = 0;
+  for (const s of sessions.values()) {
+    if (s.isSimulated) simulatedCount += 1;
+  }
+
   return {
     serverNow: now,
     connectedClients: sseClients.size,
     activeDevices: sessions.size,
     iosCount,
     androidCount,
+    simulatedCount,
     activeBrowsers,
     totalOpens,
     totalBrowseMs,
@@ -1358,6 +1393,7 @@ function buildRealtimeSnapshot(): RealtimeSnapshot {
 
 let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 let lastBroadcastAt = 0;
+let sseEventSeq = 1;
 
 function flushBroadcastRealtime() {
   if (broadcastTimer) {
@@ -1366,7 +1402,8 @@ function flushBroadcastRealtime() {
   }
   lastBroadcastAt = Date.now();
   if (sseClients.size === 0) return;
-  const payload = `data: ${JSON.stringify(buildRealtimeSnapshot())}\n\n`;
+  const eventId = sseEventSeq++;
+  const payload = `id: ${eventId}\nretry: 3000\ndata: ${JSON.stringify(buildRealtimeSnapshot())}\n\n`;
   for (const [clientId, client] of sseClients.entries()) {
     if (client.writableEnded || client.destroyed) {
       sseClients.delete(clientId);
@@ -1539,58 +1576,76 @@ function enqueueOutboundFetch<T>(targetUrl: string, run: () => Promise<T>): Prom
 
 async function fetchTargetHtmlOnce(
   targetUrl: string,
-  userAgent: string
+  userAgent: string,
+  timeoutMs = 12_000
 ): Promise<{ html: string; finalUrl: string; status: number }> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const res = await fetch(targetUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': userAgent,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml+xml')) {
-      const text = await res.text();
+  const safeTimeout = Math.max(1500, Math.min(25_000, timeoutMs));
+  let currentUrl = targetUrl;
+
+  for (let hops = 0; hops <= 5; hops++) {
+    await assertSafePublicUrl(currentUrl);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), safeTimeout);
+    try {
+      const res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          currentUrl = new URL(loc, currentUrl).href;
+          continue;
+        }
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (
+        !contentType.includes('text/html') &&
+        !contentType.includes('application/xhtml+xml') &&
+        !contentType.includes('application/json')
+      ) {
+        const text = await res.text();
+        return {
+          html: `<!doctype html><html><body style="font-family:monospace;padding:16px;white-space:pre-wrap;word-break:break-word;font-size:12px;">${text
+            .slice(0, 8000)
+            .replace(/</g, '&lt;')}</body></html>`,
+          finalUrl: res.url || currentUrl,
+          status: res.status,
+        };
+      }
+      const html = await res.text();
       return {
-        html: `<!doctype html><html><body style="font-family:monospace;padding:16px;white-space:pre-wrap;word-break:break-word;font-size:12px;">${text
-          .slice(0, 8000)
-          .replace(/</g, '&lt;')}</body></html>`,
-        finalUrl: res.url || targetUrl,
+        html,
+        finalUrl: res.url || currentUrl,
         status: res.status,
       };
+    } finally {
+      clearTimeout(timeout);
     }
-    const html = await res.text();
-    return {
-      html,
-      finalUrl: res.url || targetUrl,
-      status: res.status,
-    };
-  } finally {
-    clearTimeout(timeout);
   }
+  throw new Error('Too many HTTP redirects.');
 }
 
 async function fetchTargetHtml(
   targetUrl: string,
   platform: DevicePlatform,
-  model: string
+  model: string,
+  timeoutMs = 12_000
 ): Promise<{ html: string; finalUrl: string; status: number }> {
-  if (!isSafeExternalHttpUrl(targetUrl)) {
-    throw new Error('Only public http:// or https:// URLs are permitted.');
-  }
+  await assertSafePublicUrl(targetUrl);
 
   const spec = getModelSpec(platform, model);
   return enqueueOutboundFetch(targetUrl, async () => {
     let lastError: unknown = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const result = await fetchTargetHtmlOnce(targetUrl, spec.userAgent);
+        const result = await fetchTargetHtmlOnce(targetUrl, spec.userAgent, timeoutMs);
         if (
           attempt === 0 &&
           (result.status === 429 || (result.status >= 500 && result.status <= 504))
@@ -1614,7 +1669,8 @@ async function fetchTargetHtml(
 async function fetchTargetHtmlCached(
   targetUrl: string,
   platform: DevicePlatform,
-  model: string
+  model: string,
+  timeoutMs = 12_000
 ): Promise<CachedFetchEntry> {
   const key = `${platform}:${targetUrl}`;
   const now = Date.now();
@@ -1630,7 +1686,7 @@ async function fetchTargetHtmlCached(
 
   const promise = (async () => {
     try {
-      const fetched = await fetchTargetHtml(targetUrl, platform, model);
+      const fetched = await fetchTargetHtml(targetUrl, platform, model, timeoutMs);
       if (cached && (fetched.status === 429 || fetched.status >= 500)) {
         return { ...cached, fetchedAt: Date.now() };
       }
@@ -2748,64 +2804,97 @@ function injectBridgeIntoHtml(
   return $.html();
 }
 
-function extractScrapeData(html: string, spec: ScrapeSpec): unknown {
-  const $ = cheerio.load(html);
-  const kind = spec.kind || 'selector';
+const SERVER_BOOT_AT = Date.now();
+const METRICS_STATE = {
+  httpRequestsTotal: 0,
+  httpErrorsTotal: 0,
+  scrapeRunsTotal: 0,
+  scrapeErrorsTotal: 0,
+};
 
-  switch (kind) {
-    case 'title':
-      return $('title').first().text().trim();
-    case 'meta': {
-      const metas: Record<string, string> = {};
-      $('meta').each((_, el) => {
-        const key = $(el).attr('name') || $(el).attr('property') || $(el).attr('http-equiv');
-        const val = $(el).attr('content');
-        if (key && val) metas[key] = val;
-      });
-      return metas;
-    }
-    case 'links': {
-      const links: Array<{ text: string; href: string }> = [];
-      $('a[href]').each((_, el) => {
-        const href = $(el).attr('href') || '';
-        const text = $(el).text().trim();
-        links.push({ text: text.slice(0, 120), href });
-      });
-      return spec.limit ? links.slice(0, spec.limit) : links.slice(0, 100);
-    }
-    case 'text': {
-      $('script, style, noscript').remove();
-      return $('body').text().replace(/\s+/g, ' ').trim().slice(0, 12000);
-    }
-    case 'html':
-      return $.html().slice(0, 20000);
-    case 'selector':
-    default: {
-      const sel = (spec.selector || 'body').trim() || 'body';
-      const nodes = $(sel);
-      const out: string[] = [];
-      nodes.each((_, el) => {
-        if (spec.attr) {
-          const v = $(el).attr(spec.attr);
-          if (v !== undefined) out.push(v);
-        } else {
-          out.push($(el).text().replace(/\s+/g, ' ').trim());
-        }
-      });
-      return spec.limit ? out.slice(0, spec.limit) : out.slice(0, 100);
-    }
-  }
+let sessionsDirty = false;
+function markSessionsDirty() {
+  sessionsDirty = true;
 }
 
 async function startServer() {
+  initDatabase();
+  const persisted = loadPersistedSessions();
+  if (persisted.length > 0) {
+    const bootNow = Date.now();
+    for (const s of persisted) {
+      const id = s.id;
+      const numMatch = /^dev-(\d+)-/.exec(id);
+      if (numMatch) {
+        const n = Number(numMatch[1]);
+        if (Number.isFinite(n) && n >= nextId) nextId = n + 1;
+      }
+      if (s.kind === 'emulated') {
+        s.browserStatus = 'browsing';
+        s.lastHeartbeatAt = bootNow;
+      }
+      sessions.set(id, s);
+    }
+  }
+
   const app = express();
+  app.set('trust proxy', 1);
   const allowedOrigin = process.env.PHONEFARM_ALLOWED_ORIGIN;
+
+  // Lightweight gzip compression for JSON/text responses
+  app.use((req, res, next) => {
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      try {
+        const raw = JSON.stringify(body);
+        const acceptEncoding = req.get('accept-encoding') || '';
+        if (acceptEncoding.includes('gzip') && raw.length >= 1024 && !res.headersSent) {
+          const compressed = zlib.gzipSync(Buffer.from(raw, 'utf8'));
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          return res.send(compressed);
+        }
+      } catch {
+        // fallback to express json
+      }
+      return origJson(body);
+    }) as typeof res.json;
+    next();
+  });
+
+  // Request ID + structured logging
+  app.use((req, res, next) => {
+    const reqId = req.get('x-request-id') || createRequestId();
+    const start = Date.now();
+    (req as express.Request & { requestId?: string }).requestId = reqId;
+    res.setHeader('X-Request-Id', reqId);
+    METRICS_STATE.httpRequestsTotal += 1;
+
+    res.on('finish', () => {
+      if (res.statusCode >= 500) METRICS_STATE.httpErrorsTotal += 1;
+      if (req.path.startsWith('/api/') && !req.path.includes('/realtime/stream') && !req.path.includes('/heartbeat')) {
+        logStructured(res.statusCode >= 500 ? 'error' : 'info', 'http_request', {
+          requestId: reqId,
+          method: req.method,
+          path: req.path,
+          status: res.statusCode,
+          durationMs: Date.now() - start,
+        });
+      }
+    });
+    next();
+  });
+
   app.use('/api', (req, res, next) => {
     res.vary('Origin');
     if (allowedOrigin && req.get('Origin') === allowedOrigin) {
       res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-PhoneFarm-Role, X-Request-Id'
+      );
       if (req.get('Access-Control-Request-Private-Network') === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
       }
@@ -2816,10 +2905,217 @@ async function startServer() {
     }
     next();
   });
+
+  app.use('/api', csrfProtectionMiddleware(allowedOrigin));
   app.use(express.json({ limit: '4mb' }));
 
+  const outboundLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
+  const mutationLimiter = createRateLimiter({ windowMs: 60_000, max: 300 });
+  app.use('/api/scrape-all', outboundLimiter);
+  app.use('/api/scrape/preview', outboundLimiter);
+  app.use('/api/search', outboundLimiter);
+  app.use('/api/proxy', outboundLimiter);
+  app.use('/api/devices', mutationLimiter);
+
+  const actorRoleOf = (req: express.Request): AuthRole => resolveAuthRole(req).role;
+  const reqIdOf = (req: express.Request): string | undefined =>
+    (req as express.Request & { requestId?: string }).requestId;
+
+  function sendJsonWithEtag(
+    req: express.Request,
+    res: express.Response,
+    payload: unknown,
+    ttlSec = 10
+  ) {
+    const raw = JSON.stringify(payload);
+    const etag = `"${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', `private, max-age=${ttlSec}`);
+    if (req.get('if-none-match') === etag) {
+      res.sendStatus(304);
+      return;
+    }
+    res.json(payload);
+  }
+
+  app.get('/healthz', (_req, res) => {
+    try {
+      initDatabase().exec('SELECT 1;');
+      res.json({
+        ok: true,
+        status: 'healthy',
+        uptimeSec: Math.round((Date.now() - SERVER_BOOT_AT) / 1000),
+        sessions: sessions.size,
+        sseClients: sseClients.size,
+        db: 'sqlite',
+      });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        status: 'unhealthy',
+        error: err instanceof Error ? err.message : 'Database check failed',
+      });
+    }
+  });
+
+  app.get('/metrics', (req, res) => {
+    const mem = process.memoryUsage();
+    const uptimeSec = Math.round((Date.now() - SERVER_BOOT_AT) / 1000);
+    if (req.query.format === 'json') {
+      res.json({
+        uptimeSec,
+        activeSessions: sessions.size,
+        sseClients: sseClients.size,
+        httpRequestsTotal: METRICS_STATE.httpRequestsTotal,
+        httpErrorsTotal: METRICS_STATE.httpErrorsTotal,
+        scrapeRunsTotal: METRICS_STATE.scrapeRunsTotal,
+        scrapeErrorsTotal: METRICS_STATE.scrapeErrorsTotal,
+        rssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+      });
+      return;
+    }
+    const lines = [
+      '# HELP phonefarm_active_sessions Number of currently open device sessions',
+      '# TYPE phonefarm_active_sessions gauge',
+      `phonefarm_active_sessions ${sessions.size}`,
+      '# HELP phonefarm_sse_clients Connected real-time SSE subscribers',
+      '# TYPE phonefarm_sse_clients gauge',
+      `phonefarm_sse_clients ${sseClients.size}`,
+      '# HELP phonefarm_http_requests_total Total HTTP requests handled',
+      '# TYPE phonefarm_http_requests_total counter',
+      `phonefarm_http_requests_total ${METRICS_STATE.httpRequestsTotal}`,
+      '# HELP phonefarm_scrape_runs_total Total scrape runs invoked',
+      '# TYPE phonefarm_scrape_runs_total counter',
+      `phonefarm_scrape_runs_total ${METRICS_STATE.scrapeRunsTotal}`,
+      '# HELP phonefarm_process_heap_used_bytes Node.js heap used bytes',
+      '# TYPE phonefarm_process_heap_used_bytes gauge',
+      `phonefarm_process_heap_used_bytes ${mem.heapUsed}`,
+      '# HELP phonefarm_uptime_seconds Process uptime in seconds',
+      '# TYPE phonefarm_uptime_seconds gauge',
+      `phonefarm_uptime_seconds ${uptimeSec}`,
+    ];
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(lines.join('\n') + '\n');
+  });
+
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, sessions: sessions.size });
+    res.json({ ok: true, sessions: sessions.size, db: 'sqlite', version: '2.0.0' });
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    res.json(resolveAuthRole(req));
+  });
+
+  app.get('/api/audit-logs', requireRole('admin'), (req, res) => {
+    const limit = Number(req.query.limit || 100);
+    res.json({ logs: listAuditLogsFromDb(Number.isFinite(limit) ? limit : 100) });
+  });
+
+  app.get('/api/bridge/test', (req, res) => {
+    const t0 = Date.now();
+    const auth = resolveAuthRole(req);
+    initDatabase().exec('SELECT 1;');
+    res.json({
+      ok: true,
+      latencyMs: Math.max(1, Date.now() - t0),
+      serverVersion: 'PhoneFarm 2.0.0',
+      compatible: true,
+      activeSessions: sessions.size,
+      dbEngine: 'SQLite (WAL)',
+      timestamp: Date.now(),
+      authRequired: auth.authRequired,
+      role: auth.role,
+    });
+  });
+
+  app.get('/api/bridge/discover', (_req, res) => {
+    const realSessions = Array.from(sessions.values())
+      .filter((s) => s.kind === 'real')
+      .map((s) => ({
+        id: s.id,
+        platform: s.platform,
+        model: s.model,
+        osVersion: s.osVersion || (s.platform === 'ios' ? 'iOS' : 'Android'),
+        connection: s.platform === 'ios' ? ('wda' as const) : ('adb' as const),
+        address: redactProxyUrl(s.wda_base || 'http://127.0.0.1:8100'),
+        status:
+          s.connectionState === 'offline'
+            ? ('offline' as const)
+            : s.browserStatus === 'idle'
+              ? ('offline' as const)
+              : ('ready' as const),
+      }));
+    res.json({ devices: realSessions, scannedAt: Date.now() });
+  });
+
+  app.get('/api/presets', (req, res) => {
+    sendJsonWithEtag(req, res, { presets: listPresetsFromDb() }, 5);
+  });
+
+  app.post('/api/presets', requireRole('operator'), (req, res) => {
+    const preset = req.body?.preset;
+    if (!preset || typeof preset.id !== 'string' || typeof preset.name !== 'string') {
+      res.status(400).json({ error: 'Valid preset payload required.' });
+      return;
+    }
+    savePresetToDb(preset);
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'preset_save',
+      target: preset.name,
+      requestId: reqIdOf(req),
+    });
+    res.status(201).json({ ok: true, preset });
+  });
+
+  app.delete('/api/presets/:id', requireRole('operator'), (req, res) => {
+    deletePresetFromDb(req.params.id);
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'preset_delete',
+      target: req.params.id,
+      requestId: reqIdOf(req),
+    });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/analytics/views', (req, res) => {
+    sendJsonWithEtag(req, res, { views: listSavedViewsFromDb() }, 5);
+  });
+
+  app.post('/api/analytics/views', requireRole('operator'), (req, res) => {
+    const view = req.body?.view;
+    if (!view || typeof view.id !== 'string' || typeof view.name !== 'string') {
+      res.status(400).json({ error: 'Valid view payload required.' });
+      return;
+    }
+    saveAnalyticsViewToDb(view);
+    res.status(201).json({ ok: true, view });
+  });
+
+  app.delete('/api/analytics/views/:id', requireRole('operator'), (req, res) => {
+    deleteAnalyticsViewFromDb(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/analytics/reports', (req, res) => {
+    sendJsonWithEtag(req, res, { reports: listScheduledReportsFromDb() }, 5);
+  });
+
+  app.post('/api/analytics/reports', requireRole('operator'), (req, res) => {
+    const report = req.body?.report;
+    if (!report || typeof report.id !== 'string' || typeof report.name !== 'string') {
+      res.status(400).json({ error: 'Valid scheduled report payload required.' });
+      return;
+    }
+    saveScheduledReportToDb(report);
+    res.status(201).json({ ok: true, report });
+  });
+
+  app.delete('/api/analytics/reports/:id', requireRole('operator'), (req, res) => {
+    deleteScheduledReportFromDb(req.params.id);
+    res.json({ ok: true });
   });
 
   app.post('/api/search/resolve', async (req, res) => {
@@ -2887,6 +3183,59 @@ async function startServer() {
       res.json({ ok: true, audit });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to audit page.' });
+    }
+  });
+
+  app.post('/api/search/verify-property', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'URL is required to verify property.' });
+      return;
+    }
+    const targetUrl = normalizeUrl(rawUrl);
+    try {
+      await assertSafePublicUrl(targetUrl);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Only public http:// or https:// URLs are permitted.',
+      });
+      return;
+    }
+
+    try {
+      const [fetched, robots] = await Promise.all([
+        fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 8'),
+        checkRobotsTxt(targetUrl),
+      ]);
+      const $ = cheerio.load(fetched.html);
+      const token =
+        $('meta[name="google-site-verification"]').attr('content')?.trim() ||
+        $('meta[name="msvalidate.01"]').attr('content')?.trim() ||
+        null;
+      const canonicalUrl = $('link[rel="canonical"]').attr('href')?.trim() || null;
+      const robotsMeta = $('meta[name="robots"]').attr('content')?.toLowerCase() || '';
+      const hasNoindex = robotsMeta.includes('noindex');
+      const finalUrl = fetched.finalUrl || targetUrl;
+
+      res.json({
+        ok: true,
+        url: targetUrl,
+        finalUrl,
+        httpStatus: 200,
+        verified: Boolean(token),
+        verificationMethod: token ? 'HTML Meta Tag' : 'None detected',
+        verificationToken: token,
+        isHttps: finalUrl.startsWith('https://'),
+        robotsAllowed: robots.allowed,
+        robotsRule: robots.rule,
+        canonicalUrl,
+        hasNoindex,
+        checkedAt: Date.now(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to verify property.',
+      });
     }
   });
 
@@ -3080,7 +3429,13 @@ async function startServer() {
     }
 
     sseClients.set(clientId, res);
-    res.write(`data: ${JSON.stringify(buildRealtimeSnapshot())}\n\n`);
+    const lastEventId =
+      req.get('last-event-id') ||
+      (typeof req.query.lastEventId === 'string' ? req.query.lastEventId : '');
+    const initEventId = sseEventSeq++;
+    res.write(
+      `id: ${initEventId}\nretry: 3000\n${lastEventId ? `: resumed-from-${lastEventId}\n` : ''}data: ${JSON.stringify(buildRealtimeSnapshot())}\n\n`
+    );
     broadcastRealtime();
 
     const keepAlive = setInterval(() => {
@@ -3115,8 +3470,8 @@ async function startServer() {
     res.on('close', cleanup);
   });
 
-  app.get('/api/realtime/snapshot', (_req, res) => {
-    res.json(buildRealtimeSnapshot());
+  app.get('/api/realtime/snapshot', (req, res) => {
+    sendJsonWithEtag(req, res, buildRealtimeSnapshot(), 2);
   });
 
   function createDeviceSession(opts: {
@@ -3133,14 +3488,27 @@ async function startServer() {
     now?: number;
     skipBroadcast?: boolean;
     skipLinkVisit?: boolean;
+    isSimulated?: boolean;
+    group?: string;
+    tags?: string[];
+    pinned?: boolean;
+    seedKey?: string;
+    localeOverride?: string;
+    timezoneOverride?: string;
   }): DeviceSession {
     const now = opts.now ?? Date.now();
     const attributedUrl =
       opts.precomputedAttributedUrl ?? appendAttributionToUrl(opts.url, opts.attribution);
     const attribution =
       opts.precomputedAttribution ?? resolveTrafficAttribution(attributedUrl, opts.attribution);
+    const id = createSessionId();
+    const identity = buildDeterministicIdentity(
+      opts.seedKey || id,
+      opts.spec.userAgent,
+      opts.kind
+    );
     const session: DeviceSession = {
-      id: createSessionId(),
+      id,
       name: opts.name,
       platform: opts.platform,
       model: opts.spec.model,
@@ -3166,15 +3534,128 @@ async function startServer() {
       totalBrowseMs: 0,
       scrollPercent: 0,
       interactions: 0,
+      locale: opts.localeOverride || identity.locale,
+      timezone: opts.timezoneOverride || identity.timezone,
+      carrier: identity.carrier,
+      userAgent: identity.userAgent,
+      proxyRegion: identity.proxyRegion,
+      batteryPercent: identity.batteryPercent,
+      networkType: identity.networkType,
+      connectionState: opts.kind === 'emulated' ? 'online' : 'connecting',
+      isSimulated: Boolean(opts.isSimulated),
+      ...(opts.group ? { group: opts.group } : {}),
+      ...(opts.tags && opts.tags.length > 0 ? { tags: opts.tags } : {}),
+      pinned: Boolean(opts.pinned),
+      activityLog: [],
+      errorLog: [],
     };
+    appendDeviceActivity(session, {
+      type: opts.isSimulated ? 'demo_boot' : 'session_open',
+      source: opts.isSimulated ? 'demo' : 'system',
+      message: `${opts.isSimulated ? '[Simulated] ' : ''}Session opened on ${attributedUrl}`,
+      url: attributedUrl,
+      timestamp: now,
+    });
     sessions.set(session.id, session);
+    markSessionsDirty();
     if (!opts.skipLinkVisit) {
       recordLinkVisit(session, attributedUrl, [], 'open', opts.skipBroadcast);
     }
     return session;
   }
 
-  app.post('/api/devices/emulated', (req, res) => {
+  app.post('/api/demo/launch', requireRole('operator'), (req, res) => {
+    const now = Date.now();
+    const demoSpecs = [
+      {
+        platform: 'ios' as DevicePlatform,
+        model: 'iPhone 16 Pro',
+        name: 'Demo iPhone 16 Pro',
+        url: 'https://news.ycombinator.com',
+        locale: 'en-US',
+        timezone: 'America/New_York',
+        tags: ['demo', 'ios', 'qa'],
+        seedKey: 'demo-seed-iphone16pro-1',
+        scrollPercent: 42,
+        interactions: 6,
+        activeBrowseMs: 38_000,
+      },
+      {
+        platform: 'android' as DevicePlatform,
+        model: 'Pixel 9 Pro',
+        name: 'Demo Pixel 9 Pro',
+        url: 'https://en.wikipedia.org/wiki/Mobile_web',
+        locale: 'en-GB',
+        timezone: 'Europe/London',
+        tags: ['demo', 'android', 'research'],
+        seedKey: 'demo-seed-pixel9pro-2',
+        scrollPercent: 64,
+        interactions: 9,
+        activeBrowseMs: 54_000,
+      },
+      {
+        platform: 'android' as DevicePlatform,
+        model: 'Galaxy S25',
+        name: 'Demo Galaxy S25',
+        url: 'https://developer.mozilla.org/en-US/docs/Web/API',
+        locale: 'ja-JP',
+        timezone: 'Asia/Tokyo',
+        tags: ['demo', 'android', 'docs'],
+        seedKey: 'demo-seed-galaxys25-3',
+        scrollPercent: 28,
+        interactions: 4,
+        activeBrowseMs: 26_000,
+      },
+    ];
+
+    const created: DeviceSession[] = [];
+    for (const item of demoSpecs) {
+      const spec = getModelSpec(item.platform, item.model);
+      const s = createDeviceSession({
+        name: item.name,
+        platform: item.platform,
+        spec,
+        kind: 'emulated',
+        url: item.url,
+        loadMode: 'proxy',
+        now: now - item.activeBrowseMs,
+        skipBroadcast: true,
+        isSimulated: true,
+        group: 'Demo Fleet',
+        tags: item.tags,
+        pinned: item.platform === 'ios',
+        seedKey: item.seedKey,
+        localeOverride: item.locale,
+        timezoneOverride: item.timezone,
+      });
+      s.activeBrowseMs = item.activeBrowseMs;
+      s.totalBrowseMs = item.activeBrowseMs;
+      s.scrollPercent = item.scrollPercent;
+      s.interactions = item.interactions;
+      s.lastHeartbeatAt = now;
+      appendDeviceActivity(s, {
+        type: 'scroll',
+        source: 'demo',
+        message: `[Simulated] Scrolled to ${item.scrollPercent}% depth`,
+        url: item.url,
+        timestamp: now - 4000,
+      });
+      created.push(s);
+    }
+
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'demo.launch',
+      target: '3 demo devices',
+      detail: 'Launched deterministic simulated 3-device fleet',
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
+    broadcastRealtime(true);
+    res.status(201).json({ devices: created, totalDevices: sessions.size });
+  });
+
+  app.post('/api/devices/emulated', requireRole('operator'), (req, res) => {
     const platform: DevicePlatform = req.body?.platform === 'ios' ? 'ios' : 'android';
     const spec = getModelSpec(platform, req.body?.model);
     const url = normalizeUrl(req.body?.url);
@@ -3191,12 +3672,15 @@ async function startServer() {
       url,
       loadMode,
       attribution,
+      group: typeof req.body?.group === 'string' ? req.body.group.trim().slice(0, 40) : undefined,
+      tags: Array.isArray(req.body?.tags) ? req.body.tags.slice(0, 8) : undefined,
+      isSimulated: Boolean(req.body?.isSimulated),
     });
     broadcastRealtime(true);
     res.status(201).json({ device: session });
   });
 
-  app.post('/api/devices/batch', (req, res) => {
+  app.post('/api/devices/batch', requireRole('operator'), (req, res) => {
     const rawItems = Array.isArray(req.body?.devices) ? req.body.devices : null;
     const batchAttribution =
       req.body?.attribution && typeof req.body.attribution === 'object'
@@ -3241,6 +3725,8 @@ async function startServer() {
           now,
           skipBroadcast: true,
           skipLinkVisit: true,
+          group: typeof item?.group === 'string' ? item.group : undefined,
+          tags: Array.isArray(item?.tags) ? item.tags : undefined,
         });
         createdCount += 1;
         if (previewDevices.length < 200) previewDevices.push(s);
@@ -3288,6 +3774,14 @@ async function startServer() {
       recordBatchLinkVisit(targetUrl, bucket.count, bucket.samples, 'open');
     }
 
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'devices.batch_create',
+      target: `${createdCount} device(s)`,
+      detail: `Total fleet size now ${sessions.size}`,
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
     broadcastRealtime(true);
     res.status(201).json({
       devices: createdCount > 200 ? previewDevices.slice(0, 120) : previewDevices,
@@ -3295,7 +3789,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/devices/android', (req, res) => {
+  app.post('/api/devices/android', requireRole('operator'), (req, res) => {
     const url = normalizeUrl(req.body?.url);
     const adbBridge = typeof req.body?.adb_bridge === 'string' ? req.body.adb_bridge.trim() : '';
     if (!adbBridge) {
@@ -3316,13 +3810,20 @@ async function startServer() {
       spec,
       kind: 'real',
       url,
-      wdaBase: adbBridge,
+      wdaBase: redactProxyUrl(adbBridge),
       attribution,
+    });
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'device.android_real_create',
+      target: session.id,
+      detail: `Bridge ${redactProxyUrl(adbBridge)}`,
+      requestId: reqIdOf(req),
     });
     res.status(201).json({ device: session });
   });
 
-  app.post('/api/devices/ios', (req, res) => {
+  app.post('/api/devices/ios', requireRole('operator'), (req, res) => {
     const wdaBase = typeof req.body?.wda_base === 'string' ? req.body.wda_base.trim() : '';
     if (!wdaBase) {
       res.status(400).json({ error: 'WebDriverAgent / Appium base URL is required.' });
@@ -3351,13 +3852,160 @@ async function startServer() {
       spec,
       kind: 'real',
       url,
-      wdaBase,
+      wdaBase: redactProxyUrl(wdaBase),
       attribution,
+    });
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'device.ios_real_create',
+      target: session.id,
+      detail: `WDA ${redactProxyUrl(wdaBase)}`,
+      requestId: reqIdOf(req),
     });
     res.status(201).json({ device: session });
   });
 
-  app.delete('/api/sessions', (_req, res) => {
+  app.patch('/api/sessions/:id', requireRole('operator'), (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    if (typeof req.body?.group === 'string') {
+      const g = req.body.group.trim().slice(0, 48);
+      session.group = g || undefined;
+    }
+    if (Array.isArray(req.body?.tags)) {
+      session.tags = req.body.tags
+        .filter((t: unknown): t is string => typeof t === 'string')
+        .map((t: string) => t.trim().slice(0, 32))
+        .filter(Boolean)
+        .slice(0, 10);
+    }
+    if (typeof req.body?.pinned === 'boolean') {
+      session.pinned = req.body.pinned;
+    }
+    if (
+      req.body?.connectionState === 'connecting' ||
+      req.body?.connectionState === 'online' ||
+      req.body?.connectionState === 'idle' ||
+      req.body?.connectionState === 'reconnecting' ||
+      req.body?.connectionState === 'offline'
+    ) {
+      session.connectionState = req.body.connectionState;
+    }
+    if (
+      req.body?.networkType === '5G' ||
+      req.body?.networkType === '4G LTE' ||
+      req.body?.networkType === 'Wi-Fi' ||
+      req.body?.networkType === '3G' ||
+      req.body?.networkType === 'Offline'
+    ) {
+      session.networkType = req.body.networkType;
+    }
+    appendDeviceActivity(session, {
+      type: 'session_update',
+      source: 'user',
+      message: 'Updated device metadata / tags',
+    });
+    markSessionsDirty();
+    broadcastRealtime();
+    res.json({ ok: true, device: session });
+  });
+
+  app.post('/api/sessions/bulk', requireRole('operator'), (req, res) => {
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+
+    if (action === 'restore') {
+      const snapshotList = Array.isArray(req.body?.sessions) ? (req.body.sessions as DeviceSession[]) : [];
+      let restored = 0;
+      for (const item of snapshotList.slice(0, 1000)) {
+        if (!item || typeof item.id !== 'string') continue;
+        const copy: DeviceSession = {
+          ...item,
+          lastHeartbeatAt: Date.now(),
+        };
+        sessions.set(copy.id, copy);
+        restored += 1;
+      }
+      appendAuditLogToDb({
+        actorRole: actorRoleOf(req),
+        action: 'sessions.bulk_restore',
+        target: `${restored} session(s)`,
+        detail: 'Restored sessions from undo history',
+        requestId: reqIdOf(req),
+      });
+      markSessionsDirty();
+      broadcastRealtime(true);
+      res.json({ ok: true, affected: restored, devices: Array.from(sessions.values()).slice(0, 200) });
+      return;
+    }
+
+    if (action === 'remove') {
+      const role = actorRoleOf(req);
+      if (role !== 'admin') {
+        res.status(403).json({ error: 'Forbidden: admin role required to bulk-remove sessions.' });
+        return;
+      }
+      let removed = 0;
+      for (const id of ids) {
+        if (sessions.delete(id)) {
+          sessionProxyState.delete(id);
+          aiDeviceIds.delete(id);
+          deletePersistedSession(id);
+          removed += 1;
+        }
+      }
+      appendAuditLogToDb({
+        actorRole: role,
+        action: 'sessions.bulk_remove',
+        target: `${removed} session(s)`,
+        requestId: reqIdOf(req),
+      });
+      markSessionsDirty();
+      broadcastRealtime(true);
+      res.json({ ok: true, affected: removed });
+      return;
+    }
+
+    let affected = 0;
+    for (const id of ids) {
+      const s = sessions.get(id);
+      if (!s) continue;
+      if (action === 'pin') {
+        s.pinned = true;
+        affected += 1;
+      } else if (action === 'unpin') {
+        s.pinned = false;
+        affected += 1;
+      } else if (action === 'group' && typeof req.body?.value === 'string') {
+        s.group = req.body.value.trim().slice(0, 48) || undefined;
+        affected += 1;
+      } else if (action === 'tag' && typeof req.body?.value === 'string') {
+        const tag = req.body.value.trim().slice(0, 32);
+        if (tag) {
+          const prev = s.tags || [];
+          if (!prev.includes(tag)) s.tags = [...prev, tag].slice(0, 10);
+          affected += 1;
+        }
+      }
+    }
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: `sessions.bulk_${action || 'update'}`,
+      target: `${affected} session(s)`,
+      detail: typeof req.body?.value === 'string' ? req.body.value.slice(0, 80) : undefined,
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
+    broadcastRealtime(true);
+    res.json({ ok: true, affected });
+  });
+
+  app.delete('/api/sessions', requireRole('admin'), (req, res) => {
     const removed = sessions.size;
     sessions.clear();
     sessionProxyState.clear();
@@ -3373,11 +4021,19 @@ async function startServer() {
     aiClaimedUrls.clear();
     sessionRecentUrls.clear();
     sessionPageSteps.clear();
+    clearPersistedSessions();
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'sessions.clear_all',
+      target: `${removed} session(s)`,
+      requestId: reqIdOf(req),
+    });
+    sessionsDirty = false;
     broadcastRealtime(true);
     res.json({ ok: true, removed });
   });
 
-  app.delete('/api/sessions/:id', (req, res) => {
+  app.delete('/api/sessions/:id', requireRole('admin'), (req, res) => {
     const existed = sessions.delete(req.params.id);
     if (!existed) {
       res.status(404).json({ error: 'Session not found' });
@@ -3393,15 +4049,23 @@ async function startServer() {
     aiClaimedUrls.delete(req.params.id);
     sessionRecentUrls.delete(req.params.id);
     sessionPageSteps.delete(req.params.id);
+    deletePersistedSession(req.params.id);
     if (sessions.size === 0) {
       linkHits.clear();
       recentHits.length = 0;
     }
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'session.delete',
+      target: req.params.id,
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
     broadcastRealtime(true);
     res.json({ ok: true });
   });
 
-  app.post('/api/sessions/navigate-all', (req, res) => {
+  app.post('/api/sessions/navigate-all', requireRole('operator'), (req, res) => {
     const now = Date.now();
     const attrInput =
       req.body?.attribution && typeof req.body.attribution === 'object'
@@ -3435,9 +4099,17 @@ async function startServer() {
       session.interactions = 0;
       session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
       session.inFocus = session.kind === 'emulated';
+      session.connectionState = session.kind === 'emulated' ? 'online' : 'connecting';
       session.pageTitle = undefined;
 
       if (trackRecent) {
+        appendDeviceActivity(session, {
+          type: 'navigate_all',
+          source: 'user',
+          message: `Fleet navigated to ${url}`,
+          url,
+          timestamp: now,
+        });
         if (isSessionAiBrowseEnabled(session.id)) {
           aiSessionGivenUrls.set(session.id, canon);
         }
@@ -3464,6 +4136,14 @@ async function startServer() {
       void ensureSiteLinksDiscovered(canon);
     }
 
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'sessions.navigate_all',
+      target: `${totalCount} device(s)`,
+      detail: url.slice(0, 140),
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
     broadcastRealtime(true);
     res.json({
       ok: true,
@@ -3472,7 +4152,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/sessions/:id/mode', (req, res) => {
+  app.post('/api/sessions/:id/mode', requireRole('operator'), (req, res) => {
     const session = sessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
@@ -3483,6 +4163,13 @@ async function startServer() {
     session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
     session.inFocus = session.kind === 'emulated';
     session.lastHeartbeatAt = session.kind === 'emulated' ? now : 0;
+    appendDeviceActivity(session, {
+      type: 'mode_change',
+      source: 'user',
+      message: `Switched load mode to ${session.loadMode}`,
+      timestamp: now,
+    });
+    markSessionsDirty();
     broadcastRealtime();
     res.json({ ok: true, device: session });
   });
@@ -3497,7 +4184,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/sessions/:id/navigate', (req, res) => {
+  app.post('/api/sessions/:id/navigate', requireRole('operator'), (req, res) => {
     const session = sessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
@@ -3532,7 +4219,15 @@ async function startServer() {
     session.interactions = 0;
     session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
     session.inFocus = session.kind === 'emulated';
+    session.connectionState = session.kind === 'emulated' ? 'online' : 'connecting';
     session.pageTitle = undefined;
+    appendDeviceActivity(session, {
+      type: 'navigate',
+      source: 'user',
+      message: `Navigated to ${url}`,
+      url,
+      timestamp: now,
+    });
 
     const canon = canonicalUrl(url);
     if (isSessionAiBrowseEnabled(session.id)) {
@@ -3551,12 +4246,13 @@ async function startServer() {
       sessionRecentUrls.set(session.id, [...recent.slice(-7), canon]);
     }
 
+    markSessionsDirty();
     recordLinkVisit(session, url, session.detectedTrackers || [], 'open');
     broadcastRealtime();
     res.json({ ok: true, device: session });
   });
 
-  app.post('/api/sessions/:id/input', (req, res) => {
+  app.post('/api/sessions/:id/input', requireRole('operator'), (req, res) => {
     const session = sessions.get(req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
@@ -3589,6 +4285,14 @@ async function startServer() {
         session.interactions = 0;
         session.browserStatus = session.kind === 'emulated' ? 'browsing' : 'loading';
         session.inFocus = session.kind === 'emulated';
+        appendDeviceActivity(session, {
+          type: 'back',
+          source: 'user',
+          message: `Navigated back to ${session.current_url}`,
+          url: session.current_url,
+          timestamp: now,
+        });
+        markSessionsDirty();
         recordLinkVisit(session, session.current_url, session.detectedTrackers || [], 'open');
         broadcastRealtime();
       }
@@ -3914,8 +4618,14 @@ async function startServer() {
     res.json({ ok: true, trimmed, device: session });
   });
 
-  app.post('/api/memory/sweep', (_req, res) => {
+  app.post('/api/memory/sweep', requireRole('admin'), (req, res) => {
     const result = sweepServerMemoryCaches(true);
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'memory.sweep',
+      detail: `Cleared ${result.clearedCaches} caches`,
+      requestId: reqIdOf(req),
+    });
     broadcastRealtime();
     res.json({ ok: true, ...result });
   });
@@ -4066,19 +4776,111 @@ async function startServer() {
     }
   });
 
-  app.post('/api/scrape-all', async (req, res) => {
+  app.post('/api/scrape/preview', requireRole('operator'), async (req, res) => {
+    const targetUrl = normalizeUrl(req.body?.url);
+    const spec: ScrapeSpec = req.body?.spec && typeof req.body.spec === 'object'
+      ? req.body.spec
+      : {
+          kind: req.body?.kind || 'selector',
+          selector: req.body?.selector,
+          attr: req.body?.attr ?? null,
+          limit: req.body?.limit ?? 20,
+          respectRobotsTxt: req.body?.respectRobotsTxt !== false,
+          timeoutMs: req.body?.timeoutMs,
+        };
+    const start = Date.now();
+    try {
+      await assertSafePublicUrl(targetUrl);
+      const robots =
+        spec.respectRobotsTxt === false
+          ? { allowed: true }
+          : await checkRobotsTxt(targetUrl);
+      const timeoutMs =
+        typeof spec.timeoutMs === 'number' && Number.isFinite(spec.timeoutMs)
+          ? Math.max(1500, Math.min(25_000, spec.timeoutMs))
+          : 10_000;
+      const fetched = await fetchTargetHtmlCached(targetUrl, 'android', 'Pixel 9 Pro', timeoutMs);
+      const preview = buildScrapePreview(
+        fetched.html,
+        targetUrl,
+        fetched.finalUrl,
+        spec,
+        Date.now() - start,
+        robots
+      );
+      res.json(preview);
+    } catch (err) {
+      res.status(400).json({
+        url: targetUrl,
+        finalUrl: targetUrl,
+        ok: false,
+        matchCount: 0,
+        samples: [],
+        robotsAllowed: true,
+        suggestedSelectors: [],
+        durationMs: Date.now() - start,
+        error: err instanceof Error ? err.message : 'Preview failed',
+      });
+    }
+  });
+
+  app.post('/api/scrape-all', requireRole('operator'), async (req, res) => {
     const spec: ScrapeSpec = {
       kind: req.body?.kind || 'selector',
       selector: req.body?.selector,
       attr: req.body?.attr ?? null,
       limit: req.body?.limit ?? null,
+      paginationSelector:
+        typeof req.body?.paginationSelector === 'string' ? req.body.paginationSelector.trim() : undefined,
+      maxPages:
+        typeof req.body?.maxPages === 'number' && Number.isFinite(req.body.maxPages)
+          ? Math.max(1, Math.min(5, Math.floor(req.body.maxPages)))
+          : 1,
+      waitForSelector:
+        typeof req.body?.waitForSelector === 'string' ? req.body.waitForSelector.trim() : undefined,
+      waitMs:
+        typeof req.body?.waitMs === 'number' && Number.isFinite(req.body.waitMs)
+          ? Math.max(0, Math.min(3000, Math.floor(req.body.waitMs)))
+          : 0,
+      respectRobotsTxt: req.body?.respectRobotsTxt !== false,
+      rateLimitMs:
+        typeof req.body?.rateLimitMs === 'number' && Number.isFinite(req.body.rateLimitMs)
+          ? Math.max(0, Math.min(5000, Math.floor(req.body.rateLimitMs)))
+          : 0,
+      timeoutMs:
+        typeof req.body?.timeoutMs === 'number' && Number.isFinite(req.body.timeoutMs)
+          ? Math.max(1500, Math.min(25_000, Math.floor(req.body.timeoutMs)))
+          : 10_000,
+      validation:
+        req.body?.validation && typeof req.body.validation === 'object'
+          ? req.body.validation
+          : undefined,
     };
 
+    METRICS_STATE.scrapeRunsTotal += 1;
     const allTargets = Array.from(sessions.values());
     const targets = allTargets.slice(0, 200);
     const results: ScrapeDeviceResult[] = new Array(targets.length);
-    const CONCURRENCY = 8;
+    const CONCURRENCY = 6;
+    const hostNextAllowed = new Map<string, number>();
     let cursor = 0;
+
+    async function throttleHost(urlStr: string) {
+      if (!spec.rateLimitMs || spec.rateLimitMs <= 0) return;
+      let host = 'default';
+      try {
+        host = new URL(urlStr).hostname;
+      } catch {
+        // ignore
+      }
+      const now = Date.now();
+      const nextAt = hostNextAllowed.get(host) || 0;
+      const wait = Math.max(0, nextAt - now);
+      hostNextAllowed.set(host, Math.max(now, nextAt) + spec.rateLimitMs);
+      if (wait > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(wait, 5000)));
+      }
+    }
 
     async function worker() {
       while (true) {
@@ -4087,23 +4889,97 @@ async function startServer() {
         const session = targets[idx];
         const start = Date.now();
         try {
-          const fetched = await fetchTargetHtmlCached(
-            session.current_url,
-            session.platform,
-            session.model
-          );
-          const data = extractScrapeData(fetched.html, spec);
+          if (spec.waitMs && spec.waitMs > 0) {
+            await new Promise((r) => setTimeout(r, Math.min(spec.waitMs || 0, 1500)));
+          }
+          if (spec.respectRobotsTxt) {
+            const robots = await checkRobotsTxt(session.current_url);
+            if (!robots.allowed) {
+              results[idx] = {
+                id: session.id,
+                name: session.name,
+                platform: session.platform,
+                model: session.model,
+                url: session.current_url,
+                ok: false,
+                robotsBlocked: true,
+                error: `Blocked by robots.txt (${robots.rule || 'Disallow'})`,
+                durationMs: Date.now() - start,
+              };
+              continue;
+            }
+          }
+
+          let nextUrl: string | null = session.current_url;
+          const visitedUrls = new Set<string>();
+          let pagesScraped = 0;
+          const aggregated: unknown[] = [];
+          let lastFinalUrl = session.current_url;
+          let singleData: unknown = null;
+          const maxPages = spec.maxPages || 1;
+
+          while (nextUrl && pagesScraped < maxPages && !visitedUrls.has(nextUrl)) {
+            visitedUrls.add(nextUrl);
+            await throttleHost(nextUrl);
+            const fetched = await fetchTargetHtmlCached(
+              nextUrl,
+              session.platform,
+              session.model,
+              spec.timeoutMs
+            );
+            lastFinalUrl = fetched.finalUrl;
+            pagesScraped += 1;
+
+            if (spec.waitForSelector) {
+              const $check = cheerio.load(fetched.html);
+              if ($check(spec.waitForSelector).length === 0) {
+                throw new Error(`Wait selector "${spec.waitForSelector}" not found in HTML.`);
+              }
+            }
+
+            const pageData = extractScrapeData(fetched.html, spec);
+            if (Array.isArray(pageData)) {
+              aggregated.push(...pageData);
+            } else {
+              singleData = pageData;
+            }
+            nextUrl =
+              pagesScraped < maxPages
+                ? findNextPaginationUrl(fetched.html, fetched.finalUrl, spec.paginationSelector)
+                : null;
+          }
+
+          const finalData = aggregated.length > 0 || singleData === null ? aggregated : singleData;
+          const validation = validateScrapeOutput(finalData, spec);
+          appendDeviceActivity(session, {
+            type: 'scrape',
+            source: 'scraper',
+            message: `Scraped (${spec.kind}, ${pagesScraped}p)${validation.valid ? '' : ' [validation warning]'}`,
+            url: lastFinalUrl,
+          });
           results[idx] = {
             id: session.id,
             name: session.name,
             platform: session.platform,
             model: session.model,
-            url: fetched.finalUrl,
+            url: lastFinalUrl,
             ok: true,
-            data,
+            data: finalData,
+            pagesScraped,
+            validation,
             durationMs: Date.now() - start,
           };
         } catch (err) {
+          METRICS_STATE.scrapeErrorsTotal += 1;
+          const errMsg = err instanceof Error ? err.message : 'Scrape failed';
+          if (!session.errorLog) session.errorLog = [];
+          session.errorLog.unshift({
+            id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestamp: Date.now(),
+            source: 'scraper',
+            message: errMsg.slice(0, 180),
+          });
+          if (session.errorLog.length > 20) session.errorLog.length = 20;
           results[idx] = {
             id: session.id,
             name: session.name,
@@ -4111,7 +4987,7 @@ async function startServer() {
             model: session.model,
             url: session.current_url,
             ok: false,
-            error: err instanceof Error ? err.message : 'Scrape failed',
+            error: errMsg,
             durationMs: Date.now() - start,
           };
         }
@@ -4122,6 +4998,14 @@ async function startServer() {
       Array.from({ length: Math.min(CONCURRENCY, Math.max(1, targets.length)) }, () => worker())
     );
 
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'scraper.run',
+      target: `${targets.length} device(s)`,
+      detail: `kind=${spec.kind}, maxPages=${spec.maxPages || 1}`,
+      requestId: reqIdOf(req),
+    });
+    markSessionsDirty();
     res.json({ results });
   });
 
@@ -4844,7 +5728,7 @@ async function startServer() {
   });
 
   // Non-blocking start endpoint: immediately acknowledges start, seeds background browsing, and discovers same-site links
-  app.post('/api/ai/start', (req, res) => {
+  app.post('/api/ai/start', requireRole('operator'), (req, res) => {
     const startedAt = Date.now();
     const scope = req.body?.scope === 'devices' ? 'devices' : 'all';
     if (typeof req.body?.instruction === 'string' && req.body.instruction.trim()) {
@@ -4910,6 +5794,13 @@ async function startServer() {
     }
 
     // Respond immediately so the client never blocks on button press
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'auto_browse.start',
+      target: scope === 'all' ? 'all devices' : `${rawTargets.length} selected`,
+      detail: aiSessionInstruction.slice(0, 120),
+      requestId: reqIdOf(req),
+    });
     res.status(202).json({
       ok: true,
       active: aiSessionActive,
@@ -4927,7 +5818,7 @@ async function startServer() {
     void Promise.all(warmWorkers);
   });
 
-  app.post('/api/ai/stop', (req, res) => {
+  app.post('/api/ai/stop', requireRole('operator'), (req, res) => {
     const rawIds = Array.isArray(req.body?.sessionIds) ? req.body.sessionIds : null;
     if (rawIds && rawIds.length > 0) {
       for (const rawId of rawIds) {
@@ -4952,6 +5843,11 @@ async function startServer() {
     bgNextActionAt.clear();
     aiClaimedUrls.clear();
     sessionPageSteps.clear();
+    appendAuditLogToDb({
+      actorRole: actorRoleOf(req),
+      action: 'auto_browse.stop',
+      requestId: reqIdOf(req),
+    });
     res.json({ ok: true, active: false });
   });
 
@@ -5432,8 +6328,35 @@ async function startServer() {
     }
   }, 1000);
 
-  // 5-second server memory monitor: sweeps non-essential caches & trims state under high fleet load or heap pressure
+  // 5-second server memory & persistence monitor: cleans stale SSE clients/sessions, flushes SQLite snapshot, sweeps caches under pressure
+  const STALE_REAL_SESSION_MS = 6 * 60 * 60_000;
   setInterval(() => {
+    const now = Date.now();
+    // Clean closed SSE clients proactively
+    for (const [cid, client] of sseClients.entries()) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(cid);
+      }
+    }
+    // Clean long-abandoned real device sessions that missed heartbeats > 6h
+    for (const [sid, s] of sessions.entries()) {
+      if (s.kind === 'real' && s.lastHeartbeatAt > 0 && now - s.lastHeartbeatAt > STALE_REAL_SESSION_MS) {
+        sessions.delete(sid);
+        deletePersistedSession(sid);
+        markSessionsDirty();
+      }
+    }
+    if (sessionsDirty) {
+      try {
+        persistSessionsSnapshot(sessions);
+        sessionsDirty = false;
+      } catch (err) {
+        logStructured('error', 'sqlite_persist_failed', {
+          error: err instanceof Error ? err.message : 'unknown',
+        });
+      }
+    }
+
     if (sessions.size === 0 && proxyHtmlCache.size === 0) return;
     const mem = process.memoryUsage();
     const heapRatio = mem.heapTotal > 0 ? mem.heapUsed / mem.heapTotal : 0;
@@ -5444,6 +6367,24 @@ async function startServer() {
       broadcastRealtime();
     }
   }, 5000);
+
+  const flushOnShutdown = () => {
+    if (sessionsDirty) {
+      try {
+        persistSessionsSnapshot(sessions);
+      } catch {
+        // ignore
+      }
+    }
+  };
+  process.once('SIGTERM', () => {
+    flushOnShutdown();
+    process.exit(0);
+  });
+  process.once('SIGINT', () => {
+    flushOnShutdown();
+    process.exit(0);
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type {
   DeviceKind,
@@ -8,6 +8,7 @@ import type {
 } from '../types.ts';
 import { TRAFFIC_SOURCE_PRESETS } from '../lib/leadAnalytics.ts';
 import { looksLikeUrlOrDomain } from '../lib/urlInput.ts';
+import { useDialogA11y } from '../lib/focusTrap.ts';
 
 interface AddDeviceSheetProps {
   isOpen: boolean;
@@ -26,6 +27,7 @@ interface AddDeviceSheetProps {
     attribution?: TrafficAttributionInput;
     autoBrowse?: boolean;
     startOnHome?: boolean;
+    group?: string;
   }) => Promise<void>;
 }
 
@@ -40,16 +42,25 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
   const [kind, setKind] = useState<DeviceKind>('emulated');
   const [model, setModel] = useState<string>('iPhone 15');
   const [url, setUrl] = useState<string>(defaultUrl);
-  const [count, setCount] = useState<number>(1);
+  const [countText, setCountText] = useState<string>('1');
   const [mixModels, setMixModels] = useState<boolean>(true);
   const [wdaBase, setWdaBase] = useState<string>('http://127.0.0.1:8100');
   const [adbBridge, setAdbBridge] = useState<string>('');
   const [trafficPreset, setTrafficPreset] = useState<string>('direct');
   const [campaign, setCampaign] = useState<string>('');
+  const [groupName, setGroupName] = useState<string>('');
   const [autoBrowse, setAutoBrowse] = useState<boolean>(false);
   const [startOnHome, setStartOnHome] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogA11y(isOpen, panelRef, onClose);
+
+  const parsedCount = useMemo(() => {
+    const n = parseInt(countText, 10);
+    return Number.isFinite(n) ? Math.max(1, Math.min(100_000, n)) : 1;
+  }, [countText]);
 
   const platformModels = useMemo(
     () => models.filter((m) => m.platform === platform),
@@ -98,8 +109,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
     e.preventDefault();
     setError(null);
     setSubmitting(true);
-    const safeCount =
-      kind === 'emulated' ? Math.max(1, Math.min(100_000, Math.round(count || 1))) : 1;
+    const safeCount = kind === 'emulated' ? parsedCount : 1;
     const selectedPreset = TRAFFIC_SOURCE_PRESETS.find((p) => p.id === trafficPreset);
     const attribution: TrafficAttributionInput | undefined =
       selectedPreset && selectedPreset.id !== 'direct'
@@ -121,6 +131,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         ...(attribution ? { attribution } : {}),
         autoBrowse: kind === 'emulated' ? autoBrowse : false,
         startOnHome: kind === 'emulated' && !autoBrowse ? startOnHome : false,
+        ...(groupName.trim() ? { group: groupName.trim() } : {}),
       });
       onClose();
     } catch (err) {
@@ -140,7 +151,10 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl">
+      <div
+        ref={panelRef}
+        className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-[#131720] border-t sm:border border-neutral-200 dark:border-neutral-800 rounded-t-3xl sm:rounded-2xl p-6 shadow-xl"
+      >
         {/* Mobile sheet drag handle */}
         <div
           aria-hidden="true"
@@ -304,13 +318,16 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
               <div className="flex items-center gap-2 flex-wrap">
                 <input
                   id="device-count-input"
-                  type="number"
-                  min={1}
-                  max={100_000}
-                  value={count}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  value={countText}
                   onChange={(e) => {
-                    const n = parseInt(e.target.value, 10);
-                    setCount(Number.isFinite(n) ? Math.max(1, Math.min(100_000, n)) : 1);
+                    const digits = e.target.value.replace(/[^0-9]/g, '');
+                    setCountText(digits);
+                  }}
+                  onBlur={() => {
+                    setCountText(String(parsedCount));
                   }}
                   className="w-28 min-h-[38px] px-2.5 text-sm font-mono tabular-nums bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
                 />
@@ -318,9 +335,9 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   <button
                     key={presetQty}
                     type="button"
-                    onClick={() => setCount(presetQty)}
+                    onClick={() => setCountText(String(presetQty))}
                     className={`min-h-[36px] px-2.5 text-xs font-mono tabular-nums rounded-lg border transition-colors cursor-pointer ${
-                      count === presetQty
+                      parsedCount === presetQty
                         ? 'bg-blue-600 border-blue-600 text-white'
                         : 'bg-neutral-50 dark:bg-[#0b0e14] border-neutral-200 dark:border-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
                     }`}
@@ -329,7 +346,7 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   </button>
                 ))}
               </div>
-              {count > 1 && (
+              {parsedCount > 1 && (
                 <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300 pt-0.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -340,6 +357,16 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                   <span>Mix {platform === 'ios' ? 'iPhone' : 'Android'} models across batch</span>
                 </label>
               )}
+              <div>
+                <input
+                  type="text"
+                  value={groupName}
+                  onChange={(e) => setGroupName(e.target.value)}
+                  placeholder="Optional fleet group (e.g. QA Batch)"
+                  aria-label="Fleet group"
+                  className="w-full min-h-[36px] px-2.5 text-xs bg-neutral-50 dark:bg-[#0b0e14] border border-neutral-200 dark:border-neutral-800 rounded-xl text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-blue-600"
+                />
+              </div>
             </div>
           )}
 
@@ -500,8 +527,8 @@ export const AddDeviceSheet: React.FC<AddDeviceSheetProps> = ({
                 ? url.trim() && !looksLikeUrlOrDomain(url)
                   ? 'Searching & launching…'
                   : 'Launching…'
-                : kind === 'emulated' && count > 1
-                  ? `Launch ${count} phones`
+                : kind === 'emulated' && parsedCount > 1
+                  ? `Launch ${parsedCount.toLocaleString()} phones`
                   : 'Launch phone'}
             </button>
           </div>
