@@ -7,6 +7,7 @@ import {
   Menu,
   Plug,
   Smartphone,
+  SquarePlay,
   Terminal,
   X,
 } from 'lucide-react';
@@ -122,6 +123,15 @@ export const Header: React.FC<HeaderProps> = ({
               <Contrast className="w-4 h-4" />
             </button>
 
+            <a
+              href="/phone-lab"
+              title="Open standalone Phone Lab"
+              className="hidden sm:inline-flex min-h-[36px] px-3 py-1.5 items-center gap-1.5 text-xs font-medium bg-neutral-100 dark:bg-[#131720] border border-neutral-200 dark:border-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-neutral-700 dark:text-neutral-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+            >
+              <SquarePlay className="w-3.5 h-3.5" />
+              <span>Phone Lab</span>
+            </a>
+
             <button
               type="button"
               onClick={onAddPhone}
@@ -153,6 +163,13 @@ export const Header: React.FC<HeaderProps> = ({
                 <span>{item.label}</span>
               </button>
             ))}
+            <a
+              href="/phone-lab"
+              className="min-h-[42px] px-3 rounded-xl flex items-center gap-2 text-xs font-medium bg-neutral-100 dark:bg-[#131720] text-neutral-700 dark:text-neutral-200"
+            >
+              <SquarePlay className="w-4 h-4" />
+              <span>Phone Lab</span>
+            </a>
           </nav>
         )}
       </header>

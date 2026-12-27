@@ -2500,7 +2500,24 @@ function injectBridgeIntoHtml(
 
   document.addEventListener('submit', function(e) {
     pendingInteractions += 1;
-    emitLeadSubmit(e.target, 'Form submitted');
+    var form = e.target;
+    emitLeadSubmit(form, 'Form submitted');
+    try {
+      if (form && form.tagName === 'FORM') {
+        var method = String(form.getAttribute('method') || 'get').toLowerCase();
+        var rawAction = form.getAttribute('action') || '';
+        if (method === 'get' && !rawAction.startsWith('javascript:')) {
+          var target = new URL(rawAction || BASE_URL, BASE_URL);
+          var fd = new FormData(form);
+          target.search = '';
+          fd.forEach(function(val, key) {
+            if (typeof val === 'string') target.searchParams.append(key, val);
+          });
+          e.preventDefault();
+          navigateParent(target.href);
+        }
+      }
+    } catch (err) {}
   }, true);
 
   function navigateParent(targetUrl) {
@@ -4734,8 +4751,10 @@ async function startServer() {
     const sessionId = String(req.query.sessionId || '');
     const rawUrl = String(req.query.url || 'https://example.com');
     const session = sessions.get(sessionId);
-    const platform: DevicePlatform = session?.platform || 'android';
-    const model = session?.model || 'Pixel 8';
+    const requestedPlatform: DevicePlatform | null =
+      req.query.platform === 'ios' ? 'ios' : req.query.platform === 'android' ? 'android' : null;
+    const platform: DevicePlatform = session?.platform || requestedPlatform || 'android';
+    const model = session?.model || (platform === 'ios' ? 'iPhone 16 Pro' : 'Pixel 8');
     const targetUrl = normalizeUrl(rawUrl);
 
     try {
@@ -6433,6 +6452,435 @@ async function startServer() {
   process.once('SIGINT', () => {
     flushOnShutdown();
     process.exit(0);
+  });
+
+  let bingDailyCache: { at: number; payload: Record<string, string> } | null = null;
+  app.get('/api/lab/bing-daily', async (_req, res) => {
+    if (bingDailyCache && Date.now() - bingDailyCache.at < 30 * 60 * 1000) {
+      res.json(bingDailyCache.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    try {
+      const r = await fetch('https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=1', { signal: ctrl.signal });
+      if (!r.ok) {
+        res.status(200).json({ ok: 'false' });
+        return;
+      }
+      const data = await r.json() as { images?: Array<{ url?: string; copyright?: string; title?: string; startdate?: string }> };
+      const img = data?.images?.[0];
+      if (!img?.url) {
+        res.status(200).json({ ok: 'false' });
+        return;
+      }
+      const payload = {
+        ok: 'true',
+        url: img.url.startsWith('http') ? img.url : `https://www.bing.com${img.url}`,
+        title: String(img.title || 'Bing Image of the Day'),
+        copyright: String(img.copyright || ''),
+        date: String(img.startdate || ''),
+      };
+      bingDailyCache = { at: Date.now(), payload };
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: 'false' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  type LabYouTubeItem = {
+    id: string;
+    title: string;
+    channel: string;
+    views: string;
+    published: string;
+    duration: string;
+    thumb: string;
+  };
+  const youtubeFeedCache = new Map<string, { at: number; items: LabYouTubeItem[] }>();
+  const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+  app.get('/api/lab/youtube', async (req, res) => {
+    const rawQ = String(req.query.q || 'trending').trim().slice(0, 80);
+    const q = rawQ || 'trending';
+    const cacheKey = q.toLowerCase();
+    const cached = youtubeFeedCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json({ ok: true, query: q, items: cached.items });
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&sp=EgIQAQ%253D%253D`;
+      const r = await fetch(searchUrl, {
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      });
+      if (!r.ok) {
+        res.status(200).json({ ok: false, query: q, items: [] });
+        return;
+      }
+      const html = await r.text();
+      const match = html.match(/var ytInitialData = (\{[\s\S]*?\});<\/script>/);
+      if (!match) {
+        res.status(200).json({ ok: false, query: q, items: [] });
+        return;
+      }
+      const parsed = JSON.parse(match[1]) as unknown;
+      const items: LabYouTubeItem[] = [];
+      const seen = new Set<string>();
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== 'object' || items.length >= 16) return;
+        if (Array.isArray(node)) {
+          for (const el of node) {
+            walk(el);
+            if (items.length >= 16) break;
+          }
+          return;
+        }
+        const obj = node as Record<string, any>;
+        const v = obj.videoRenderer;
+        if (v && typeof v.videoId === 'string' && YT_ID_RE.test(v.videoId) && !seen.has(v.videoId)) {
+          seen.add(v.videoId);
+          const title = Array.isArray(v.title?.runs)
+            ? v.title.runs.map((x: any) => String(x?.text || '')).join('')
+            : String(v.title?.simpleText || '');
+          const channel = Array.isArray(v.ownerText?.runs)
+            ? v.ownerText.runs.map((x: any) => String(x?.text || '')).join('')
+            : Array.isArray(v.longBylineText?.runs)
+              ? v.longBylineText.runs.map((x: any) => String(x?.text || '')).join('')
+              : 'YouTube';
+          const views = String(v.shortViewCountText?.simpleText || v.viewCountText?.simpleText || '');
+          const published = String(v.publishedTimeText?.simpleText || '');
+          const duration = String(v.lengthText?.simpleText || '');
+          if (title) {
+            items.push({
+              id: v.videoId,
+              title,
+              channel,
+              views,
+              published,
+              duration,
+              thumb: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+            });
+          }
+          return;
+        }
+        for (const val of Object.values(obj)) {
+          walk(val);
+          if (items.length >= 16) break;
+        }
+      };
+      walk(parsed);
+
+      if (items.length > 0) {
+        if (youtubeFeedCache.size > 40) {
+          const oldest = youtubeFeedCache.keys().next().value;
+          if (oldest) youtubeFeedCache.delete(oldest);
+        }
+        youtubeFeedCache.set(cacheKey, { at: Date.now(), items });
+      }
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json({ ok: items.length > 0, query: q, items });
+    } catch {
+      res.status(200).json({ ok: false, query: q, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const labCache = new Map<string, { at: number; payload: unknown }>();
+  const LAB_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  const decodeXml = (s: string) =>
+    String(s || '')
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+      .replace(/<[^>]*>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const safeLabUrl = (raw: string) => {
+    try {
+      const u = new URL(decodeXml(raw));
+      return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : '';
+    } catch {
+      return '';
+    }
+  };
+  const setLabCache = (key: string, payload: unknown) => {
+    if (labCache.size > 120) {
+      const oldest = labCache.keys().next().value;
+      if (oldest) labCache.delete(oldest);
+    }
+    labCache.set(key, { at: Date.now(), payload });
+  };
+
+  app.get('/api/lab/search', async (req, res) => {
+    const q = String(req.query.q || 'technology news').trim().slice(0, 120) || 'technology news';
+    const ck = `search:${q.toLowerCase()}`;
+    const hit = labCache.get(ck);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(hit.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const r = await fetch(`https://www.bing.com/search?format=rss&q=${encodeURIComponent(q)}`, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': LAB_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      });
+      const xml = r.ok ? await r.text() : '';
+      const items: Array<{ title: string; url: string; snippet: string; domain: string; date: string }> = [];
+      const re = /<item>([\s\S]*?)<\/item>/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(xml)) && items.length < 12) {
+        const blk = m[1];
+        const title = decodeXml((blk.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
+        const url = safeLabUrl((blk.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || '');
+        const snippet = decodeXml((blk.match(/<description>([\s\S]*?)<\/description>/) || [])[1] || '');
+        const date = decodeXml((blk.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || '');
+        if (!title || !url) continue;
+        let domain = '';
+        try { domain = new URL(url).hostname.replace(/^www\./i, ''); } catch {}
+        items.push({ title, url, snippet, domain, date });
+      }
+      const payload = { ok: items.length > 0, query: q, items };
+      if (items.length > 0) setLabCache(ck, payload);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: false, query: q, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get('/api/lab/jobs', async (req, res) => {
+    const q = String(req.query.q || 'software').trim().slice(0, 80) || 'software';
+    const loc = String(req.query.loc || '').trim().slice(0, 80);
+    const ck = `jobs:${q.toLowerCase()}:${loc.toLowerCase()}`;
+    const hit = labCache.get(ck);
+    if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.json(hit.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const params = new URLSearchParams({ keywords: q, start: '0' });
+      if (loc) params.set('location', loc);
+      const r = await fetch(
+        `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?${params.toString()}`,
+        {
+          signal: ctrl.signal,
+          headers: { 'User-Agent': LAB_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        }
+      );
+      const html = r.ok ? await r.text() : '';
+      const items: Array<{ id: string; title: string; company: string; logo: string; location: string; date: string; url: string }> = [];
+      for (const chunk of html.split(/<li>/).slice(1)) {
+        if (items.length >= 16) break;
+        const title = decodeXml((chunk.match(/base-search-card__title[^>]*>([\s\S]*?)<\/h3>/) || [])[1] || '');
+        const company =
+          decodeXml((chunk.match(/hidden-nested-link[^>]*>([\s\S]*?)<\/a>/) || [])[1] || '') ||
+          decodeXml((chunk.match(/base-search-card__subtitle[^>]*>([\s\S]*?)<\/h4>/) || [])[1] || '');
+        const location = decodeXml((chunk.match(/job-search-card__location[^>]*>([\s\S]*?)<\/span>/) || [])[1] || '');
+        const logo = safeLabUrl((chunk.match(/data-delayed-url="([^"]+)"/) || [])[1] || '');
+        const url = safeLabUrl((chunk.match(/href="(https:\/\/[^"]*linkedin\.com\/jobs\/view\/[^"]+)"/) || [])[1] || '');
+        const date = decodeXml((chunk.match(/<time[^>]*>([\s\S]*?)<\/time>/) || [])[1] || '');
+        if (!title || !company) continue;
+        const idMatch = url.match(/-(\d+)(?:\?|$)/);
+        items.push({ id: idMatch ? idMatch[1] : `li-${items.length}-${title.slice(0, 12)}`, title, company, logo, location, date, url });
+      }
+      const payload = { ok: items.length > 0, query: q, items };
+      if (items.length > 0) setLabCache(ck, payload);
+      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: false, query: q, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const GNEWS_TOPICS: Record<string, string> = {
+    top: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en',
+    world: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en',
+    tech: 'https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en',
+    business: 'https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en',
+    science: 'https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en',
+    sports: 'https://news.google.com/rss/headlines/section/topic/SPORTS?hl=en-US&gl=US&ceid=US:en',
+    entertainment: 'https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=en-US&gl=US&ceid=US:en',
+  };
+
+  app.get('/api/lab/news', async (req, res) => {
+    const rawTopic = String(req.query.topic || 'top').toLowerCase().trim();
+    const topic = GNEWS_TOPICS[rawTopic] ? rawTopic : 'top';
+    const ck = `news:${topic}`;
+    const hit = labCache.get(ck);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(hit.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const r = await fetch(GNEWS_TOPICS[topic], {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': LAB_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+      });
+      const xml = r.ok ? await r.text() : '';
+      const items: Array<{ title: string; source: string; published: string; url: string }> = [];
+      const re = /<item>([\s\S]*?)<\/item>/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(xml)) && items.length < 18) {
+        const blk = m[1];
+        const rawTitle = decodeXml((blk.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
+        const source = decodeXml((blk.match(/<source[^>]*>([\s\S]*?)<\/source>/) || [])[1] || '');
+        const url = safeLabUrl((blk.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || '');
+        const published = decodeXml((blk.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || '');
+        if (!rawTitle || !url) continue;
+        const cleanTitle = source && rawTitle.endsWith(` - ${source}`)
+          ? rawTitle.slice(0, -(source.length + 3))
+          : rawTitle;
+        items.push({ title: cleanTitle, source: source || 'Google News', published, url });
+      }
+      const payload = { ok: items.length > 0, topic, items };
+      if (items.length > 0) setLabCache(ck, payload);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: false, topic, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get('/api/lab/apps', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const ck = `apps:${q.toLowerCase() || '__top__'}`;
+    const hit = labCache.get(ck);
+    if (hit && Date.now() - hit.at < 15 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=900');
+      res.json(hit.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const url = q
+        ? `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=software&country=us&limit=18`
+        : 'https://rss.applemarketingtools.com/api/v2/us/apps/top-free/20/apps.json';
+      const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': LAB_UA } });
+      if (!r.ok) {
+        res.status(200).json({ ok: false, query: q, items: [] });
+        return;
+      }
+      const data = await r.json() as any;
+      const items = q
+        ? (Array.isArray(data?.results) ? data.results : []).map((a: any) => ({
+            id: String(a.trackId || ''),
+            name: String(a.trackName || ''),
+            artist: String(a.artistName || ''),
+            icon: safeLabUrl(String(a.artworkUrl100 || a.artworkUrl60 || '')),
+            genre: String(a.primaryGenreName || 'App'),
+            rating: typeof a.averageUserRating === 'number' ? a.averageUserRating : 0,
+            description: String(a.description || '').slice(0, 220),
+            url: safeLabUrl(String(a.trackViewUrl || '')),
+          }))
+        : (Array.isArray(data?.feed?.results) ? data.feed.results : []).map((a: any) => ({
+            id: String(a.id || ''),
+            name: String(a.name || ''),
+            artist: String(a.artistName || ''),
+            icon: safeLabUrl(String(a.artworkUrl100 || '')),
+            genre: String(a.genres?.[0]?.name || 'Top Free'),
+            rating: 0,
+            description: '',
+            url: safeLabUrl(String(a.url || '')),
+          }));
+      const clean = items.filter((i: any) => i.name && i.icon);
+      const payload = { ok: clean.length > 0, query: q, items: clean };
+      if (clean.length > 0) setLabCache(ck, payload);
+      res.setHeader('Cache-Control', 'public, max-age=900');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: false, query: q, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get('/api/lab/music', async (req, res) => {
+    const q = String(req.query.q || 'top hits').trim().slice(0, 80) || 'top hits';
+    const ck = `music:${q.toLowerCase()}`;
+    const hit = labCache.get(ck);
+    if (hit && Date.now() - hit.at < 15 * 60 * 1000) {
+      res.setHeader('Cache-Control', 'public, max-age=900');
+      res.json(hit.payload);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const r = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&country=us&limit=18`,
+        { signal: ctrl.signal, headers: { 'User-Agent': LAB_UA } }
+      );
+      if (!r.ok) {
+        res.status(200).json({ ok: false, query: q, items: [] });
+        return;
+      }
+      const data = await r.json() as any;
+      const items = (Array.isArray(data?.results) ? data.results : [])
+        .map((t: any) => ({
+          id: String(t.trackId || ''),
+          title: String(t.trackName || ''),
+          artist: String(t.artistName || ''),
+          album: String(t.collectionName || ''),
+          artwork: safeLabUrl(String(t.artworkUrl100 || '')),
+          previewUrl: safeLabUrl(String(t.previewUrl || '')),
+          url: safeLabUrl(String(t.trackViewUrl || '')),
+          genre: String(t.primaryGenreName || ''),
+        }))
+        .filter((i: any) => i.title);
+      const payload = { ok: items.length > 0, query: q, items };
+      if (items.length > 0) setLabCache(ck, payload);
+      res.setHeader('Cache-Control', 'public, max-age=900');
+      res.json(payload);
+    } catch {
+      res.status(200).json({ ok: false, query: q, items: [] });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  app.get(['/phone-lab', '/phone-lab/'], (_req, res) => {
+    const file = path.resolve(__dirname, 'phone-lab', 'index.html');
+    if (fs.existsSync(file)) {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(file);
+    } else {
+      res.status(404).send('phone-lab/index.html not found');
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
