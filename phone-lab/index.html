@@ -229,6 +229,99 @@
     .cmd-status.ok { color: #047857; }
     .cmd-status.err { color: #b91c1c; }
 
+    /* Fleet Toolbar (Pagination, Filter, Bulk Controls) */
+    .fleet-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 14px;
+      margin-bottom: 18px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .fleet-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .fleet-count {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .fleet-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .fleet-input, .fleet-select {
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+      font-size: 12px;
+      padding: 0 8px;
+      outline: none;
+    }
+    .fleet-input:focus, .fleet-select:focus {
+      background: #ffffff;
+      border-color: var(--accent);
+    }
+    .fleet-btn {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .fleet-btn:hover:not(:disabled) { background: #f1f5f9; border-color: #cbd5e1; }
+    .fleet-btn:disabled { opacity: 0.45; cursor: default; }
+    .fleet-btn.active {
+      background: #eff6ff;
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .fleet-btn-danger:hover:not(:disabled) {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #dc2626;
+    }
+    .fleet-page-input {
+      width: 50px;
+      height: 30px;
+      text-align: center;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .fleet-empty {
+      width: 100%;
+      padding: 40px 20px;
+      text-align: center;
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: 16px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
     /* Phones Stage */
     .phones-grid {
       display: flex;
@@ -238,7 +331,40 @@
       align-items: flex-start;
     }
 
+    .phones-grid.compact {
+      gap: 14px;
+    }
+
     .phone-unit {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      contain: layout style;
+      content-visibility: auto;
+      contain-intrinsic-size: 308px 672px;
+    }
+
+    .phones-grid.compact .phone-unit {
+      width: 222px;
+      height: 484px;
+      gap: 0;
+      overflow: hidden;
+      contain-intrinsic-size: 222px 484px;
+    }
+
+    .phones-grid.compact .phone-scale-inner {
+      transform: scale(0.72);
+      transform-origin: top center;
+    }
+
+    .phones-grid.compact .phone-frame {
+      box-shadow:
+        0 12px 24px -10px rgba(15, 23, 42, 0.28),
+        inset 0 0 0 1.5px rgba(255, 255, 255, 0.14);
+    }
+
+    .phone-scale-inner {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -2016,6 +2142,9 @@
         </a>
         <button id="addIphoneBtn" type="button" class="btn btn-primary">+ Add iPhone</button>
         <button id="addAndroidBtn" type="button" class="btn">+ Add Android</button>
+        <button id="add50Btn" type="button" class="btn" title="Add 50 mixed iPhone & Android phones">+50</button>
+        <button id="add100Btn" type="button" class="btn" title="Add 100 mixed iPhone & Android phones">+100</button>
+        <button id="add500Btn" type="button" class="btn" title="Add 500 mixed iPhone & Android phones">+500</button>
         <button id="resetAllBtn" type="button" class="btn">Reset states</button>
       </div>
     </div>
@@ -2048,6 +2177,35 @@
         <div id="commandStatus" class="cmd-status" role="status" aria-live="polite">
           Live data loads with zero accounts. Calls show(phone, appName) on each phone.
         </div>
+      </div>
+    </section>
+
+    <section class="fleet-bar" aria-label="Phone fleet controls and pagination">
+      <div class="fleet-group">
+        <span id="fleetCount" class="fleet-count">0 phones</span>
+        <span id="fleetBreakdown" class="fleet-sub"></span>
+      </div>
+      <div class="fleet-group">
+        <input id="fleetSearch" class="fleet-input" type="search" placeholder="Filter # or app..." aria-label="Filter phones by number or app" style="width:138px;" />
+        <select id="fleetOsFilter" class="fleet-select" aria-label="Filter by OS">
+          <option value="all">All OS</option>
+          <option value="ios">iPhone</option>
+          <option value="android">Android</option>
+        </select>
+        <select id="fleetPageSize" class="fleet-select" aria-label="Phones per page">
+          <option value="12">12 / page</option>
+          <option value="24" selected>24 / page</option>
+          <option value="48">48 / page</option>
+          <option value="100">100 / page</option>
+        </select>
+        <button id="compactToggleBtn" type="button" class="fleet-btn" aria-pressed="false">Compact</button>
+        <button id="clearExtrasBtn" type="button" class="fleet-btn fleet-btn-danger" title="Keep only the first 3 phones">Clear extras</button>
+      </div>
+      <div class="fleet-group">
+        <button id="pagePrevBtn" type="button" class="fleet-btn" aria-label="Previous page">‹ Prev</button>
+        <input id="pageJumpInput" class="fleet-page-input" type="number" min="1" value="1" aria-label="Current page number" />
+        <span id="pageTotalLabel" class="fleet-sub">/ 1</span>
+        <button id="pageNextBtn" type="button" class="fleet-btn" aria-label="Next page">Next ›</button>
       </div>
     </section>
 
@@ -2223,13 +2381,19 @@
         if (hit && Date.now() - hit.at < ttlMs) return hit.data;
         if (inFlight.has(key)) return inFlight.get(key);
 
+        const isRelative = typeof url === 'string' && url.startsWith('/');
         const p = (async () => {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 9000);
           try {
-            const res = await fetch(url, { signal: ctrl.signal, mode: 'cors' });
+            const opts = isRelative ? { signal: ctrl.signal } : { signal: ctrl.signal, mode: 'cors' };
+            const res = await fetch(url, opts);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (liveCache.size > 200) {
+              const oldest = liveCache.keys().next().value;
+              if (oldest) liveCache.delete(oldest);
+            }
             liveCache.set(key, { at: Date.now(), data });
             return data;
           } finally {
@@ -2315,20 +2479,17 @@
         const items = [];
         if (hasServerProxy) {
           try {
-            const sr = await fetch(`/api/lab/search?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-            if (sr.ok) {
-              const sdata = await sr.json();
-              (Array.isArray(sdata?.items) ? sdata.items : []).forEach((w) => {
-                if (!w?.title || !w?.url) return;
-                items.push({
-                  kind: 'web',
-                  title: w.title,
-                  url: safeHttpUrl(w.url),
-                  body: w.snippet || w.domain || '',
-                  source: engine === 'Bing' ? `Bing · ${w.domain || 'Web'}` : (w.domain || 'Web'),
-                });
+            const sdata = await fetchJson(`/api/lab/search?q=${encodeURIComponent(q)}`, `labsearch:${q.toLowerCase()}`, 5 * 60 * 1000);
+            (Array.isArray(sdata?.items) ? sdata.items : []).forEach((w) => {
+              if (!w?.title || !w?.url) return;
+              items.push({
+                kind: 'web',
+                title: w.title,
+                url: safeHttpUrl(w.url),
+                body: w.snippet || w.domain || '',
+                source: engine === 'Bing' ? `Bing · ${w.domain || 'Web'}` : (w.domain || 'Web'),
               });
-            }
+            });
           } catch {}
         }
         const [wikiRes, hnRes] = await Promise.allSettled([
@@ -2530,25 +2691,18 @@
         if (hasServerProxy) {
           try {
             const key = `lijobs:${q.toLowerCase() || 'software'}`;
-            if (liveCache.has(key)) return liveCache.get(key);
-            const r = await fetch(`/api/lab/jobs?q=${encodeURIComponent(q || 'software')}`, { cache: 'no-store' });
-            if (r.ok) {
-              const data = await r.json();
-              const mapped = (Array.isArray(data?.items) ? data.items : []).map((j) => ({
-                id: j.id,
-                title: j.title,
-                company_name: j.company,
-                company_logo: j.logo,
-                candidate_required_location: j.location || 'Worldwide',
-                publication_date: j.date || '',
-                url: j.url,
-                salary: '',
-              }));
-              if (mapped.length > 0) {
-                liveCache.set(key, mapped);
-                return mapped;
-              }
-            }
+            const data = await fetchJson(`/api/lab/jobs?q=${encodeURIComponent(q || 'software')}`, key, 10 * 60 * 1000);
+            const mapped = (Array.isArray(data?.items) ? data.items : []).map((j) => ({
+              id: j.id,
+              title: j.title,
+              company_name: j.company,
+              company_logo: j.logo,
+              candidate_required_location: j.location || 'Worldwide',
+              publication_date: j.date || '',
+              url: j.url,
+              salary: '',
+            }));
+            if (mapped.length > 0) return mapped;
           } catch {}
         }
         const url = `https://remotive.com/api/remote-jobs?limit=16${q ? '&search=' + encodeURIComponent(q) : ''}`;
@@ -2568,13 +2722,9 @@
 
       async function loadLiveNewsFeed(topic) {
         const t = String(topic || 'top').toLowerCase();
-        const key = `gnewsrss:${t}`;
-        if (liveCache.has(key)) return liveCache.get(key);
-        const r = await fetch(`/api/lab/news?topic=${encodeURIComponent(t)}`, { cache: 'no-store' });
-        if (!r.ok) throw new Error('News feed unavailable');
-        const data = await r.json();
+        const data = await fetchJson(`/api/lab/news?topic=${encodeURIComponent(t)}`, `gnewsrss:${t}`, 5 * 60 * 1000);
         const items = Array.isArray(data?.items) ? data.items : [];
-        if (items.length > 0) liveCache.set(key, items);
+        if (items.length === 0) throw new Error('News feed unavailable');
         return items;
       }
 
@@ -2583,25 +2733,18 @@
         if (hasServerProxy) {
           try {
             const key = `labapps:${q.toLowerCase() || '__top__'}`;
-            if (liveCache.has(key)) return liveCache.get(key);
-            const r = await fetch(`/api/lab/apps?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-            if (r.ok) {
-              const data = await r.json();
-              const mapped = (Array.isArray(data?.items) ? data.items : []).map((a) => ({
-                trackId: a.id,
-                trackName: a.name,
-                artistName: a.artist,
-                artworkUrl100: a.icon,
-                primaryGenreName: a.genre,
-                averageUserRating: a.rating || 0,
-                description: a.description || '',
-                trackViewUrl: a.url,
-              }));
-              if (mapped.length > 0) {
-                liveCache.set(key, mapped);
-                return mapped;
-              }
-            }
+            const data = await fetchJson(`/api/lab/apps?q=${encodeURIComponent(q)}`, key, 15 * 60 * 1000);
+            const mapped = (Array.isArray(data?.items) ? data.items : []).map((a) => ({
+              trackId: a.id,
+              trackName: a.name,
+              artistName: a.artist,
+              artworkUrl100: a.icon,
+              primaryGenreName: a.genre,
+              averageUserRating: a.rating || 0,
+              description: a.description || '',
+              trackViewUrl: a.url,
+            }));
+            if (mapped.length > 0) return mapped;
           } catch {}
         }
         const searchQ = q || 'productivity';
@@ -2614,25 +2757,18 @@
         if (hasServerProxy) {
           try {
             const key = `labmusic:${q.toLowerCase()}`;
-            if (liveCache.has(key)) return liveCache.get(key);
-            const r = await fetch(`/api/lab/music?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-            if (r.ok) {
-              const data = await r.json();
-              const mapped = (Array.isArray(data?.items) ? data.items : []).map((t) => ({
-                trackId: t.id,
-                trackName: t.title,
-                artistName: t.artist,
-                collectionName: t.album,
-                artworkUrl100: t.artwork,
-                previewUrl: t.previewUrl,
-                trackViewUrl: t.url,
-                primaryGenreName: t.genre,
-              }));
-              if (mapped.length > 0) {
-                liveCache.set(key, mapped);
-                return mapped;
-              }
-            }
+            const data = await fetchJson(`/api/lab/music?q=${encodeURIComponent(q)}`, key, 15 * 60 * 1000);
+            const mapped = (Array.isArray(data?.items) ? data.items : []).map((t) => ({
+              trackId: t.id,
+              trackName: t.title,
+              artistName: t.artist,
+              collectionName: t.album,
+              artworkUrl100: t.artwork,
+              previewUrl: t.previewUrl,
+              trackViewUrl: t.url,
+              primaryGenreName: t.genre,
+            }));
+            if (mapped.length > 0) return mapped;
           } catch {}
         }
         const data = await fetchJson(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=12`, `music:${q.toLowerCase()}`, 20 * 60 * 1000);
@@ -2802,11 +2938,45 @@
         }
       }
 
+      const dirtyPhones = new Set();
+      let saveFlushTimer = null;
+      let storageQuotaHit = false;
+
+      function flushDirtyStates() {
+        if (saveFlushTimer) {
+          clearTimeout(saveFlushTimer);
+          saveFlushTimer = null;
+        }
+        if (dirtyPhones.size === 0 || storageQuotaHit) {
+          dirtyPhones.clear();
+          return;
+        }
+        const batch = Array.from(dirtyPhones);
+        dirtyPhones.clear();
+        for (const phone of batch) {
+          if (!phone || !phone.state) continue;
+          try {
+            localStorage.setItem(STORAGE_PREFIX + phone.id, JSON.stringify(phone.state));
+          } catch (err) {
+            if (err && (err.name === 'QuotaExceededError' || err.code === 22)) {
+              storageQuotaHit = true;
+              break;
+            }
+          }
+        }
+      }
+
+      window.addEventListener('pagehide', flushDirtyStates);
+      window.addEventListener('beforeunload', flushDirtyStates);
+
       function saveState(phone) {
-        try {
-          localStorage.setItem(STORAGE_PREFIX + phone.id, JSON.stringify(phone.state));
-        } catch {}
-        updatePhoneMeta(phone);
+        if (!phone) return;
+        phone.dirty = true;
+        dirtyPhones.add(phone);
+        if (!saveFlushTimer && !storageQuotaHit) {
+          saveFlushTimer = setTimeout(flushDirtyStates, 180);
+        }
+        if (phone.mounted) updatePhoneMeta(phone);
       }
 
       function computeCalc(a, op, b) {
@@ -5032,15 +5202,10 @@
 
       async function loadLiveYouTubeFeed(query) {
         const q = String(query || 'trending').trim() || 'trending';
-        const key = `ytlive:${q.toLowerCase()}`;
-        if (liveCache.has(key)) return liveCache.get(key);
-        const r = await fetch(`/api/lab/youtube?q=${encodeURIComponent(q)}`, { cache: 'no-store' });
-        if (!r.ok) throw new Error('YouTube feed unavailable');
-        const data = await r.json();
+        const data = await fetchJson(`/api/lab/youtube?q=${encodeURIComponent(q)}`, `ytlive:${q.toLowerCase()}`, 5 * 60 * 1000);
         const items = Array.isArray(data?.items)
           ? data.items.filter((v) => v && /^[A-Za-z0-9_-]{11}$/.test(String(v.id || '')))
           : [];
-        if (items.length > 0) liveCache.set(key, items);
         return items;
       }
 
@@ -5264,11 +5429,71 @@
         const draw = (force) => {
           const topic = st.topic || 'top';
           if (force) {
+            liveCache.delete(`gnewsrss:${String(topic).toLowerCase()}`);
             liveCache.delete('masto:links');
             liveCache.delete('hnfront');
             liveCache.delete('spacenews');
           }
           body.replaceChildren(el('div', { class: 'state-box', text: 'Loading live headlines...' }));
+
+          const loadFallbackNews = () => {
+            if (topic === 'top') {
+              Promise.allSettled([loadMastodonLinks(), loadWikiFeatured()]).then(([ml, wf]) => {
+                if (!body.isConnected) return;
+                body.replaceChildren();
+                if (ml.status === 'fulfilled' && ml.value.length) {
+                  body.append(el('div', { style: 'font-size:10px;font-weight:800;color:#be123c;letter-spacing:0.05em;margin:2px 0 8px;', text: 'TOP HEADLINES' }));
+                  ml.value.slice(0, 12).forEach((item) => {
+                    const url = safeHttpUrl(item.url);
+                    body.append(
+                      el('a', {
+                        href: url || '#',
+                        target: '_blank',
+                        rel: 'noopener noreferrer',
+                        style: 'display:block;padding:10px 2px;border-bottom:1px solid #eef2f6;text-decoration:none;color:inherit;',
+                      }, [
+                        el('div', { style: 'font-size:9.5px;font-weight:800;color:#be123c;margin-bottom:2px;', text: item.provider_name || 'News' }),
+                        el('div', { style: 'font-size:12.5px;font-weight:700;color:#0f172a;line-height:1.34;', text: item.title || 'Headline' }),
+                      ])
+                    );
+                  });
+                } else if (wf.status === 'fulfilled' && wf.value?.tfa) {
+                  body.append(el('div', { style: 'font-size:12px;color:#0f172a;padding:8px 2px;', text: wf.value.tfa.title || 'Featured Story' }));
+                } else {
+                  body.append(el('div', { class: 'state-box', text: 'Could not load live news headlines.' }));
+                }
+              });
+              return;
+            }
+            const loader = topic === 'science' ? loadSpaceNews : loadHnFrontPage;
+            loader()
+              .then((hits) => {
+                if (!body.isConnected) return;
+                body.replaceChildren();
+                if (!Array.isArray(hits) || !hits.length) {
+                  body.append(el('div', { class: 'state-box', text: 'No headlines available right now.' }));
+                  return;
+                }
+                hits.slice(0, 14).forEach((item) => {
+                  const url = safeHttpUrl(item.url || (item.objectID ? `https://news.ycombinator.com/item?id=${item.objectID}` : ''));
+                  body.append(
+                    el('a', {
+                      href: url || '#',
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                      style: 'display:block;padding:10px 2px;border-bottom:1px solid #eef2f6;text-decoration:none;color:inherit;',
+                    }, [
+                      el('div', { style: 'font-size:9.5px;font-weight:800;color:#be123c;margin-bottom:2px;', text: item.news_site || 'News' }),
+                      el('div', { style: 'font-size:12.5px;font-weight:700;color:#0f172a;line-height:1.34;', text: item.title || 'Headline' }),
+                    ])
+                  );
+                });
+              })
+              .catch(() => {
+                if (!body.isConnected) return;
+                body.replaceChildren(el('div', { class: 'state-box', text: 'Could not load live news headlines.' }));
+              });
+          };
 
           if (hasServerProxy) {
             loadLiveNewsFeed(topic)
@@ -5276,7 +5501,7 @@
                 if (!body.isConnected) return;
                 body.replaceChildren();
                 if (!items.length) {
-                  body.append(el('div', { class: 'state-box', text: 'No headlines available right now.' }));
+                  loadFallbackNews();
                   return;
                 }
                 body.append(el('div', { style: 'font-size:10px;font-weight:800;color:#be123c;letter-spacing:0.05em;margin:2px 0 8px;', text: `GOOGLE NEWS · ${topic.toUpperCase()}` }));
@@ -5298,7 +5523,7 @@
               })
               .catch(() => {
                 if (!body.isConnected) return;
-                body.replaceChildren(el('div', { class: 'state-box', text: 'Could not load live news headlines.' }));
+                loadFallbackNews();
               });
             return;
           }
@@ -6445,9 +6670,39 @@
       }
 
       /* -------- Phone Creation & Core show(phone, appName) -------- */
+      const MAX_PHONES = 2000;
       const phones = [];
+      let mountedPhones = [];
+      const fleetState = {
+        page: 1,
+        pageSize: 24,
+        filterText: '',
+        filterOs: 'all',
+        compact: false,
+      };
+      const phonesGridEl = document.getElementById('phonesGrid');
+      const fleetCountEl = document.getElementById('fleetCount');
+      const fleetBreakdownEl = document.getElementById('fleetBreakdown');
+      const fleetSearchEl = document.getElementById('fleetSearch');
+      const fleetOsFilterEl = document.getElementById('fleetOsFilter');
+      const fleetPageSizeEl = document.getElementById('fleetPageSize');
+      const compactToggleBtn = document.getElementById('compactToggleBtn');
+      const clearExtrasBtn = document.getElementById('clearExtrasBtn');
+      const pagePrevBtn = document.getElementById('pagePrevBtn');
+      const pageNextBtn = document.getElementById('pageNextBtn');
+      const pageJumpInput = document.getElementById('pageJumpInput');
+      const pageTotalLabel = document.getElementById('pageTotalLabel');
+
+      function ensurePhoneState(phone) {
+        if (!phone.state) {
+          phone.state = loadState(phone.id, phone.num, phone.os);
+          phone.os = phone.state.os || phone.os || 'ios';
+        }
+        return phone.state;
+      }
 
       function showAlarmBanner(phone, text) {
+        if (!phone.mounted || !phone.screenEl) return;
         const old = phone.screenEl.querySelector('.alarm-banner');
         if (old) old.remove();
         const banner = el('div', { class: 'alarm-banner' }, [
@@ -6458,22 +6713,27 @@
       }
 
       function updateWallpaper(phone) {
-        phone.viewportEl.className = `viewport wp-${phone.state.wallpaper || 'midnight'}`;
+        if (!phone.mounted || !phone.viewportEl) return;
+        phone.viewportEl.className = `viewport wp-${ensurePhoneState(phone).wallpaper || 'midnight'}`;
       }
 
       function updateStatusBarTheme(phone, app) {
+        if (!phone.mounted || !phone.statusBarEl) return;
         if (!app) phone.statusBarEl.className = 'status-bar on-wallpaper';
         else phone.statusBarEl.className = app.darkStatus ? 'status-bar on-dark' : 'status-bar on-light';
       }
 
       function updatePhoneMeta(phone) {
-        const app = resolveApp(phone.state.currentApp);
-        const appLabel = app ? app.name : `Home p${(phone.state.homePage || 0) + 1}`;
+        if (!phone.mounted || !phone.metaEl) return;
+        const st = ensurePhoneState(phone);
+        const app = resolveApp(st.currentApp);
+        const appLabel = app ? app.name : `Home p${(st.homePage || 0) + 1}`;
         phone.metaEl.textContent = appLabel;
       }
 
       function updateOsUi(phone) {
-        const os = phone.state.os || 'ios';
+        if (!phone.mounted || !phone.frameEl) return;
+        const os = ensurePhoneState(phone).os || 'ios';
         phone.frameEl.setAttribute('data-os', os);
         phone.osButtons.forEach(([key, btn]) => {
           btn.className = `os-btn${key === os ? ' active' : ''}`;
@@ -6487,18 +6747,23 @@
       }
 
       function setPhoneOS(phone, os) {
-        phone.state.os = os;
-        phone.state.tempUnit = os === 'ios' ? 'F' : 'C';
+        const st = ensurePhoneState(phone);
+        st.os = os;
+        phone.os = os;
+        st.tempUnit = os === 'ios' ? 'F' : 'C';
         saveState(phone);
-        updateOsUi(phone);
-        renderAppContent(phone, false);
+        if (phone.mounted) {
+          updateOsUi(phone);
+          renderAppContent(phone, false);
+        }
       }
 
       function renderHomeGrid(phone) {
-        const os = phone.state.os || 'ios';
+        const st = ensurePhoneState(phone);
+        const os = st.os || 'ios';
         const pages = getHomePages(os);
-        const pageIdx = Math.max(0, Math.min(pages.length - 1, phone.state.homePage || 0));
-        phone.state.homePage = pageIdx;
+        const pageIdx = Math.max(0, Math.min(pages.length - 1, st.homePage || 0));
+        st.homePage = pageIdx;
 
         const home = el('div', { class: 'home-screen' });
         const timeEl = el('div', { class: 'home-time', text: fmtStatusTime(new Date()) });
@@ -6532,20 +6797,20 @@
             class: 'pager-arrow',
             'aria-label': 'Previous page',
             text: '‹',
-            onClick: () => { phone.state.homePage = (pageIdx - 1 + pages.length) % pages.length; saveState(phone); renderAppContent(phone, false); },
+            onClick: () => { st.homePage = (pageIdx - 1 + pages.length) % pages.length; saveState(phone); renderAppContent(phone, false); },
           }),
           ...pages.map((_, idx) => el('button', {
             type: 'button',
             class: `pager-dot${idx === pageIdx ? ' active' : ''}`,
             'aria-label': `Home page ${idx + 1}`,
-            onClick: () => { phone.state.homePage = idx; saveState(phone); renderAppContent(phone, false); },
+            onClick: () => { st.homePage = idx; saveState(phone); renderAppContent(phone, false); },
           })),
           el('button', {
             type: 'button',
             class: 'pager-arrow',
             'aria-label': 'Next page',
             text: '›',
-            onClick: () => { phone.state.homePage = (pageIdx + 1) % pages.length; saveState(phone); renderAppContent(phone, false); },
+            onClick: () => { st.homePage = (pageIdx + 1) % pages.length; saveState(phone); renderAppContent(phone, false); },
           }),
         ]);
 
@@ -6562,7 +6827,9 @@
       }
 
       function renderAppContent(phone, animate) {
-        const app = resolveApp(phone.state.currentApp);
+        if (!phone.mounted || !phone.viewportEl) return;
+        const st = ensurePhoneState(phone);
+        const app = resolveApp(st.currentApp);
         phone.tickCallback = null;
         updateWallpaper(phone);
         updateStatusBarTheme(phone, app);
@@ -6599,43 +6866,50 @@
       }
 
       function show(phone, appName) {
+        const st = ensurePhoneState(phone);
         const app = appName ? resolveApp(appName) : null;
         const nextId = app ? app.id : null;
-        if (phone.state.currentApp !== nextId) {
-          phone.history.push(phone.state.currentApp || null);
+        if (st.currentApp !== nextId) {
+          phone.history.push(st.currentApp || null);
           if (phone.history.length > 20) phone.history.shift();
         }
-        phone.state.currentApp = nextId;
-        if (nextId !== 'notes') phone.state.activeNoteId = null;
+        st.currentApp = nextId;
+        if (nextId !== 'notes') st.activeNoteId = null;
         saveState(phone);
-        renderAppContent(phone, true);
+        if (phone.mounted) renderAppContent(phone, true);
         return app ? app.name : 'Home';
       }
       window.show = show;
 
       function goBack(phone) {
-        if (phone.state.currentApp === 'notes' && phone.state.activeNoteId) {
-          phone.state.activeNoteId = null;
+        const st = ensurePhoneState(phone);
+        if (st.currentApp === 'notes' && st.activeNoteId) {
+          st.activeNoteId = null;
           saveState(phone);
-          renderAppContent(phone, false);
+          if (phone.mounted) renderAppContent(phone, false);
           return;
         }
-        const curWeb = phone.state.currentApp && phone.state.web?.[phone.state.currentApp];
+        const curWeb = st.currentApp && st.web?.[st.currentApp];
         if (hasServerProxy && curWeb && curWeb.view === 'live' && Array.isArray(curWeb.history) && curWeb.history.length > 0) {
           curWeb.url = curWeb.history.pop();
           saveState(phone);
-          renderAppContent(phone, false);
+          if (phone.mounted) renderAppContent(phone, false);
           return;
         }
         const prev = phone.history.length > 0 ? phone.history.pop() : null;
-        phone.state.currentApp = prev;
+        st.currentApp = prev;
         saveState(phone);
-        renderAppContent(phone, Boolean(prev));
+        if (phone.mounted) renderAppContent(phone, Boolean(prev));
       }
 
       function saveRoster() {
         try {
-          localStorage.setItem(PHONE_LIST_KEY, JSON.stringify(phones.map((p) => ({ id: p.id, num: p.num, os: p.state.os }))));
+          const compact = phones.map((p) => ({
+            id: p.id,
+            num: p.num,
+            os: p.state ? p.state.os : p.os,
+          }));
+          localStorage.setItem(PHONE_LIST_KEY, JSON.stringify(compact));
         } catch {}
       }
 
@@ -6649,17 +6923,53 @@
         return null;
       }
 
-      function mountPhone(id, num, allowRemove, initialOs) {
+      function createPhoneRecord(id, num, allowRemove, initialOs) {
+        const os = initialOs === 'android' ? 'android' : 'ios';
         const phone = {
           id,
           num,
           label: `Phone ${num}`,
-          state: loadState(id, num, initialOs),
+          os,
+          allowRemove: Boolean(allowRemove),
+          state: null,
           history: [],
           tickCallback: null,
           lastAlarmMinute: '',
+          mounted: false,
+          dirty: false,
+          statusTimeEl: null,
+          statusBarEl: null,
+          viewportEl: null,
+          metaEl: null,
+          rootEl: null,
+          frameEl: null,
+          screenEl: null,
+          homeBtn: null,
+          osButtons: null,
         };
+        phones.push(phone);
+        return phone;
+      }
 
+      function unmountPhoneDom(phone) {
+        if (!phone.mounted) return;
+        phone.mounted = false;
+        phone.tickCallback = null;
+        if (phone.rootEl) phone.rootEl.remove();
+        phone.statusTimeEl = null;
+        phone.statusBarEl = null;
+        phone.viewportEl = null;
+        phone.metaEl = null;
+        phone.rootEl = null;
+        phone.frameEl = null;
+        phone.screenEl = null;
+        phone.homeBtn = null;
+        phone.osButtons = null;
+      }
+
+      function mountPhoneDom(phone) {
+        if (phone.mounted && phone.rootEl) return phone.rootEl;
+        const st = ensurePhoneState(phone);
         const statusTimeEl = el('span', { text: fmtStatusTime(new Date()) });
         const statusBarEl = el('div', { class: 'status-bar on-wallpaper' }, [
           statusTimeEl,
@@ -6708,19 +7018,19 @@
           navBar,
         ]);
 
-        const frameEl = el('div', { class: 'phone-frame', role: 'region', 'aria-label': phone.label, 'data-os': phone.state.os }, screenEl);
+        const frameEl = el('div', { class: 'phone-frame', role: 'region', 'aria-label': phone.label, 'data-os': st.os }, screenEl);
 
         const osButtons = ['ios', 'android'].map((key) => {
           const btn = el('button', {
             type: 'button',
             class: 'os-btn',
             text: key === 'ios' ? 'iPhone' : 'Android',
-            onClick: () => { setPhoneOS(phone, key); saveRoster(); },
+            onClick: () => { setPhoneOS(phone, key); saveRoster(); updateFleetSummary(); },
           });
           return [key, btn];
         });
 
-        const rootEl = el('article', { class: 'phone-unit' }, [
+        const innerEl = el('div', { class: 'phone-scale-inner' }, [
           el('div', { class: 'phone-caption' }, [
             el('div', { class: 'phone-label-wrap' }, [
               el('span', { class: 'phone-label', text: phone.label }),
@@ -6728,17 +7038,13 @@
             ]),
             el('div', { style: 'display:flex;align-items:center;gap:4px;' }, [
               metaEl,
-              allowRemove ? el('button', {
+              phone.allowRemove ? el('button', {
                 type: 'button',
                 class: 'phone-remove',
                 title: `Remove ${phone.label}`,
                 'aria-label': `Remove ${phone.label}`,
                 onClick: () => {
-                  const idx = phones.findIndex((p) => p.id === phone.id);
-                  if (idx !== -1) phones.splice(idx, 1);
-                  phone.rootEl.remove();
-                  try { localStorage.removeItem(STORAGE_PREFIX + phone.id); } catch {}
-                  saveRoster();
+                  removePhone(phone);
                 },
               }, '×') : null,
             ]),
@@ -6746,12 +7052,97 @@
           frameEl,
         ]);
 
-        Object.assign(phone, { statusTimeEl, statusBarEl, viewportEl, metaEl, rootEl, frameEl, screenEl, homeBtn, osButtons });
-        phones.push(phone);
-        document.getElementById('phonesGrid').appendChild(rootEl);
+        const rootEl = el('article', { class: 'phone-unit' }, [innerEl]);
+        Object.assign(phone, { statusTimeEl, statusBarEl, viewportEl, metaEl, rootEl, frameEl, screenEl, homeBtn, osButtons, mounted: true });
         updateOsUi(phone);
         renderAppContent(phone, false);
-        return phone;
+        return rootEl;
+      }
+
+      function removePhone(phone) {
+        const idx = phones.findIndex((p) => p.id === phone.id);
+        if (idx !== -1) phones.splice(idx, 1);
+        unmountPhoneDom(phone);
+        dirtyPhones.delete(phone);
+        try { localStorage.removeItem(STORAGE_PREFIX + phone.id); } catch {}
+        saveRoster();
+        renderVisiblePage();
+      }
+
+      function getFilteredPhones() {
+        const q = fleetState.filterText.trim().toLowerCase();
+        const osFilter = fleetState.filterOs;
+        if (!q && osFilter === 'all') return phones;
+        return phones.filter((p) => {
+          const os = p.state ? p.state.os : p.os;
+          if (osFilter !== 'all' && os !== osFilter) return false;
+          if (!q) return true;
+          const appId = p.state?.currentApp || '';
+          const appName = appId ? (getAppById(appId)?.name || appId).toLowerCase() : 'home';
+          return (
+            String(p.num).includes(q) ||
+            p.label.toLowerCase().includes(q) ||
+            appName.includes(q) ||
+            (os === 'ios' ? 'iphone ios' : 'android').includes(q)
+          );
+        });
+      }
+
+      function updateFleetSummary(filteredList, startIdx, endIdx, totalPages) {
+        const list = filteredList || getFilteredPhones();
+        let iosCount = 0;
+        let androidCount = 0;
+        for (let i = 0; i < phones.length; i++) {
+          const os = phones[i].state ? phones[i].state.os : phones[i].os;
+          if (os === 'android') androidCount++;
+          else iosCount++;
+        }
+        const pages = totalPages || Math.max(1, Math.ceil(list.length / fleetState.pageSize));
+        if (fleetCountEl) {
+          fleetCountEl.textContent = list.length === 0
+            ? `0 of ${phones.length} phones`
+            : `Showing ${startIdx + 1}–${endIdx} of ${list.length}${list.length !== phones.length ? ` (${phones.length} total)` : ''}`;
+        }
+        if (fleetBreakdownEl) {
+          fleetBreakdownEl.textContent = `${iosCount} iPhone · ${androidCount} Android`;
+        }
+        if (pageJumpInput) pageJumpInput.value = String(fleetState.page);
+        if (pageTotalLabel) pageTotalLabel.textContent = `/ ${pages}`;
+        if (pagePrevBtn) pagePrevBtn.disabled = fleetState.page <= 1;
+        if (pageNextBtn) pageNextBtn.disabled = fleetState.page >= pages;
+        if (clearExtrasBtn) clearExtrasBtn.disabled = phones.length <= 3;
+      }
+
+      function renderVisiblePage() {
+        const filtered = getFilteredPhones();
+        const totalPages = Math.max(1, Math.ceil(filtered.length / fleetState.pageSize));
+        if (fleetState.page > totalPages) fleetState.page = totalPages;
+        if (fleetState.page < 1) fleetState.page = 1;
+
+        const startIdx = (fleetState.page - 1) * fleetState.pageSize;
+        const endIdx = Math.min(filtered.length, startIdx + fleetState.pageSize);
+        const slice = filtered.slice(startIdx, endIdx);
+        const sliceSet = new Set(slice);
+
+        // Unmount phones no longer visible on the current page
+        for (let i = 0; i < mountedPhones.length; i++) {
+          const mp = mountedPhones[i];
+          if (!sliceSet.has(mp)) unmountPhoneDom(mp);
+        }
+
+        phonesGridEl.className = `phones-grid${fleetState.compact ? ' compact' : ''}`;
+        const frag = document.createDocumentFragment();
+        if (slice.length === 0) {
+          frag.appendChild(el('div', { class: 'fleet-empty', text: 'No phones match this filter. Clear the filter or add more phones.' }));
+        } else {
+          for (let i = 0; i < slice.length; i++) {
+            frag.appendChild(mountPhoneDom(slice[i]));
+          }
+        }
+        mountedPhones = slice;
+        phonesGridEl.replaceChildren(frag);
+        updateFleetSummary(filtered, startIdx, endIdx, totalPages);
+        syncFastTicker();
       }
 
       /* -------- Command Bar -------- */
@@ -6763,10 +7154,82 @@
         statusEl.className = `cmd-status${kind ? ' ' + kind : ''}`;
       }
 
+      function addPhonesBulk(count, osChoice) {
+        const wanted = Math.max(1, Math.floor(Number(count) || 0));
+        const room = MAX_PHONES - phones.length;
+        if (room <= 0) {
+          setStatus(`Maximum of ${MAX_PHONES} phones reached.`, 'err');
+          return;
+        }
+        const actual = Math.min(wanted, room);
+        let nextNum = phones.reduce((max, p) => Math.max(max, p.num), 0) + 1;
+        const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+        for (let i = 0; i < actual; i++) {
+          const os = osChoice === 'ios' || osChoice === 'android' ? osChoice : (nextNum % 2 === 0 ? 'android' : 'ios');
+          createPhoneRecord(`phone-${nextNum}`, nextNum, true, os);
+          nextNum++;
+        }
+        saveRoster();
+        if (actual <= 1 && phones.length <= fleetState.pageSize) {
+          fleetState.page = Math.max(1, Math.ceil(phones.length / fleetState.pageSize));
+        }
+        renderVisiblePage();
+        const elapsed = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0));
+        const label = osChoice === 'ios' ? 'iPhone' : osChoice === 'android' ? 'Android' : 'mixed';
+        setStatus(`Added ${actual} ${label} phone${actual === 1 ? '' : 's'} (${phones.length} total) in ${elapsed}ms.`, 'ok');
+      }
+
+      function clearExtraPhones() {
+        if (phones.length <= 3) {
+          setStatus('Already at the default 3 phones.', '');
+          return;
+        }
+        const removed = phones.splice(3);
+        for (let i = 0; i < removed.length; i++) {
+          const p = removed[i];
+          unmountPhoneDom(p);
+          dirtyPhones.delete(p);
+          try { localStorage.removeItem(STORAGE_PREFIX + p.id); } catch {}
+        }
+        fleetState.page = 1;
+        saveRoster();
+        renderVisiblePage();
+        setStatus(`Removed ${removed.length} extra phone${removed.length === 1 ? '' : 's'}. Kept first 3 phones.`, 'ok');
+      }
+
       function executeCommand(rawCmd) {
         const text = String(rawCmd || '').trim();
         if (!text) {
-          setStatus('Try "open weather", "open app store", "phone 2 android", or "home".', '');
+          setStatus('Try "open youtube", "add 500", "page 2", "phone 420 android", or "home".', '');
+          return;
+        }
+
+        const addMatch = text.match(/^(?:add|spawn|create)\s+(\d+)(?:\s+(ios|iphone|android|mixed))?$/i);
+        if (addMatch) {
+          const osTok = (addMatch[2] || '').toLowerCase();
+          const osChoice = osTok === 'ios' || osTok === 'iphone' ? 'ios' : osTok === 'android' ? 'android' : 'mixed';
+          addPhonesBulk(Number(addMatch[1]), osChoice);
+          return;
+        }
+        const pageSizeMatch = text.match(/^page\s*size\s+(\d+)$/i);
+        if (pageSizeMatch) {
+          const sz = Math.max(4, Math.min(100, Number(pageSizeMatch[1]) || 24));
+          fleetState.pageSize = sz;
+          if (fleetPageSizeEl) fleetPageSizeEl.value = String(sz);
+          fleetState.page = 1;
+          renderVisiblePage();
+          setStatus(`Showing ${sz} phones per page.`, 'ok');
+          return;
+        }
+        const pageMatch = text.match(/^page\s+(\d+)$/i);
+        if (pageMatch) {
+          fleetState.page = Math.max(1, Number(pageMatch[1]) || 1);
+          renderVisiblePage();
+          setStatus(`Jumped to page ${fleetState.page}.`, 'ok');
+          return;
+        }
+        if (/^(?:clear\s+extras|keep\s+3)$/i.test(text)) {
+          clearExtraPhones();
           return;
         }
 
@@ -6788,12 +7251,14 @@
         if (lower === 'ios' || lower === 'iphone' || lower === 'all ios') {
           targets.forEach((p) => setPhoneOS(p, 'ios'));
           saveRoster();
+          updateFleetSummary();
           setStatus(`Switched ${targetLabel} to iPhone (iOS)`, 'ok');
           return;
         }
         if (lower === 'android' || lower === 'all android') {
           targets.forEach((p) => setPhoneOS(p, 'android'));
           saveRoster();
+          updateFleetSummary();
           setStatus(`Switched ${targetLabel} to Android`, 'ok');
           return;
         }
@@ -6811,7 +7276,8 @@
         if (addNoteMatch) {
           const noteText = addNoteMatch[1].trim();
           targets.forEach((p) => {
-            p.state.notes.unshift({ id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, title: noteText.slice(0, 32), body: noteText, pinned: false, checklist: [], color: '#fffbeb', updatedAt: Date.now() });
+            const st = ensurePhoneState(p);
+            st.notes.unshift({ id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, title: noteText.slice(0, 32), body: noteText, pinned: false, checklist: [], color: '#fffbeb', updatedAt: Date.now() });
             show(p, 'notes');
           });
           setStatus(`Added note on ${targetLabel}`, 'ok');
@@ -6824,7 +7290,8 @@
           geocodeCity(cityQ).then((hits) => {
             if (!hits || !hits[0]) { setStatus(`City "${cityQ}" not found.`, 'err'); return; }
             targets.forEach((p) => {
-              p.state.weather = { city: hits[0].name, lat: hits[0].latitude, lon: hits[0].longitude };
+              const st = ensurePhoneState(p);
+              st.weather = { city: hits[0].name, lat: hits[0].latitude, lon: hits[0].longitude, savedCities: st.weather?.savedCities || [] };
               show(p, 'weather');
             });
             setStatus(`Loaded live weather for ${hits[0].name} on ${targetLabel}`, 'ok');
@@ -6852,13 +7319,13 @@
         'open weather',
         'open instagram',
         'open tiktok',
+        'open youtube',
         'open app store',
         'open play store',
         'open music',
-        'open youtube',
-        'open maps',
+        'open news',
         'open notes',
-        'open termux',
+        'add 500',
         'home',
       ];
       const quickWrap = document.getElementById('quickCmds');
@@ -6881,38 +7348,116 @@
         }
       });
 
-      function addPhoneWithOs(os) {
-        if (phones.length >= 8) { setStatus('Maximum of 8 phones reached.', 'err'); return; }
-        const nextNum = phones.reduce((max, p) => Math.max(max, p.num), 0) + 1;
-        mountPhone(`phone-${nextNum}`, nextNum, true, os);
-        saveRoster();
-        setStatus(`Added Phone ${nextNum} (${os === 'ios' ? 'iPhone' : 'Android'}).`, 'ok');
-      }
+      document.getElementById('addIphoneBtn').addEventListener('click', () => addPhonesBulk(1, 'ios'));
+      document.getElementById('addAndroidBtn').addEventListener('click', () => addPhonesBulk(1, 'android'));
+      document.getElementById('add50Btn').addEventListener('click', () => addPhonesBulk(50, 'mixed'));
+      document.getElementById('add100Btn').addEventListener('click', () => addPhonesBulk(100, 'mixed'));
+      document.getElementById('add500Btn').addEventListener('click', () => addPhonesBulk(500, 'mixed'));
+      if (clearExtrasBtn) clearExtrasBtn.addEventListener('click', clearExtraPhones);
 
-      document.getElementById('addIphoneBtn').addEventListener('click', () => addPhoneWithOs('ios'));
-      document.getElementById('addAndroidBtn').addEventListener('click', () => addPhoneWithOs('android'));
+      if (fleetSearchEl) {
+        let searchTimer = null;
+        fleetSearchEl.addEventListener('input', () => {
+          clearTimeout(searchTimer);
+          searchTimer = setTimeout(() => {
+            fleetState.filterText = fleetSearchEl.value;
+            fleetState.page = 1;
+            renderVisiblePage();
+          }, 90);
+        });
+      }
+      if (fleetOsFilterEl) {
+        fleetOsFilterEl.addEventListener('change', () => {
+          fleetState.filterOs = fleetOsFilterEl.value;
+          fleetState.page = 1;
+          renderVisiblePage();
+        });
+      }
+      if (fleetPageSizeEl) {
+        fleetPageSizeEl.addEventListener('change', () => {
+          fleetState.pageSize = Math.max(4, Math.min(100, Number(fleetPageSizeEl.value) || 24));
+          fleetState.page = 1;
+          renderVisiblePage();
+        });
+      }
+      if (compactToggleBtn) {
+        compactToggleBtn.addEventListener('click', () => {
+          fleetState.compact = !fleetState.compact;
+          compactToggleBtn.className = `fleet-btn${fleetState.compact ? ' active' : ''}`;
+          compactToggleBtn.setAttribute('aria-pressed', String(fleetState.compact));
+          phonesGridEl.className = `phones-grid${fleetState.compact ? ' compact' : ''}`;
+        });
+      }
+      if (pagePrevBtn) {
+        pagePrevBtn.addEventListener('click', () => {
+          if (fleetState.page > 1) {
+            fleetState.page -= 1;
+            renderVisiblePage();
+          }
+        });
+      }
+      if (pageNextBtn) {
+        pageNextBtn.addEventListener('click', () => {
+          const totalPages = Math.max(1, Math.ceil(getFilteredPhones().length / fleetState.pageSize));
+          if (fleetState.page < totalPages) {
+            fleetState.page += 1;
+            renderVisiblePage();
+          }
+        });
+      }
+      if (pageJumpInput) {
+        pageJumpInput.addEventListener('change', () => {
+          const totalPages = Math.max(1, Math.ceil(getFilteredPhones().length / fleetState.pageSize));
+          const wanted = Math.max(1, Math.min(totalPages, Math.floor(Number(pageJumpInput.value) || 1)));
+          fleetState.page = wanted;
+          renderVisiblePage();
+        });
+      }
 
       document.getElementById('resetAllBtn').addEventListener('click', () => {
         liveCache.clear();
-        phones.forEach((p) => {
-          p.state = makeDefaultState(p.num, p.state.os);
+        inFlight.clear();
+        storageQuotaHit = false;
+        dirtyPhones.clear();
+        for (let i = 0; i < phones.length; i++) {
+          const p = phones[i];
+          p.state = null;
           p.history = [];
-          saveState(p);
-          updateOsUi(p);
-          renderAppContent(p, false);
-        });
-        setStatus('Reset saved state and cleared cache on all phones.', 'ok');
+          p.dirty = false;
+          try { localStorage.removeItem(STORAGE_PREFIX + p.id); } catch {}
+        }
+        renderVisiblePage();
+        setStatus(`Reset saved state and cleared cache on all ${phones.length} phones.`, 'ok');
       });
 
-      /* -------- Live Clock & Alarm Check Loop -------- */
+      /* -------- Live Clock & Alarm Check Loop (Mounted Phones Only) -------- */
+      let fastTickerId = null;
+      function hasActiveFastCallback() {
+        for (let i = 0; i < mountedPhones.length; i++) {
+          if (typeof mountedPhones[i].tickCallback === 'function') return true;
+        }
+        return false;
+      }
+      function tickFastCallbacks() {
+        for (let i = 0; i < mountedPhones.length; i++) {
+          const cb = mountedPhones[i].tickCallback;
+          if (typeof cb === 'function') cb();
+        }
+      }
+      function syncFastTicker() {
+        const needed = hasActiveFastCallback();
+        if (needed && !fastTickerId) fastTickerId = setInterval(tickFastCallbacks, 250);
+        else if (!needed && fastTickerId) { clearInterval(fastTickerId); fastTickerId = null; }
+      }
+
       function tickAllClocks() {
         const now = new Date();
         const statusStr = fmtStatusTime(now);
         const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-        for (const phone of phones) {
+        for (let i = 0; i < mountedPhones.length; i++) {
+          const phone = mountedPhones[i];
           if (phone.statusTimeEl) phone.statusTimeEl.textContent = statusStr;
-          if (typeof phone.tickCallback === 'function') phone.tickCallback();
-          if (phone.lastAlarmMinute !== hm && Array.isArray(phone.state.clock.alarms)) {
+          if (phone.state && phone.lastAlarmMinute !== hm && Array.isArray(phone.state.clock?.alarms)) {
             const match = phone.state.clock.alarms.find((a) => a.enabled && a.time === hm);
             if (match) {
               phone.lastAlarmMinute = hm;
@@ -6920,21 +7465,23 @@
             }
           }
         }
+        syncFastTicker();
       }
-      setInterval(tickAllClocks, 250);
+      setInterval(tickAllClocks, 1000);
 
       /* -------- Boot Initial Mixed iPhone + Android Phones -------- */
       const savedRoster = loadRoster();
       if (savedRoster) {
-        savedRoster.forEach((item, i) => {
-          mountPhone(item.id, Number(item.num) || i + 1, i >= 3, item.os);
+        savedRoster.slice(0, MAX_PHONES).forEach((item, i) => {
+          createPhoneRecord(item.id, Number(item.num) || i + 1, i >= 3, item.os);
         });
       } else {
-        mountPhone('phone-1', 1, false, 'ios');
-        mountPhone('phone-2', 2, false, 'android');
-        mountPhone('phone-3', 3, false, 'ios');
+        createPhoneRecord('phone-1', 1, false, 'ios');
+        createPhoneRecord('phone-2', 2, false, 'android');
+        createPhoneRecord('phone-3', 3, false, 'ios');
         saveRoster();
       }
+      renderVisiblePage();
     })();
   </script>
 </body>
