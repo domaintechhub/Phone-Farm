@@ -835,3 +835,96 @@ export interface DiscoveredBridgeDevice {
   address: string;
   status: 'ready' | 'unauthorized' | 'offline';
 }
+
+export interface GoogleApiErrorResponse {
+  ok: false;
+  configured: boolean;
+  reason: string;
+  error: string;
+  hint?: string;
+}
+
+export interface Ga4DimensionRow {
+  label: string;
+  activeUsers: number;
+  screenPageViews: number;
+  sessions?: number;
+  eventCount?: number;
+}
+
+export interface Ga4RealtimeResponse {
+  ok: true;
+  source: 'google_analytics_4_realtime';
+  propertyId: string;
+  windowLabel: string;
+  updatedAt: number;
+  cached: boolean;
+  totals: {
+    activeUsers: number;
+    screenPageViews: number;
+    eventCount: number;
+  };
+  byCountry: Ga4DimensionRow[];
+  byPage: Ga4DimensionRow[];
+}
+
+export interface Ga4DailyPoint {
+  date: string;
+  activeUsers: number;
+  sessions: number;
+  screenPageViews: number;
+  eventCount: number;
+}
+
+export interface Ga4ReportResponse {
+  ok: true;
+  source: 'google_analytics_4_report';
+  propertyId: string;
+  dateRange: {
+    startDate: string;
+    endDate: string;
+  };
+  updatedAt: number;
+  cached: boolean;
+  totals: {
+    activeUsers: number;
+    sessions: number;
+    screenPageViews: number;
+    eventCount: number;
+  };
+  daily: Ga4DailyPoint[];
+  byCountry: Ga4DimensionRow[];
+  byPage: Ga4DimensionRow[];
+}
+
+export interface GscBreakdownRow {
+  key: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+}
+
+export interface GscPerformanceResponse {
+  ok: true;
+  source: 'google_search_console';
+  siteUrl: string;
+  dateRange: {
+    startDate: string;
+    endDate: string;
+  };
+  delayNote: string;
+  updatedAt: number;
+  cached: boolean;
+  totals: {
+    clicks: number;
+    impressions: number;
+    ctr: number;
+    position: number;
+  };
+  queries: GscBreakdownRow[];
+  pages: GscBreakdownRow[];
+  countries: GscBreakdownRow[];
+  devices: GscBreakdownRow[];
+}
+

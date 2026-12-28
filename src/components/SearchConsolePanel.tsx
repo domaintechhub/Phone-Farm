@@ -42,6 +42,7 @@ import { generateCsvInWorker, triggerCsvDownload } from '../lib/exportWorkerClie
 import { formatDuration } from '../lib/format.ts';
 import { SEARCH_PERIOD_CONFIGS } from '../lib/searchMetrics.ts';
 import { looksLikeUrlOrDomain, normalizeDirectUrl } from '../lib/urlInput.ts';
+import { GoogleSearchConsoleCard } from './GoogleSearchConsoleCard.tsx';
 
 interface SearchConsolePanelProps {
   realtime: RealtimeSnapshot | null;
@@ -1760,8 +1761,8 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-50">
               Search Console
             </h1>
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-md border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200">
-              Simulated / Local Live Inspection
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-md border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/30 text-blue-800 dark:text-blue-200">
+              Search Console · data delayed 1–3 days
             </span>
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-400">
               <span
@@ -1773,7 +1774,7 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             </span>
           </div>
           <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-            Inspect live HTML, verify HTTPS/canonical/robots.txt signals, preview SERP snippets, and track observed queries across your local PhoneFarm workspace. External Google OAuth is intentionally disabled.
+            Reads real Google Search Console performance (delayed 1–3 days, never realtime) when configured on the server, alongside local HTML/SEO diagnostics (demo only — does not affect Google rankings or clicks).
           </p>
         </div>
 
@@ -1793,10 +1794,13 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             className="inline-flex items-center gap-1.5 min-h-[36px] px-3 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#131720] text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-50 dark:hover:bg-neutral-800/70 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Reset
+            Reset local demo
           </button>
         </div>
       </div>
+
+      {/* Real Google Search Console Data (Read-only API) */}
+      <GoogleSearchConsoleCard />
 
       {/* Actionable Empty State Banner */}
       {showEmptyBanner && (
@@ -2239,10 +2243,13 @@ export const SearchConsolePanel: React.FC<SearchConsolePanelProps> = ({
             <div>
               <h2 className="font-display text-sm sm:text-base font-semibold text-neutral-900 dark:text-neutral-50 flex items-center gap-2">
                 <Target className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                Simulated Search Preview &amp; SERP Checker
+                Local Search Preview &amp; SERP Checker
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                  Demo only
+                </span>
               </h2>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Preview landing-page behavior across mobile viewports and check live SERP ranking positions for target queries.
+                Demo-only local preview for mobile viewports and HTML SERP checks. Does not create Google Search clicks or affect real Search Console metrics.
               </p>
             </div>
             {onGoToDevices && devices.length > 0 && (

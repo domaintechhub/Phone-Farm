@@ -28,6 +28,7 @@ import { api } from '../lib/api.ts';
 import { formatDuration } from '../lib/format.ts';
 import { generateCsvInWorker, triggerCsvDownload } from '../lib/exportWorkerClient.ts';
 import { SearchKpiCards } from './SearchKpiCards.tsx';
+import { GoogleAnalyticsLiveCard } from './GoogleAnalyticsLiveCard.tsx';
 
 type AnalyticsReportView =
   | 'live_activity'
@@ -811,11 +812,16 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
 
         {/* Main Report Content */}
         <div className="flex-1 min-w-0 w-full space-y-6">
+          <GoogleAnalyticsLiveCard />
+
           {/* Header + Provenance + Date Range + Search + Worker CSV */}
           <div className="flex flex-col gap-4">
             <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 mb-1">
+                  <span className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 border border-neutral-200 dark:border-neutral-700">
+                    Demo / local viewport telemetry only
+                  </span>
                   {simulatedCount > 0 && (
                     <span className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
                       Simulated ({simulatedCount})

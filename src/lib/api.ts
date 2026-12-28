@@ -13,6 +13,10 @@ import type {
   DevicePlatform,
   DeviceSession,
   DiscoveredBridgeDevice,
+  Ga4RealtimeResponse,
+  Ga4ReportResponse,
+  GoogleApiErrorResponse,
+  GscPerformanceResponse,
   HeartbeatBatchItem,
   HeartbeatLeadEventInput,
   HeartbeatPayload,
@@ -102,11 +106,14 @@ export function apiPrefix(): string {
   return base ? `${base}/api` : '/api';
 }
 
-async function request<T>(path: string, opts: RequestInit & { json?: unknown } = {}): Promise<T> {
-  const { json, headers, ...rest } = opts;
+async function request<T>(
+  path: string,
+  opts: RequestInit & { json?: unknown; noRetry?: boolean } = {}
+): Promise<T> {
+  const { json, headers, noRetry, ...rest } = opts;
   const token = getAuthToken();
   const demoRole = getDemoRole();
-  const maxAttempts = 4;
+  const maxAttempts = noRetry ? 1 : 4;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let res: Response;
@@ -130,7 +137,11 @@ async function request<T>(path: string, opts: RequestInit & { json?: unknown } =
         : new Error('Unable to reach server — please retry.');
     }
 
-    if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts - 1) {
+    if (
+      !noRetry &&
+      (res.status === 502 || res.status === 503 || res.status === 504) &&
+      attempt < maxAttempts - 1
+    ) {
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
@@ -151,7 +162,13 @@ async function request<T>(path: string, opts: RequestInit & { json?: unknown } =
           ? 'Server is starting up or temporarily busy — please try again.'
           : res.statusText || `Request failed (${res.status})`;
       const errMsg = (typeof data.error === 'string' && data.error) || fallbackMsg;
-      throw new Error(errMsg);
+      const err = new Error(errMsg) as Error & {
+        status?: number;
+        payload?: Partial<GoogleApiErrorResponse>;
+      };
+      err.status = res.status;
+      err.payload = data as Partial<GoogleApiErrorResponse>;
+      throw err;
     }
 
     return data as T;
@@ -508,6 +525,13 @@ const remoteApi = {
     }),
   deleteScheduledReport: (id: string) =>
     request<{ ok: boolean }>(`/analytics/reports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGa4Realtime: () => request<Ga4RealtimeResponse>('/google/ga4/realtime', { noRetry: true }),
+  getGa4Report: () => request<Ga4ReportResponse>('/google/ga4/report', { noRetry: true }),
+  getGscPerformance: (rowLimit = 100) =>
+    request<GscPerformanceResponse>(
+      `/google/gsc/performance?rowLimit=${encodeURIComponent(String(Math.max(1, Math.min(100, Math.floor(rowLimit)))))}`,
+      { noRetry: true }
+    ),
   proxyUrl: (sessionId: string, targetUrl: string, nonce?: number) => {
     const params = new URLSearchParams({
       sessionId,

@@ -39,6 +39,12 @@ import type {
 } from './src/types.ts';
 import { auditPageSeo, resolveWebsiteInput } from './serverSearch.ts';
 import {
+  GoogleIntegrationError,
+  fetchGa4Realtime,
+  fetchGa4Report,
+  fetchGscPerformance,
+} from './serverGoogle.ts';
+import {
   appendAttributionToUrl,
   applyLeadEventToSession,
   autoQualifyEngagedLeads,
@@ -6886,6 +6892,57 @@ async function startServer() {
     });
     res.setHeader('Cache-Control', payload.ok ? 'public, max-age=900' : 'no-store');
     res.json(payload);
+  });
+
+  function sendGoogleApiError(res: express.Response, err: unknown, fallbackReason: string) {
+    if (err instanceof GoogleIntegrationError) {
+      res.status(err.statusCode).json({
+        ok: false,
+        configured: err.configured,
+        reason: err.message,
+        error: err.message,
+        ...(err.hint ? { hint: err.hint } : {}),
+      });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : fallbackReason;
+    logStructured('error', 'google_api_error', { error: msg });
+    res.status(503).json({
+      ok: false,
+      configured: false,
+      reason: fallbackReason,
+      error: msg,
+    });
+  }
+
+  app.get('/api/google/ga4/realtime', async (_req, res) => {
+    try {
+      const data = await fetchGa4Realtime();
+      res.setHeader('Cache-Control', 'private, max-age=20');
+      res.json(data);
+    } catch (err) {
+      sendGoogleApiError(res, err, 'Failed to load GA4 realtime report.');
+    }
+  });
+
+  app.get('/api/google/ga4/report', async (_req, res) => {
+    try {
+      const data = await fetchGa4Report();
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.json(data);
+    } catch (err) {
+      sendGoogleApiError(res, err, 'Failed to load GA4 28-day report.');
+    }
+  });
+
+  app.get('/api/google/gsc/performance', async (req, res) => {
+    try {
+      const data = await fetchGscPerformance(req.query.rowLimit);
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.json(data);
+    } catch (err) {
+      sendGoogleApiError(res, err, 'Failed to load Search Console performance report.');
+    }
   });
 
   app.get(['/phone-lab', '/phone-lab/'], (_req, res) => {
