@@ -842,6 +842,31 @@ export interface GoogleApiErrorResponse {
   reason: string;
   error: string;
   hint?: string;
+  missingEnvVars?: string[];
+  validationErrors?: string[];
+}
+
+export interface GoogleEndpointLastError {
+  status: number;
+  message: string;
+  at: number;
+}
+
+export interface GoogleStatusResponse {
+  ok: true;
+  configured: boolean;
+  ga4Configured: boolean;
+  gscConfigured: boolean;
+  missingEnvVars: string[];
+  validationErrors: string[];
+  ga4PropertyId: string | null;
+  gscSiteUrl: string | null;
+  serviceAccountEmail: string | null;
+  lastError: {
+    realtime: GoogleEndpointLastError | null;
+    report: GoogleEndpointLastError | null;
+    gsc: GoogleEndpointLastError | null;
+  };
 }
 
 export interface Ga4DimensionRow {

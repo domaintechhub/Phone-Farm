@@ -229,6 +229,111 @@
     .cmd-status.ok { color: #047857; }
     .cmd-status.err { color: #b91c1c; }
 
+    /* Broadcast Name / Link Bar (Instant across 1,000+ phones) */
+    .open-all-bar {
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .open-all-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .open-all-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .open-all-hint {
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+    }
+    .open-all-hint.ok { color: #047857; }
+    .open-all-hint.err { color: #b91c1c; }
+    .open-all-form {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .open-all-input-wrap {
+      position: relative;
+      flex: 1 1 280px;
+      min-width: 0;
+    }
+    .open-all-input {
+      width: 100%;
+      height: 44px;
+      padding: 0 72px 0 38px;
+      border-radius: 12px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: var(--text);
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .open-all-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+    }
+    .open-all-clear {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .open-all-clear:hover { background: #f1f5f9; color: var(--text); }
+    .open-all-select {
+      height: 44px;
+      padding: 0 11px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+    }
+    .open-all-select:focus { border-color: var(--accent); }
+    .open-all-paste {
+      height: 44px;
+      padding: 0 13px;
+      border-radius: 12px;
+    }
+    .open-all-submit {
+      height: 44px;
+      padding: 0 18px;
+      border-radius: 12px;
+      background: #0f172a;
+      border-color: #0f172a;
+      color: #ffffff;
+    }
+    .open-all-submit:hover { background: #1e293b; border-color: #1e293b; }
+    .open-all-note {
+      margin-top: 7px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
     /* Fleet Toolbar (Pagination, Filter, Bulk Controls) */
     .fleet-bar {
       display: flex;
@@ -2145,13 +2250,65 @@
         <button id="add50Btn" type="button" class="btn" title="Add 50 mixed iPhone & Android phones">+50</button>
         <button id="add100Btn" type="button" class="btn" title="Add 100 mixed iPhone & Android phones">+100</button>
         <button id="add500Btn" type="button" class="btn" title="Add 500 mixed iPhone & Android phones">+500</button>
+        <button id="add1000Btn" type="button" class="btn" title="Add 1,000 mixed iPhone & Android phones">+1000</button>
         <button id="resetAllBtn" type="button" class="btn">Reset states</button>
       </div>
     </div>
   </header>
 
   <main class="page">
-    <section class="command-panel" aria-label="Broadcast command bar">
+    <section class="command-panel" aria-label="Open on all phones and command bar">
+      <div class="open-all-bar">
+        <div class="open-all-head">
+          <div class="open-all-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <span>Open a name or link on all phones</span>
+          </div>
+          <div id="broadcastHint" class="open-all-hint" role="status" aria-live="polite">
+            Auto-detects YouTube videos, searches, and links.
+          </div>
+        </div>
+        <form id="broadcastForm" class="open-all-form">
+          <div class="open-all-input-wrap">
+            <span class="command-input-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+            </span>
+            <input
+              id="broadcastInput"
+              class="open-all-input"
+              type="text"
+              placeholder="Paste a YouTube link, search name (e.g. third place coffee), or any website URL..."
+              autocomplete="off"
+              aria-label="Paste name or link to open on all phones"
+            />
+            <button id="broadcastClearBtn" type="button" class="open-all-clear" hidden>Clear</button>
+          </div>
+          <select id="broadcastTarget" class="open-all-select" aria-label="Target app">
+            <option value="auto">Auto detect</option>
+            <option value="youtube">YouTube</option>
+            <option value="browser">Browser</option>
+            <option value="tiktok">TikTok</option>
+            <option value="instagram">Instagram</option>
+            <option value="music">Music</option>
+            <option value="maps">Maps</option>
+            <option value="news">News</option>
+            <option value="appstore">App Store</option>
+            <option value="playstore">Play Store</option>
+          </select>
+          <button id="broadcastPasteBtn" type="button" class="btn open-all-paste">Paste</button>
+          <button id="broadcastSubmitBtn" type="submit" class="btn open-all-submit">Open on all</button>
+        </form>
+        <div class="open-all-note">
+          Applies immediately to every phone in the fleet (including unmounted pages) with zero extra memory. Videos open paused to avoid overlapping audio.
+        </div>
+      </div>
+
       <form id="commandForm" class="command-form">
         <div class="command-input-wrap">
           <span class="command-input-icon" aria-hidden="true">
@@ -2164,7 +2321,7 @@
             id="commandInput"
             class="command-input"
             type="text"
-            placeholder="open weather, open tiktok, open app store, open play store, phone 2 android, home..."
+            placeholder="open youtube, yt lo-fi beats, add 1000, phone 2 android, home..."
             autocomplete="off"
             aria-label="Phone command input"
           />
@@ -2216,6 +2373,7 @@
     (function () {
       const STORAGE_PREFIX = 'phone_lab_v3_';
       const PHONE_LIST_KEY = 'phone_lab_v3_roster';
+      const BROADCAST_KEY = 'phone_lab_v3_broadcast';
       const SVG_NS = 'http://www.w3.org/2000/svg';
 
       const WALLPAPERS = [
@@ -5251,7 +5409,7 @@
                 class: `mini-btn${q.toLowerCase() === c ? ' active' : ''}`,
                 style: q.toLowerCase() === c ? 'background:#fff;color:#0f0f0f;border-color:#fff;' : 'background:#27272a;color:#e4e4e7;border-color:transparent;',
                 text: c[0].toUpperCase() + c.slice(1),
-                onClick: () => { st.query = c; st.selectedId = null; st.selectedVideo = null; searchInput.value = c; saveState(phone); draw(false); },
+                onClick: () => { st.query = c; st.selectedId = null; st.selectedVideo = null; st.broadcastPaused = false; searchInput.value = c; saveState(phone); draw(false); },
               })
             )),
             el('div', { style: 'padding:12px;' }, el('div', { class: 'state-box', text: 'Loading videos...' }))
@@ -5323,7 +5481,7 @@
               targetContainer.append(
                 el('div', {
                   style: 'margin-bottom:14px;cursor:pointer;',
-                  onClick: () => { st.selectedId = v.id; st.selectedVideo = v; saveState(phone); draw(false); },
+                  onClick: () => { st.selectedId = v.id; st.selectedVideo = v; st.broadcastPaused = false; saveState(phone); draw(false); },
                 }, [
                   thumb,
                   el('div', { style: 'display:flex;gap:9px;padding:8px 11px 0;align-items:flex-start;' }, [
@@ -5355,8 +5513,9 @@
 
               const active = (st.selectedId && (list.find((v) => v.id === st.selectedId) || (st.selectedVideo?.id === st.selectedId ? st.selectedVideo : { id: st.selectedId, title: 'YouTube Video', channel: 'YouTube', views: '', published: '', duration: '' }))) || null;
               if (active && /^[A-Za-z0-9_-]{11}$/.test(active.id)) {
+                const shouldAutoplay = st.broadcastPaused ? 0 : 1;
                 const player = el('iframe', {
-                  src: `https://www.youtube-nocookie.com/embed/${active.id}?autoplay=1&rel=0&playsinline=1&modestbranding=1`,
+                  src: `https://www.youtube-nocookie.com/embed/${active.id}?autoplay=${shouldAutoplay}&rel=0&playsinline=1&modestbranding=1`,
                   allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen',
                   allowfullscreen: '',
                   title: active.title || 'YouTube Player',
@@ -5366,7 +5525,7 @@
                 body.append(
                   player,
                   el('div', { style: 'padding:10px 12px 6px;border-bottom:1px solid #27272a;margin-bottom:10px;' }, [
-                    el('button', { type: 'button', class: 'mini-btn', style: 'margin-bottom:8px;background:#27272a;color:#fff;border-color:#3f3f46;', text: '← Back to feed', onClick: () => { st.selectedId = null; st.selectedVideo = null; saveState(phone); draw(false); } }),
+                    el('button', { type: 'button', class: 'mini-btn', style: 'margin-bottom:8px;background:#27272a;color:#fff;border-color:#3f3f46;', text: '← Back to feed', onClick: () => { st.selectedId = null; st.selectedVideo = null; st.broadcastPaused = false; saveState(phone); draw(false); } }),
                     el('div', { style: 'font-size:13px;font-weight:700;color:#fff;margin-bottom:3px;line-height:1.3;', text: active.title || 'Playing video' }),
                     el('div', { style: 'font-size:10.5px;color:#a1a1aa;', text: metaParts.join(' · ') }),
                   ])
@@ -6693,10 +6852,77 @@
       const pageJumpInput = document.getElementById('pageJumpInput');
       const pageTotalLabel = document.getElementById('pageTotalLabel');
 
+      let fleetBroadcast = null;
+      try {
+        const rawBc = localStorage.getItem(BROADCAST_KEY);
+        if (rawBc) {
+          const parsedBc = JSON.parse(rawBc);
+          if (parsedBc && typeof parsedBc === 'object' && parsedBc.payload && Number(parsedBc.version) > 0) {
+            fleetBroadcast = parsedBc;
+          }
+        }
+      } catch {}
+
+      function applyBroadcastToState(st, os, payload) {
+        if (!st || !payload) return;
+        const appId = payload.appId === 'browser' ? (os === 'android' ? 'chrome' : 'safari') : payload.appId;
+        if (!appId) return;
+        st.currentApp = appId;
+        if (appId !== 'notes') st.activeNoteId = null;
+        if (appId === 'youtube') {
+          if (!st.youtube || typeof st.youtube !== 'object') st.youtube = { query: 'trending', selectedId: null };
+          if (payload.kind === 'youtube-video' && payload.videoId && /^[A-Za-z0-9_-]{11}$/.test(payload.videoId)) {
+            st.youtube.selectedId = payload.videoId;
+            st.youtube.selectedVideo = {
+              id: payload.videoId,
+              title: payload.label || 'YouTube Video',
+              channel: 'YouTube',
+              views: '',
+              published: '',
+              duration: '',
+            };
+            st.youtube.broadcastPaused = true;
+            if (payload.query) st.youtube.query = payload.query;
+          } else {
+            st.youtube.query = payload.query || 'trending';
+            st.youtube.selectedId = null;
+            st.youtube.selectedVideo = null;
+            st.youtube.broadcastPaused = false;
+          }
+          return;
+        }
+        const safeUrl = safeHttpUrl(payload.url);
+        if (safeUrl) {
+          if (!st.web || typeof st.web !== 'object') st.web = {};
+          st.web[appId] = {
+            url: safeUrl,
+            history: [],
+            mode: 'proxy',
+            view: hasServerProxy ? 'live' : 'lite',
+          };
+        }
+        if (payload.query) {
+          if (appId === 'chrome' && st.chrome) st.chrome.query = payload.query;
+          else if (appId === 'safari' && st.safari) st.safari.query = payload.query;
+          else if (appId === 'bing' && st.bing) st.bing.query = payload.query;
+          else if (appId === 'music' && st.music) st.music.query = payload.query;
+          else if (appId === 'appstore' && st.appstore) st.appstore.query = payload.query;
+          else if (appId === 'playstore' && st.playstore) st.playstore.query = payload.query;
+          else if (appId === 'maps' && st.maps) st.maps.name = payload.query;
+        }
+      }
+
       function ensurePhoneState(phone) {
         if (!phone.state) {
           phone.state = loadState(phone.id, phone.num, phone.os);
           phone.os = phone.state.os || phone.os || 'ios';
+          if (fleetBroadcast && fleetBroadcast.payload && (phone.appliedBroadcastVersion || 0) < fleetBroadcast.version) {
+            applyBroadcastToState(phone.state, phone.os, fleetBroadcast.payload);
+            phone.appliedBroadcastVersion = fleetBroadcast.version;
+          }
+        } else if (fleetBroadcast && fleetBroadcast.payload && (phone.appliedBroadcastVersion || 0) < fleetBroadcast.version) {
+          applyBroadcastToState(phone.state, phone.os, fleetBroadcast.payload);
+          phone.appliedBroadcastVersion = fleetBroadcast.version;
         }
         return phone.state;
       }
@@ -6875,6 +7101,7 @@
         }
         st.currentApp = nextId;
         if (nextId !== 'notes') st.activeNoteId = null;
+        if (fleetBroadcast) phone.appliedBroadcastVersion = fleetBroadcast.version;
         saveState(phone);
         if (phone.mounted) renderAppContent(phone, true);
         return app ? app.name : 'Home';
@@ -6937,6 +7164,7 @@
           lastAlarmMinute: '',
           mounted: false,
           dirty: false,
+          appliedBroadcastVersion: 0,
           statusTimeEl: null,
           statusBarEl: null,
           viewportEl: null,
@@ -7111,6 +7339,10 @@
         if (pagePrevBtn) pagePrevBtn.disabled = fleetState.page <= 1;
         if (pageNextBtn) pageNextBtn.disabled = fleetState.page >= pages;
         if (clearExtrasBtn) clearExtrasBtn.disabled = phones.length <= 3;
+        const submitBtn = document.getElementById('broadcastSubmitBtn');
+        if (submitBtn) {
+          submitBtn.textContent = `Open on all (${phones.length.toLocaleString()})`;
+        }
       }
 
       function renderVisiblePage() {
@@ -7143,6 +7375,201 @@
         phonesGridEl.replaceChildren(frag);
         updateFleetSummary(filtered, startIdx, endIdx, totalPages);
         syncFastTicker();
+      }
+
+      /* -------- Broadcast Paste / Search / Link Bar -------- */
+      const broadcastForm = document.getElementById('broadcastForm');
+      const broadcastInput = document.getElementById('broadcastInput');
+      const broadcastTargetEl = document.getElementById('broadcastTarget');
+      const broadcastPasteBtn = document.getElementById('broadcastPasteBtn');
+      const broadcastClearBtn = document.getElementById('broadcastClearBtn');
+      const broadcastHintEl = document.getElementById('broadcastHint');
+
+      const BROADCAST_SEARCH_APPS = new Set([
+        'youtube', 'tiktok', 'instagram', 'linkedin', 'facebook',
+        'music', 'maps', 'news', 'appstore', 'playstore', 'chrome', 'safari', 'bing',
+      ]);
+
+      function detectHostApp(urlStr) {
+        try {
+          const host = new URL(urlStr).hostname.toLowerCase();
+          if (host === 'youtu.be' || host.endsWith('youtube.com')) return 'youtube';
+          if (host.endsWith('tiktok.com')) return 'tiktok';
+          if (host.endsWith('instagram.com')) return 'instagram';
+          if (host.endsWith('linkedin.com')) return 'linkedin';
+          if (host.endsWith('facebook.com')) return 'facebook';
+          if (host === 'apps.apple.com') return 'appstore';
+          if (host === 'play.google.com') return 'playstore';
+          if (host === 'music.apple.com') return 'music';
+          if (host === 'maps.google.com') return 'maps';
+          if (host === 'news.google.com') return 'news';
+        } catch {}
+        return null;
+      }
+
+      function inferAutoSearchApp() {
+        const firstMounted = mountedPhones[0];
+        const cur = firstMounted?.state?.currentApp || '';
+        if (cur && BROADCAST_SEARCH_APPS.has(cur)) {
+          if (cur === 'chrome' || cur === 'safari' || cur === 'bing') return 'browser';
+          return cur;
+        }
+        return 'youtube';
+      }
+
+      function parseBroadcastTarget(rawInput, targetMode) {
+        const trimmed = String(rawInput || '').trim();
+        if (!trimmed) return { error: 'Paste a name or link first.' };
+        if (/^(?:javascript|data|vbscript|file):/i.test(trimmed)) {
+          return { error: 'Only http:// and https:// links are allowed.' };
+        }
+
+        const mode = targetMode || 'auto';
+        const hasScheme = /^https?:\/\//i.test(trimmed);
+        const looksLikeDomain = !trimmed.includes(' ') && /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(trimmed);
+        const candidateUrl = hasScheme
+          ? safeHttpUrl(trimmed)
+          : looksLikeDomain
+            ? safeHttpUrl(`https://${trimmed}`)
+            : '';
+
+        if (candidateUrl) {
+          const ytId = extractYouTubeVideoId(candidateUrl);
+          if (ytId) {
+            return {
+              kind: 'youtube-video',
+              appId: 'youtube',
+              videoId: ytId,
+              url: candidateUrl,
+              label: `YouTube video ${ytId}`,
+            };
+          }
+          const hostApp = detectHostApp(candidateUrl);
+          if (hostApp === 'youtube') {
+            let ytQuery = '';
+            try {
+              const u = new URL(candidateUrl);
+              ytQuery = (u.searchParams.get('search_query') || '').trim();
+              if (!ytQuery) {
+                const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
+                if (seg && !['results', 'watch', 'feed', 'shorts', 'channel', 'c', 'user'].includes(seg.toLowerCase())) {
+                  ytQuery = decodeURIComponent(seg.replace(/^@/, ''));
+                } else if (seg && (seg.toLowerCase() === 'channel' || seg.toLowerCase() === 'c' || seg.toLowerCase() === 'user')) {
+                  ytQuery = decodeURIComponent(u.pathname.split('/')[2] || '');
+                }
+              }
+            } catch {}
+            const q = ytQuery || 'trending';
+            return {
+              kind: 'youtube-search',
+              appId: 'youtube',
+              query: q,
+              url: candidateUrl,
+              label: `YouTube search "${q}"`,
+            };
+          }
+
+          const appId = mode !== 'auto' ? mode : (hostApp || 'browser');
+          let shortHost = candidateUrl;
+          try { shortHost = new URL(candidateUrl).hostname.replace(/^www\./i, ''); } catch {}
+          const appName = appId === 'browser' ? 'Browser' : (getAppById(appId)?.name || appId);
+          return {
+            kind: 'url',
+            appId,
+            url: candidateUrl,
+            label: `${appName} → ${shortHost}`,
+          };
+        }
+
+        // Plain text search name
+        const appId = mode === 'auto' ? inferAutoSearchApp() : mode;
+        if (appId === 'youtube') {
+          return {
+            kind: 'youtube-search',
+            appId: 'youtube',
+            query: trimmed,
+            label: `YouTube search "${trimmed}"`,
+          };
+        }
+        const searchCfg = appId === 'browser' ? REAL_APP_SITES.chrome : REAL_APP_SITES[appId];
+        const searchUrl = searchCfg && searchCfg.search
+          ? searchCfg.search(trimmed)
+          : `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+        const appName = appId === 'browser' ? 'Browser' : (getAppById(appId)?.name || appId);
+        return {
+          kind: 'search',
+          appId,
+          query: trimmed,
+          url: searchUrl,
+          label: `${appName} search "${trimmed}"`,
+        };
+      }
+
+      function updateBroadcastHint() {
+        if (!broadcastHintEl || !broadcastInput) return;
+        const val = broadcastInput.value.trim();
+        if (broadcastClearBtn) broadcastClearBtn.hidden = !val;
+        if (!val) {
+          const autoApp = broadcastTargetEl?.value === 'auto'
+            ? inferAutoSearchApp()
+            : (broadcastTargetEl?.value || 'youtube');
+          const appLabel = autoApp === 'browser' ? 'Browser' : (getAppById(autoApp)?.name || autoApp);
+          broadcastHintEl.textContent = `Ready · plain text opens ${appLabel}; links auto-detect.`;
+          broadcastHintEl.className = 'open-all-hint';
+          return;
+        }
+        const parsed = parseBroadcastTarget(val, broadcastTargetEl?.value || 'auto');
+        if (parsed.error) {
+          broadcastHintEl.textContent = parsed.error;
+          broadcastHintEl.className = 'open-all-hint err';
+        } else {
+          broadcastHintEl.textContent = `Will open: ${parsed.label}`;
+          broadcastHintEl.className = 'open-all-hint ok';
+        }
+      }
+
+      function broadcastOpenAll(rawInput, targetMode) {
+        const parsed = parseBroadcastTarget(rawInput, targetMode || 'auto');
+        if (parsed.error) {
+          if (broadcastHintEl) {
+            broadcastHintEl.textContent = parsed.error;
+            broadcastHintEl.className = 'open-all-hint err';
+          }
+          setStatus(parsed.error, 'err');
+          return false;
+        }
+        const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+        const nextVersion = (fleetBroadcast?.version || 0) + 1;
+        fleetBroadcast = {
+          version: nextVersion,
+          payload: parsed,
+          at: Date.now(),
+        };
+        try {
+          localStorage.setItem(BROADCAST_KEY, JSON.stringify(fleetBroadcast));
+        } catch {}
+
+        // Update already-loaded phone objects in memory; unmounted phones apply lazily when opened
+        for (let i = 0; i < phones.length; i++) {
+          const p = phones[i];
+          if (p.state) {
+            applyBroadcastToState(p.state, p.os, parsed);
+            p.appliedBroadcastVersion = nextVersion;
+          }
+        }
+        // Re-render only currently mounted phones on screen
+        for (let i = 0; i < mountedPhones.length; i++) {
+          renderAppContent(mountedPhones[i], false);
+        }
+        updateFleetSummary();
+        const elapsed = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0));
+        const msg = `Opened ${parsed.label} on all ${phones.length.toLocaleString()} phone${phones.length === 1 ? '' : 's'} in ${elapsed}ms.`;
+        if (broadcastHintEl) {
+          broadcastHintEl.textContent = msg;
+          broadcastHintEl.className = 'open-all-hint ok';
+        }
+        setStatus(msg, 'ok');
+        return true;
       }
 
       /* -------- Command Bar -------- */
@@ -7301,9 +7728,64 @@
 
         const openMatch = lower.match(/^(?:open|launch|start|show)\s+(.+)$/i);
         const appToken = openMatch ? openMatch[1].trim() : lower;
+        const ytSearchMatch = rest.match(/^(?:(?:open|search)\s+)?(?:youtube|yt)\s+(.+)$/i);
+        if (ytSearchMatch) {
+          const q = ytSearchMatch[1].trim();
+          if (targets.length === phones.length) {
+            broadcastOpenAll(q, 'youtube');
+          } else {
+            const payload = parseBroadcastTarget(q, 'youtube');
+            targets.forEach((p) => {
+              const st = ensurePhoneState(p);
+              applyBroadcastToState(st, p.os, payload);
+              if (fleetBroadcast) p.appliedBroadcastVersion = fleetBroadcast.version;
+              saveState(p);
+              if (p.mounted) renderAppContent(p, false);
+            });
+            setStatus(`Opened ${payload.label} on ${targetLabel}`, 'ok');
+          }
+          return;
+        }
+        const searchCmdMatch = rest.match(/^(?:search|find)\s+(.+)$/i);
+        if (searchCmdMatch) {
+          const q = searchCmdMatch[1].trim();
+          if (targets.length === phones.length) {
+            broadcastOpenAll(q, 'auto');
+          } else {
+            const payload = parseBroadcastTarget(q, 'auto');
+            if (payload.error) { setStatus(payload.error, 'err'); return; }
+            targets.forEach((p) => {
+              const st = ensurePhoneState(p);
+              applyBroadcastToState(st, p.os, payload);
+              if (fleetBroadcast) p.appliedBroadcastVersion = fleetBroadcast.version;
+              saveState(p);
+              if (p.mounted) renderAppContent(p, false);
+            });
+            setStatus(`Opened ${payload.label} on ${targetLabel}`, 'ok');
+          }
+          return;
+        }
+        if (/^https?:\/\//i.test(rest) || (!rest.includes(' ') && /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(rest))) {
+          if (targets.length === phones.length) {
+            broadcastOpenAll(rest, 'auto');
+          } else {
+            const payload = parseBroadcastTarget(rest, 'auto');
+            if (payload.error) { setStatus(payload.error, 'err'); return; }
+            targets.forEach((p) => {
+              const st = ensurePhoneState(p);
+              applyBroadcastToState(st, p.os, payload);
+              if (fleetBroadcast) p.appliedBroadcastVersion = fleetBroadcast.version;
+              saveState(p);
+              if (p.mounted) renderAppContent(p, false);
+            });
+            setStatus(`Opened ${payload.label} on ${targetLabel}`, 'ok');
+          }
+          return;
+        }
         const app = resolveApp(appToken);
         if (app) {
           targets.forEach((p) => show(p, app.id));
+          updateBroadcastHint();
           setStatus(`Ran show(phone, "${app.id}") → ${app.name} on ${targetLabel}`, 'ok');
           return;
         }
@@ -7348,11 +7830,45 @@
         }
       });
 
+      if (broadcastForm && broadcastInput) {
+        broadcastForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          broadcastOpenAll(broadcastInput.value, broadcastTargetEl?.value || 'auto');
+        });
+        broadcastInput.addEventListener('input', updateBroadcastHint);
+        if (broadcastTargetEl) broadcastTargetEl.addEventListener('change', updateBroadcastHint);
+        if (broadcastClearBtn) {
+          broadcastClearBtn.addEventListener('click', () => {
+            broadcastInput.value = '';
+            updateBroadcastHint();
+            broadcastInput.focus();
+          });
+        }
+        if (broadcastPasteBtn) {
+          broadcastPasteBtn.addEventListener('click', async () => {
+            try {
+              const clip = await navigator.clipboard.readText();
+              if (clip && clip.trim()) {
+                broadcastInput.value = clip.trim();
+                updateBroadcastHint();
+                broadcastOpenAll(clip.trim(), broadcastTargetEl?.value || 'auto');
+                return;
+              }
+            } catch {}
+            broadcastInput.focus();
+            setStatus('Press Ctrl+V / Cmd+V in the box above to paste.', '');
+          });
+        }
+        updateBroadcastHint();
+      }
+
       document.getElementById('addIphoneBtn').addEventListener('click', () => addPhonesBulk(1, 'ios'));
       document.getElementById('addAndroidBtn').addEventListener('click', () => addPhonesBulk(1, 'android'));
       document.getElementById('add50Btn').addEventListener('click', () => addPhonesBulk(50, 'mixed'));
       document.getElementById('add100Btn').addEventListener('click', () => addPhonesBulk(100, 'mixed'));
       document.getElementById('add500Btn').addEventListener('click', () => addPhonesBulk(500, 'mixed'));
+      const add1000Btn = document.getElementById('add1000Btn');
+      if (add1000Btn) add1000Btn.addEventListener('click', () => addPhonesBulk(1000, 'mixed'));
       if (clearExtrasBtn) clearExtrasBtn.addEventListener('click', clearExtraPhones);
 
       if (fleetSearchEl) {
@@ -7419,14 +7935,18 @@
         inFlight.clear();
         storageQuotaHit = false;
         dirtyPhones.clear();
+        fleetBroadcast = null;
+        try { localStorage.removeItem(BROADCAST_KEY); } catch {}
         for (let i = 0; i < phones.length; i++) {
           const p = phones[i];
           p.state = null;
           p.history = [];
           p.dirty = false;
+          p.appliedBroadcastVersion = 0;
           try { localStorage.removeItem(STORAGE_PREFIX + p.id); } catch {}
         }
         renderVisiblePage();
+        updateBroadcastHint();
         setStatus(`Reset saved state and cleared cache on all ${phones.length} phones.`, 'ok');
       });
 

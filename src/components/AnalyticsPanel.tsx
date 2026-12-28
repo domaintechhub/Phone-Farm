@@ -820,7 +820,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 mb-1">
                   <span className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 border border-neutral-200 dark:border-neutral-700">
-                    Demo / local viewport telemetry only
+                    Simulated local viewport telemetry (does not affect GA4)
                   </span>
                   {simulatedCount > 0 && (
                     <span className="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
@@ -834,7 +834,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
                   )}
                   {openViewportsCount === 0 && (
                     <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300">
-                      No active fleet
+                      No devices yet — add a device
                     </span>
                   )}
                 </div>

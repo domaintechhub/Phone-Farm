@@ -16,6 +16,7 @@ import type {
   Ga4RealtimeResponse,
   Ga4ReportResponse,
   GoogleApiErrorResponse,
+  GoogleStatusResponse,
   GscPerformanceResponse,
   HeartbeatBatchItem,
   HeartbeatLeadEventInput,
@@ -132,9 +133,12 @@ async function request<T>(
         await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
         continue;
       }
-      throw networkErr instanceof Error
-        ? networkErr
-        : new Error('Unable to reach server — please retry.');
+      const target = apiPrefix();
+      const baseMsg =
+        networkErr instanceof Error && networkErr.message && networkErr.message !== 'Failed to fetch'
+          ? networkErr.message
+          : `Unable to reach backend (${target}). Check that the Render server is running and PHONEFARM_ALLOWED_ORIGIN allows ${typeof window !== 'undefined' ? window.location.origin : 'this origin'}.`;
+      throw new Error(baseMsg);
     }
 
     if (
@@ -525,6 +529,7 @@ const remoteApi = {
     }),
   deleteScheduledReport: (id: string) =>
     request<{ ok: boolean }>(`/analytics/reports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGoogleStatus: () => request<GoogleStatusResponse>('/google/status', { noRetry: true }),
   getGa4Realtime: () => request<Ga4RealtimeResponse>('/google/ga4/realtime', { noRetry: true }),
   getGa4Report: () => request<Ga4ReportResponse>('/google/ga4/report', { noRetry: true }),
   getGscPerformance: (rowLimit = 100) =>
@@ -554,12 +559,31 @@ function getLocalBackend() {
   return localBackendPromise;
 }
 
+const googleNeedsBackend = async (): Promise<never> => {
+  const err = new Error(
+    'No PhoneFarm backend URL configured (VITE_API_BASE is empty on GitHub Pages).'
+  ) as Error & { status?: number; payload?: Partial<GoogleApiErrorResponse> };
+  err.status = 503;
+  err.payload = {
+    ok: false,
+    configured: false,
+    reason: 'Backend URL not configured in this static site.',
+    error: 'Backend URL not configured in this static site.',
+    hint: 'Set VITE_API_BASE to your Render backend URL when building GitHub Pages, or enter it in Bridge settings.',
+  };
+  throw err;
+};
+
 const staticOverrides: Partial<typeof remoteApi> = {
   syncSessionStorage: async (_id: string, _payload: ProxyStorageSyncPayload) => ({ ok: true }),
   aiStatus: async () => ({ active: false, instruction: '', startedAt: 0, activeDeviceIds: [] }),
   aiStart: unavailable('Auto Browse'),
   aiStop: async (_payload?: { sessionIds?: string[] }) => ({ ok: true, active: false }),
   aiBrowseStep: unavailable('Auto Browse'),
+  getGoogleStatus: googleNeedsBackend,
+  getGa4Realtime: googleNeedsBackend,
+  getGa4Report: googleNeedsBackend,
+  getGscPerformance: googleNeedsBackend,
   proxyUrl: (_sessionId: string, targetUrl: string) => targetUrl,
 };
 

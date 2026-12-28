@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   formatGa4Date,
+  getGoogleConfigStatus,
   mapGa4RealtimeResponse,
   mapGa4ReportResponse,
   mapGscPerformanceResponse,
@@ -9,6 +10,7 @@ import {
   validateGscSiteUrl,
   GoogleIntegrationError,
 } from '../serverGoogle.ts';
+import { parseAllowedOrigins } from '../serverSecurity.ts';
 
 function runTest(name: string, fn: () => void) {
   try {
@@ -256,6 +258,79 @@ runTest('mapGscPerformanceResponse falls back to query aggregates when totalsRaw
     ctr: 25,
     position: 6,
   });
+});
+
+runTest('getGoogleConfigStatus reports missing env vars cleanly when unset', () => {
+  const prev = {
+    j: process.env.GOOGLE_SERVICE_ACCOUNT_JSON,
+    c: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+    g: process.env.GA4_PROPERTY_ID,
+    s: process.env.GSC_SITE_URL,
+  };
+  try {
+    delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+    delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    delete process.env.GA4_PROPERTY_ID;
+    delete process.env.GSC_SITE_URL;
+    const st = getGoogleConfigStatus();
+    assert.equal(st.ok, true);
+    assert.equal(st.configured, false);
+    assert.equal(st.ga4Configured, false);
+    assert.equal(st.gscConfigured, false);
+    assert.equal(st.serviceAccountEmail, null);
+    assert.deepEqual(st.missingEnvVars, ['GOOGLE_SERVICE_ACCOUNT_JSON', 'GA4_PROPERTY_ID', 'GSC_SITE_URL']);
+  } finally {
+    if (prev.j !== undefined) process.env.GOOGLE_SERVICE_ACCOUNT_JSON = prev.j;
+    if (prev.c !== undefined) process.env.GOOGLE_APPLICATION_CREDENTIALS = prev.c;
+    if (prev.g !== undefined) process.env.GA4_PROPERTY_ID = prev.g;
+    if (prev.s !== undefined) process.env.GSC_SITE_URL = prev.s;
+  }
+});
+
+runTest('getGoogleConfigStatus rejects G- measurement ID and never leaks private_key', () => {
+  const prev = {
+    j: process.env.GOOGLE_SERVICE_ACCOUNT_JSON,
+    g: process.env.GA4_PROPERTY_ID,
+    s: process.env.GSC_SITE_URL,
+  };
+  try {
+    process.env.GOOGLE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      type: 'service_account',
+      client_email: 'reader@demo-project.iam.gserviceaccount.com',
+      private_key: '-----BEGIN PRIVATE KEY-----\\nSUPERSECRET\\n-----END PRIVATE KEY-----\\n',
+    });
+    process.env.GA4_PROPERTY_ID = 'G-MDJCEGSXER';
+    process.env.GSC_SITE_URL = 'https://www.thirdplacecoffee.online/';
+    const st = getGoogleConfigStatus();
+    assert.equal(st.configured, false);
+    assert.equal(st.ga4Configured, false);
+    assert.equal(st.gscConfigured, true);
+    assert.equal(st.serviceAccountEmail, 'reader@demo-project.iam.gserviceaccount.com');
+    assert.equal(st.validationErrors.some((e) => /Measurement ID/i.test(e)), true);
+    assert.equal(JSON.stringify(st).includes('SUPERSECRET'), false);
+
+    process.env.GA4_PROPERTY_ID = '123456789';
+    const okSt = getGoogleConfigStatus();
+    assert.equal(okSt.configured, true);
+    assert.equal(okSt.ga4Configured, true);
+    assert.equal(okSt.gscConfigured, true);
+    assert.equal(okSt.ga4PropertyId, '123456789');
+  } finally {
+    if (prev.j !== undefined) process.env.GOOGLE_SERVICE_ACCOUNT_JSON = prev.j;
+    else delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+    if (prev.g !== undefined) process.env.GA4_PROPERTY_ID = prev.g;
+    else delete process.env.GA4_PROPERTY_ID;
+    if (prev.s !== undefined) process.env.GSC_SITE_URL = prev.s;
+    else delete process.env.GSC_SITE_URL;
+  }
+});
+
+runTest('parseAllowedOrigins parses comma-separated allowlist and ignores invalid entries', () => {
+  assert.deepEqual(
+    parseAllowedOrigins('https://domaintechhub.github.io, http://localhost:5173/, invalid-url'),
+    ['https://domaintechhub.github.io', 'http://localhost:5173']
+  );
+  assert.deepEqual(parseAllowedOrigins(''), []);
 });
 
 console.log('All Google API mapper & validator tests passed.');

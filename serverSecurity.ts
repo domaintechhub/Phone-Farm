@@ -218,14 +218,27 @@ export function requireRole(minRole: AuthRole): express.RequestHandler {
   };
 }
 
-export function csrfProtectionMiddleware(allowedOrigin?: string): express.RequestHandler {
-  const configuredOrigins = new Set<string>();
-  for (const raw of [allowedOrigin, process.env.APP_URL, process.env.SHARED_APP_URL]) {
-    if (!raw) continue;
+export function parseAllowedOrigins(raw?: string): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
     try {
-      configuredOrigins.add(new URL(raw.trim()).origin.toLowerCase());
+      const origin = new URL(trimmed).origin.toLowerCase();
+      if (!out.includes(origin)) out.push(origin);
     } catch {
-      // ignore invalid URL
+      // ignore invalid origin entry
+    }
+  }
+  return out;
+}
+
+export function csrfProtectionMiddleware(allowedOrigin?: string): express.RequestHandler {
+  const configuredOrigins = new Set<string>(parseAllowedOrigins(allowedOrigin));
+  for (const raw of [process.env.APP_URL, process.env.SHARED_APP_URL]) {
+    for (const origin of parseAllowedOrigins(raw)) {
+      configuredOrigins.add(origin);
     }
   }
 

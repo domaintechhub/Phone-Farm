@@ -2852,11 +2852,11 @@ export default function App() {
                 <Smartphone className="w-6 h-6" />
               </div>
               <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-neutral-50">
-                {effectiveDeviceCount === 0 ? 'Launch your device workspace' : 'No matching devices'}
+                {effectiveDeviceCount === 0 ? 'No devices yet — add a device' : 'No matching devices'}
               </h1>
               <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1.5 mb-6 leading-relaxed">
                 {effectiveDeviceCount === 0
-                  ? 'Start with 3 simulated iOS & Android demo devices (clearly labeled Simulated with seeded metrics), configure a custom fleet, or import a saved JSON preset.'
+                  ? 'Add a device or launch 3 simulated demo devices (clearly labeled Simulated — simulated viewports do not send real Google Analytics hits; real GA4 traffic only comes from real browsers).'
                   : 'Your current platform, group, or search filter returned no devices.'}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3">
@@ -2876,12 +2876,21 @@ export default function App() {
                 ) : (
                   <button
                     type="button"
+                    onClick={() => setIsAddOpen(true)}
+                    className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors cursor-pointer"
+                  >
+                    Add Device
+                  </button>
+                )}
+                {effectiveDeviceCount === 0 && (
+                  <button
+                    type="button"
                     disabled={launchingDemo}
                     onClick={() => void handleLaunchDemoDevices()}
-                    className="min-h-[44px] px-5 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer inline-flex items-center gap-2"
+                    className="min-h-[44px] px-4 py-2 text-sm font-medium border border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer inline-flex items-center gap-2"
                   >
                     <Sparkles className="w-4 h-4" />
-                    <span>{launchingDemo ? 'Launching demo fleet…' : 'Launch 3 demo devices'}</span>
+                    <span>{launchingDemo ? 'Launching simulated fleet…' : 'Launch 3 simulated'}</span>
                   </button>
                 )}
                 <button
@@ -2891,17 +2900,6 @@ export default function App() {
                 >
                   <Bookmark className="w-4 h-4" />
                   <span>{presets.length > 0 ? 'Presets' : 'Import a preset'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsAddOpen(true)}
-                  className={`min-h-[44px] px-5 py-2 text-sm font-medium rounded-xl transition-colors cursor-pointer ${
-                    effectiveDeviceCount === 0
-                      ? 'border border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                      : 'text-white bg-blue-600 hover:bg-blue-700'
-                  }`}
-                >
-                  Add phone
                 </button>
               </div>
             </div>

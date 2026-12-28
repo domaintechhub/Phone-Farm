@@ -43,6 +43,7 @@ import {
   fetchGa4Realtime,
   fetchGa4Report,
   fetchGscPerformance,
+  getGoogleConfigStatus,
 } from './serverGoogle.ts';
 import {
   appendAttributionToUrl,
@@ -80,6 +81,7 @@ import {
   csrfProtectionMiddleware,
   isSafeExternalHttpUrl,
   logStructured,
+  parseAllowedOrigins,
   redactProxyUrl,
   requireRole,
   resolveAuthRole,
@@ -2891,11 +2893,20 @@ async function startServer() {
       }
       sessions.set(id, s);
     }
+    logStructured('info', 'sessions_restored', { count: persisted.length });
+  } else {
+    logStructured('info', 'sessions_restored', { count: 0 });
   }
 
   const app = express();
   app.set('trust proxy', 1);
-  const allowedOrigin = process.env.PHONEFARM_ALLOWED_ORIGIN;
+  const allowedOriginRaw = process.env.PHONEFARM_ALLOWED_ORIGIN || '';
+  const allowedOriginSet = new Set<string>(parseAllowedOrigins(allowedOriginRaw));
+  // Always allow local Vite dev origin in non-production environments
+  if (process.env.NODE_ENV !== 'production') {
+    allowedOriginSet.add('http://localhost:5173');
+    allowedOriginSet.add('http://127.0.0.1:5173');
+  }
 
   // Lightweight gzip compression for JSON/text responses
   app.use((req, res, next) => {
@@ -2944,8 +2955,19 @@ async function startServer() {
 
   app.use('/api', (req, res, next) => {
     res.vary('Origin');
-    if (allowedOrigin && req.get('Origin') === allowedOrigin) {
-      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    const reqOrigin = (req.get('Origin') || '').trim();
+    let canonicalOrigin = '';
+    if (reqOrigin) {
+      try {
+        canonicalOrigin = new URL(reqOrigin).origin.toLowerCase();
+      } catch {
+        canonicalOrigin = '';
+      }
+    }
+    const isAllowed = Boolean(canonicalOrigin && allowedOriginSet.has(canonicalOrigin));
+    if (isAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
@@ -2962,7 +2984,7 @@ async function startServer() {
     next();
   });
 
-  app.use('/api', csrfProtectionMiddleware(allowedOrigin));
+  app.use('/api', csrfProtectionMiddleware(Array.from(allowedOriginSet).join(',')));
   app.use(express.json({ limit: '4mb' }));
 
   const outboundLimiter = createRateLimiter({ windowMs: 60_000, max: 120 });
@@ -3400,7 +3422,7 @@ async function startServer() {
     res.json({ models: DEVICE_MODELS });
   });
 
-  app.get('/api/sessions', (req, res) => {
+  const listDevicesHandler: express.RequestHandler = (req, res) => {
     const rawPlatform = typeof req.query.platform === 'string' ? req.query.platform : 'all';
     const platformFilter: 'all' | DevicePlatform =
       rawPlatform === 'ios' ? 'ios' : rawPlatform === 'android' ? 'android' : 'all';
@@ -3460,7 +3482,9 @@ async function startServer() {
       offset: start,
       limit: effectiveLimit,
     });
-  });
+  };
+  app.get('/api/sessions', listDevicesHandler);
+  app.get('/api/devices', listDevicesHandler);
 
   app.get('/api/realtime/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -6902,6 +6926,8 @@ async function startServer() {
         reason: err.message,
         error: err.message,
         ...(err.hint ? { hint: err.hint } : {}),
+        ...(err.missingEnvVars?.length ? { missingEnvVars: err.missingEnvVars } : {}),
+        ...(err.validationErrors?.length ? { validationErrors: err.validationErrors } : {}),
       });
       return;
     }
@@ -6914,6 +6940,11 @@ async function startServer() {
       error: msg,
     });
   }
+
+  app.get('/api/google/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getGoogleConfigStatus());
+  });
 
   app.get('/api/google/ga4/realtime', async (_req, res) => {
     try {

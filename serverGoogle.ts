@@ -6,6 +6,8 @@ import type {
   Ga4DimensionRow,
   Ga4RealtimeResponse,
   Ga4ReportResponse,
+  GoogleEndpointLastError,
+  GoogleStatusResponse,
   GscBreakdownRow,
   GscPerformanceResponse,
 } from './src/types.ts';
@@ -31,13 +33,24 @@ export class GoogleIntegrationError extends Error {
   readonly statusCode: number;
   readonly configured: boolean;
   readonly hint?: string;
+  readonly missingEnvVars?: string[];
+  readonly validationErrors?: string[];
 
-  constructor(message: string, statusCode = 503, configured = false, hint?: string) {
+  constructor(
+    message: string,
+    statusCode = 503,
+    configured = false,
+    hint?: string,
+    missingEnvVars?: string[],
+    validationErrors?: string[]
+  ) {
     super(message);
     this.name = 'GoogleIntegrationError';
     this.statusCode = statusCode;
     this.configured = configured;
     this.hint = hint;
+    this.missingEnvVars = missingEnvVars;
+    this.validationErrors = validationErrors;
   }
 }
 
@@ -149,7 +162,8 @@ export function validateGa4PropertyId(raw: string | undefined): string {
       'GA4 property not configured.',
       503,
       false,
-      'Set GA4_PROPERTY_ID to your numeric GA4 Property ID (Admin → Property settings → Property details).'
+      'Set GA4_PROPERTY_ID to your numeric GA4 Property ID (Admin → Property settings → Property details).',
+      ['GA4_PROPERTY_ID']
     );
   }
   if (/^G-/i.test(clean)) {
@@ -157,7 +171,9 @@ export function validateGa4PropertyId(raw: string | undefined): string {
       'GA4_PROPERTY_ID must be your numeric GA4 Property ID, not the G-... Measurement ID.',
       503,
       false,
-      'In Google Analytics, open Admin → Property settings → Property details to copy the numeric Property ID.'
+      'In Google Analytics, open Admin → Property settings → Property details to copy the numeric Property ID.',
+      undefined,
+      ['GA4_PROPERTY_ID']
     );
   }
   if (!/^\d{5,20}$/.test(clean)) {
@@ -165,7 +181,9 @@ export function validateGa4PropertyId(raw: string | undefined): string {
       'GA4_PROPERTY_ID format is invalid (expected digits only).',
       503,
       false,
-      'Copy the numeric Property ID from Google Analytics Admin → Property details.'
+      'Copy the numeric Property ID from Google Analytics Admin → Property details.',
+      undefined,
+      ['GA4_PROPERTY_ID']
     );
   }
   return clean;
@@ -178,7 +196,8 @@ export function validateGscSiteUrl(raw: string | undefined): string {
       'Search Console property not configured.',
       503,
       false,
-      'Set GSC_SITE_URL to your verified property (e.g. https://www.thirdplacecoffee.online/ or sc-domain:thirdplacecoffee.online).'
+      'Set GSC_SITE_URL to your verified property (e.g. https://www.thirdplacecoffee.online/ or sc-domain:thirdplacecoffee.online).',
+      ['GSC_SITE_URL']
     );
   }
   if (clean.startsWith('sc-domain:')) {
@@ -188,7 +207,9 @@ export function validateGscSiteUrl(raw: string | undefined): string {
         'GSC_SITE_URL domain property format is invalid.',
         503,
         false,
-        'Use sc-domain:example.com or a full URL-prefix property like https://www.example.com/.'
+        'Use sc-domain:example.com or a full URL-prefix property like https://www.example.com/.',
+        undefined,
+        ['GSC_SITE_URL']
       );
     }
     return `sc-domain:${domain.toLowerCase()}`;
@@ -204,7 +225,9 @@ export function validateGscSiteUrl(raw: string | undefined): string {
       'GSC_SITE_URL must be an http(s) URL-prefix property or sc-domain: property.',
       503,
       false,
-      'Example: https://www.thirdplacecoffee.online/ or sc-domain:thirdplacecoffee.online'
+      'Example: https://www.thirdplacecoffee.online/ or sc-domain:thirdplacecoffee.online',
+      undefined,
+      ['GSC_SITE_URL']
     );
   }
 }
@@ -220,7 +243,8 @@ export function loadServiceAccountCredentials(): ServiceAccountCredentials {
       'Google service account credentials not configured.',
       503,
       false,
-      'Set GOOGLE_SERVICE_ACCOUNT_JSON (recommended for hosted environments) or GOOGLE_APPLICATION_CREDENTIALS on the server.'
+      'Set GOOGLE_SERVICE_ACCOUNT_JSON (recommended for Render/hosted environments) or GOOGLE_APPLICATION_CREDENTIALS on the server.',
+      ['GOOGLE_SERVICE_ACCOUNT_JSON']
     );
   }
   const resolved = path.resolve(credPath);
@@ -236,7 +260,8 @@ export function loadServiceAccountCredentials(): ServiceAccountCredentials {
       'Could not read GOOGLE_APPLICATION_CREDENTIALS file on the server.',
       503,
       false,
-      'Verify the file exists and is readable, or set GOOGLE_SERVICE_ACCOUNT_JSON directly.'
+      'Verify the file exists and is readable, or set GOOGLE_SERVICE_ACCOUNT_JSON directly.',
+      ['GOOGLE_APPLICATION_CREDENTIALS']
     );
   }
   return parseServiceAccountJson(fileContent);
@@ -422,6 +447,94 @@ export function mapGscPerformanceResponse(params: {
 const tokenCache = new Map<string, { accessToken: string; expiresAt: number }>();
 const dataCache = new Map<string, { at: number; data: unknown }>();
 const inFlight = new Map<string, Promise<unknown>>();
+const lastEndpointErrors: {
+  realtime: GoogleEndpointLastError | null;
+  report: GoogleEndpointLastError | null;
+  gsc: GoogleEndpointLastError | null;
+} = {
+  realtime: null,
+  report: null,
+  gsc: null,
+};
+
+function recordEndpointError(slot: 'realtime' | 'report' | 'gsc', err: unknown): void {
+  const status = err instanceof GoogleIntegrationError ? err.statusCode : 503;
+  const rawMsg = err instanceof Error ? err.message : 'Unexpected Google API error.';
+  // Ensure private keys / long payloads never appear in status output
+  const safeMsg = rawMsg.includes('PRIVATE KEY')
+    ? 'Invalid service account private key format.'
+    : rawMsg.slice(0, 260);
+  lastEndpointErrors[slot] = { status, message: safeMsg, at: Date.now() };
+}
+
+function clearEndpointError(slot: 'realtime' | 'report' | 'gsc'): void {
+  lastEndpointErrors[slot] = null;
+}
+
+export function getGoogleConfigStatus(): GoogleStatusResponse {
+  const missingEnvVars: string[] = [];
+  const validationErrors: string[] = [];
+  let serviceAccountEmail: string | null = null;
+  let credsOk = false;
+  let ga4PropertyId: string | null = null;
+  let gscSiteUrl: string | null = null;
+
+  const hasInlineCreds = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+  const hasFileCreds = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
+  if (!hasInlineCreds && !hasFileCreds) {
+    missingEnvVars.push('GOOGLE_SERVICE_ACCOUNT_JSON');
+  } else {
+    try {
+      const creds = loadServiceAccountCredentials();
+      serviceAccountEmail = creds.client_email;
+      credsOk = true;
+    } catch (err) {
+      validationErrors.push(err instanceof Error ? err.message : 'Invalid Google service account credentials.');
+    }
+  }
+
+  const rawGa4 = process.env.GA4_PROPERTY_ID;
+  if (!rawGa4 || !rawGa4.trim()) {
+    missingEnvVars.push('GA4_PROPERTY_ID');
+  } else {
+    try {
+      ga4PropertyId = validateGa4PropertyId(rawGa4);
+    } catch (err) {
+      validationErrors.push(err instanceof Error ? err.message : 'Invalid GA4_PROPERTY_ID.');
+    }
+  }
+
+  const rawGsc = process.env.GSC_SITE_URL;
+  if (!rawGsc || !rawGsc.trim()) {
+    missingEnvVars.push('GSC_SITE_URL');
+  } else {
+    try {
+      gscSiteUrl = validateGscSiteUrl(rawGsc);
+    } catch (err) {
+      validationErrors.push(err instanceof Error ? err.message : 'Invalid GSC_SITE_URL.');
+    }
+  }
+
+  const ga4Configured = credsOk && Boolean(ga4PropertyId);
+  const gscConfigured = credsOk && Boolean(gscSiteUrl);
+
+  return {
+    ok: true,
+    configured: ga4Configured && gscConfigured,
+    ga4Configured,
+    gscConfigured,
+    missingEnvVars,
+    validationErrors,
+    ga4PropertyId,
+    gscSiteUrl,
+    serviceAccountEmail,
+    lastError: {
+      realtime: lastEndpointErrors.realtime ? { ...lastEndpointErrors.realtime } : null,
+      report: lastEndpointErrors.report ? { ...lastEndpointErrors.report } : null,
+      gsc: lastEndpointErrors.gsc ? { ...lastEndpointErrors.gsc } : null,
+    },
+  };
+}
 
 async function getAccessToken(creds: ServiceAccountCredentials, scope: string): Promise<string> {
   const key = `${creds.client_email}:${scope}`;
@@ -560,165 +673,186 @@ async function withServerCache<T extends { cached: boolean }>(
 }
 
 export async function fetchGa4Realtime(): Promise<Ga4RealtimeResponse> {
-  const propertyId = validateGa4PropertyId(process.env.GA4_PROPERTY_ID);
-  const creds = loadServiceAccountCredentials();
-  const cacheKey = `ga4:realtime:${propertyId}`;
+  try {
+    const propertyId = validateGa4PropertyId(process.env.GA4_PROPERTY_ID);
+    const creds = loadServiceAccountCredentials();
+    const cacheKey = `ga4:realtime:${propertyId}`;
 
-  return withServerCache(cacheKey, GA4_REALTIME_CACHE_MS, async () => {
-    const token = await getAccessToken(creds, GA4_SCOPE);
-    const endpoint = `${GA4_API_BASE}/properties/${encodeURIComponent(propertyId)}:runRealtimeReport`;
-    const [totalsRaw, countryRaw, pageRaw] = await Promise.all([
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }, { name: 'eventCount' }],
-      }),
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dimensions: [{ name: 'country' }],
-        metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }],
-        limit: 20,
-      }),
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dimensions: [{ name: 'unifiedScreenName' }],
-        metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }],
-        limit: 20,
-      }),
-    ]);
-    return mapGa4RealtimeResponse({
-      propertyId,
-      totalsRaw,
-      countryRaw,
-      pageRaw,
-      updatedAt: Date.now(),
-      cached: false,
+    const result = await withServerCache(cacheKey, GA4_REALTIME_CACHE_MS, async () => {
+      const token = await getAccessToken(creds, GA4_SCOPE);
+      const endpoint = `${GA4_API_BASE}/properties/${encodeURIComponent(propertyId)}:runRealtimeReport`;
+      const [totalsRaw, countryRaw, pageRaw] = await Promise.all([
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }, { name: 'eventCount' }],
+        }),
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dimensions: [{ name: 'country' }],
+          metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }],
+          limit: 20,
+        }),
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dimensions: [{ name: 'unifiedScreenName' }],
+          metrics: [{ name: 'activeUsers' }, { name: 'screenPageViews' }],
+          limit: 20,
+        }),
+      ]);
+      return mapGa4RealtimeResponse({
+        propertyId,
+        totalsRaw,
+        countryRaw,
+        pageRaw,
+        updatedAt: Date.now(),
+        cached: false,
+      });
     });
-  });
+    clearEndpointError('realtime');
+    return result;
+  } catch (err) {
+    recordEndpointError('realtime', err);
+    throw err;
+  }
 }
 
 export async function fetchGa4Report(): Promise<Ga4ReportResponse> {
-  const propertyId = validateGa4PropertyId(process.env.GA4_PROPERTY_ID);
-  const creds = loadServiceAccountCredentials();
-  const cacheKey = `ga4:report:${propertyId}:28d`;
+  try {
+    const propertyId = validateGa4PropertyId(process.env.GA4_PROPERTY_ID);
+    const creds = loadServiceAccountCredentials();
+    const cacheKey = `ga4:report:${propertyId}:28d`;
 
-  const endDate = new Date();
-  const startDate = new Date(endDate.getTime() - 27 * 24 * 60 * 60 * 1000);
-  const startStr = formatIsoDateUtc(startDate);
-  const endStr = formatIsoDateUtc(endDate);
+    const endDate = new Date();
+    const startDate = new Date(endDate.getTime() - 27 * 24 * 60 * 60 * 1000);
+    const startStr = formatIsoDateUtc(startDate);
+    const endStr = formatIsoDateUtc(endDate);
 
-  return withServerCache(cacheKey, GA4_REPORT_CACHE_MS, async () => {
-    const token = await getAccessToken(creds, GA4_SCOPE);
-    const endpoint = `${GA4_API_BASE}/properties/${encodeURIComponent(propertyId)}:runReport`;
-    const dateRanges = [{ startDate: startStr, endDate: endStr }];
-    const [totalsRaw, dailyRaw, countryRaw, pageRaw] = await Promise.all([
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dateRanges,
-        metrics: [
-          { name: 'activeUsers' },
-          { name: 'sessions' },
-          { name: 'screenPageViews' },
-          { name: 'eventCount' },
-        ],
-      }),
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dateRanges,
-        dimensions: [{ name: 'date' }],
-        metrics: [
-          { name: 'activeUsers' },
-          { name: 'sessions' },
-          { name: 'screenPageViews' },
-          { name: 'eventCount' },
-        ],
-        orderBys: [{ dimension: { dimensionName: 'date' } }],
-        limit: 40,
-      }),
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dateRanges,
-        dimensions: [{ name: 'country' }],
-        metrics: [
-          { name: 'activeUsers' },
-          { name: 'sessions' },
-          { name: 'screenPageViews' },
-        ],
-        orderBys: [{ metric: { metricName: 'activeUsers' }, desc: true }],
-        limit: 25,
-      }),
-      postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
-        dateRanges,
-        dimensions: [{ name: 'pagePath' }],
-        metrics: [
-          { name: 'activeUsers' },
-          { name: 'sessions' },
-          { name: 'screenPageViews' },
-          { name: 'eventCount' },
-        ],
-        orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
-        limit: 25,
-      }),
-    ]);
-    return mapGa4ReportResponse({
-      propertyId,
-      startDate: startStr,
-      endDate: endStr,
-      totalsRaw,
-      dailyRaw,
-      countryRaw,
-      pageRaw,
-      updatedAt: Date.now(),
-      cached: false,
+    const result = await withServerCache(cacheKey, GA4_REPORT_CACHE_MS, async () => {
+      const token = await getAccessToken(creds, GA4_SCOPE);
+      const endpoint = `${GA4_API_BASE}/properties/${encodeURIComponent(propertyId)}:runReport`;
+      const dateRanges = [{ startDate: startStr, endDate: endStr }];
+      const [totalsRaw, dailyRaw, countryRaw, pageRaw] = await Promise.all([
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dateRanges,
+          metrics: [
+            { name: 'activeUsers' },
+            { name: 'sessions' },
+            { name: 'screenPageViews' },
+            { name: 'eventCount' },
+          ],
+        }),
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dateRanges,
+          dimensions: [{ name: 'date' }],
+          metrics: [
+            { name: 'activeUsers' },
+            { name: 'sessions' },
+            { name: 'screenPageViews' },
+            { name: 'eventCount' },
+          ],
+          orderBys: [{ dimension: { dimensionName: 'date' } }],
+          limit: 40,
+        }),
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dateRanges,
+          dimensions: [{ name: 'country' }],
+          metrics: [
+            { name: 'activeUsers' },
+            { name: 'sessions' },
+            { name: 'screenPageViews' },
+          ],
+          orderBys: [{ metric: { metricName: 'activeUsers' }, desc: true }],
+          limit: 25,
+        }),
+        postGoogleJson<GoogleRawGa4Report>(endpoint, token, {
+          dateRanges,
+          dimensions: [{ name: 'pagePath' }],
+          metrics: [
+            { name: 'activeUsers' },
+            { name: 'sessions' },
+            { name: 'screenPageViews' },
+            { name: 'eventCount' },
+          ],
+          orderBys: [{ metric: { metricName: 'screenPageViews' }, desc: true }],
+          limit: 25,
+        }),
+      ]);
+      return mapGa4ReportResponse({
+        propertyId,
+        startDate: startStr,
+        endDate: endStr,
+        totalsRaw,
+        dailyRaw,
+        countryRaw,
+        pageRaw,
+        updatedAt: Date.now(),
+        cached: false,
+      });
     });
-  });
+    clearEndpointError('report');
+    return result;
+  } catch (err) {
+    recordEndpointError('report', err);
+    throw err;
+  }
 }
 
 export async function fetchGscPerformance(rowLimitRaw?: unknown): Promise<GscPerformanceResponse> {
-  const siteUrl = validateGscSiteUrl(process.env.GSC_SITE_URL);
-  const creds = loadServiceAccountCredentials();
-  const parsedLimit = Math.floor(Number(rowLimitRaw) || 100);
-  const rowLimit = Math.max(1, Math.min(100, parsedLimit));
-  const cacheKey = `gsc:perf:${siteUrl}:${rowLimit}`;
+  try {
+    const siteUrl = validateGscSiteUrl(process.env.GSC_SITE_URL);
+    const creds = loadServiceAccountCredentials();
+    const parsedLimit = Math.floor(Number(rowLimitRaw) || 100);
+    const rowLimit = Math.max(1, Math.min(100, parsedLimit));
+    const cacheKey = `gsc:perf:${siteUrl}:${rowLimit}`;
 
-  const endDate = new Date();
-  const startDate = new Date(endDate.getTime() - 90 * 24 * 60 * 60 * 1000);
-  const startStr = formatIsoDateUtc(startDate);
-  const endStr = formatIsoDateUtc(endDate);
+    const endDate = new Date();
+    const startDate = new Date(endDate.getTime() - 90 * 24 * 60 * 60 * 1000);
+    const startStr = formatIsoDateUtc(startDate);
+    const endStr = formatIsoDateUtc(endDate);
 
-  return withServerCache(cacheKey, GSC_CACHE_MS, async () => {
-    const token = await getAccessToken(creds, GSC_SCOPE);
-    const endpoint = `${GSC_API_BASE}/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`;
-    const baseBody = { startDate: startStr, endDate: endStr, type: 'web' };
+    const result = await withServerCache(cacheKey, GSC_CACHE_MS, async () => {
+      const token = await getAccessToken(creds, GSC_SCOPE);
+      const endpoint = `${GSC_API_BASE}/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`;
+      const baseBody = { startDate: startStr, endDate: endStr, type: 'web' };
 
-    const [totalsRaw, queriesRaw, pagesRaw, countriesRaw, devicesRaw] = await Promise.all([
-      postGoogleJson<GoogleRawGscResponse>(endpoint, token, baseBody),
-      postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
-        ...baseBody,
-        dimensions: ['query'],
-        rowLimit,
-      }),
-      postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
-        ...baseBody,
-        dimensions: ['page'],
-        rowLimit,
-      }),
-      postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
-        ...baseBody,
-        dimensions: ['country'],
-        rowLimit: Math.min(rowLimit, 50),
-      }),
-      postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
-        ...baseBody,
-        dimensions: ['device'],
-        rowLimit: 10,
-      }),
-    ]);
+      const [totalsRaw, queriesRaw, pagesRaw, countriesRaw, devicesRaw] = await Promise.all([
+        postGoogleJson<GoogleRawGscResponse>(endpoint, token, baseBody),
+        postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
+          ...baseBody,
+          dimensions: ['query'],
+          rowLimit,
+        }),
+        postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
+          ...baseBody,
+          dimensions: ['page'],
+          rowLimit,
+        }),
+        postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
+          ...baseBody,
+          dimensions: ['country'],
+          rowLimit: Math.min(rowLimit, 50),
+        }),
+        postGoogleJson<GoogleRawGscResponse>(endpoint, token, {
+          ...baseBody,
+          dimensions: ['device'],
+          rowLimit: 10,
+        }),
+      ]);
 
-    return mapGscPerformanceResponse({
-      siteUrl,
-      startDate: startStr,
-      endDate: endStr,
-      totalsRaw,
-      queriesRaw,
-      pagesRaw,
-      countriesRaw,
-      devicesRaw,
-      updatedAt: Date.now(),
-      cached: false,
+      return mapGscPerformanceResponse({
+        siteUrl,
+        startDate: startStr,
+        endDate: endStr,
+        totalsRaw,
+        queriesRaw,
+        pagesRaw,
+        countriesRaw,
+        devicesRaw,
+        updatedAt: Date.now(),
+        cached: false,
+      });
     });
-  });
+    clearEndpointError('gsc');
+    return result;
+  } catch (err) {
+    recordEndpointError('gsc', err);
+    throw err;
+  }
 }

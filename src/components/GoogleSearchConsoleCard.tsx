@@ -1,31 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, Globe, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { Globe, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import type { GoogleApiErrorResponse, GscBreakdownRow, GscPerformanceResponse } from '../types.ts';
+import type { GoogleStatusResponse, GscBreakdownRow, GscPerformanceResponse } from '../types.ts';
+import { GoogleSetupCard, extractGoogleError } from './GoogleSetupCard.tsx';
 
 type GscTab = 'queries' | 'pages' | 'countries' | 'devices';
 
-interface ApiErrState {
-  reason: string;
-  hint?: string;
-}
-
-function extractApiError(err: unknown, fallback: string): ApiErrState {
-  if (err && typeof err === 'object') {
-    const payload = (err as { payload?: Partial<GoogleApiErrorResponse> }).payload;
-    if (payload && typeof payload.reason === 'string' && payload.reason) {
-      return { reason: payload.reason, hint: payload.hint };
-    }
-    if (err instanceof Error && err.message) {
-      return { reason: err.message };
-    }
-  }
-  return { reason: fallback };
-}
-
 export const GoogleSearchConsoleCard: React.FC = () => {
+  const [status, setStatus] = useState<GoogleStatusResponse | null>(null);
   const [data, setData] = useState<GscPerformanceResponse | null>(null);
-  const [error, setError] = useState<ApiErrState | null>(null);
+  const [error, setError] = useState<ReturnType<typeof extractGoogleError> | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<GscTab>('queries');
@@ -35,11 +19,19 @@ export const GoogleSearchConsoleCard: React.FC = () => {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     try {
+      const st = await api.getGoogleStatus();
+      setStatus(st);
+      if (!st.gscConfigured) {
+        setData(null);
+        setError(null);
+        return;
+      }
       const res = await api.getGscPerformance(100);
       setData(res);
       setError(null);
     } catch (err) {
-      setError(extractApiError(err, 'Google Search Console is not configured on the server.'));
+      setData(null);
+      setError(extractGoogleError(err, 'Unable to load Google Search Console data.'));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -66,6 +58,7 @@ export const GoogleSearchConsoleCard: React.FC = () => {
   }, [data, tab, filter]);
 
   const updatedLabel = data?.updatedAt ? new Date(data.updatedAt).toLocaleTimeString() : '';
+  const showSetup = !loading && (!status?.gscConfigured || Boolean(error) || !data);
 
   const tabMeta: Array<{ id: GscTab; label: string; count: number }> = [
     { id: 'queries', label: 'Queries', count: data?.queries.length ?? 0 },
@@ -84,25 +77,25 @@ export const GoogleSearchConsoleCard: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-display text-base font-semibold text-neutral-900 dark:text-neutral-50 flex items-center gap-2">
               <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              Search Console · data delayed 1–3 days
+              Search Console · delayed 1–3 days · not realtime
             </h2>
-            {data && !error ? (
+            {data && !error && status?.gscConfigured ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                 <ShieldCheck className="w-3 h-3" /> Official GSC API
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border border-neutral-200 dark:border-neutral-700">
-                Read-only API
+                Not connected
               </span>
             )}
-            {updatedLabel && (
+            {updatedLabel && !showSetup && (
               <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400 tabular-nums">
                 Updated {updatedLabel}
               </span>
             )}
           </div>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            Real Google Search performance (last 3 months). Search Console data lags 1–3 days and is never realtime; this panel only reads existing data.
+            Real Google Search performance (last 3 months). Read-only API; Search Console data lags 1–3 days and is never realtime.
           </p>
         </div>
 
@@ -117,21 +110,18 @@ export const GoogleSearchConsoleCard: React.FC = () => {
         </button>
       </div>
 
-      {loading && !data && !error ? (
+      {loading && !data && !error && !status ? (
         <div className="py-6 text-center text-xs text-neutral-500 dark:text-neutral-400">
-          Loading Google Search Console data…
+          Checking Google Search Console connection…
         </div>
-      ) : error ? (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 p-3.5 flex items-start gap-2.5 text-xs">
-          <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-          <div className="space-y-1 text-neutral-700 dark:text-neutral-300">
-            <p className="font-semibold text-neutral-900 dark:text-neutral-100">{error.reason}</p>
-            {error.hint && <p className="text-neutral-600 dark:text-neutral-400">{error.hint}</p>}
-            <p className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-              Server env vars: GOOGLE_SERVICE_ACCOUNT_JSON (or GOOGLE_APPLICATION_CREDENTIALS), GSC_SITE_URL
-            </p>
-          </div>
-        </div>
+      ) : showSetup ? (
+        <GoogleSetupCard
+          scope="gsc"
+          status={status}
+          error={error}
+          retrying={refreshing}
+          onRetry={() => void loadData(true)}
+        />
       ) : data ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
